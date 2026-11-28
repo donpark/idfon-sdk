@@ -54,6 +54,12 @@ pids="$pids $!"
 pids="$pids $!"
 
 wait_ready() { # socket label
+  # The socket file first: a CLI call before the daemon listens auto-starts a
+  # second daemon on the same data directory, and one of them dies on its lock.
+  for _ in $(seq 1 100); do
+    [ -S "$1" ] && break
+    sleep 0.1
+  done
   for _ in $(seq 1 100); do
     if "$NUF" --socket "$1" status >/dev/null 2>&1; then
       return 0
@@ -69,7 +75,7 @@ wait_ready "$B" listener
 # Publish the video file as a live broadcast; the ticket is the capability.
 ticket=$("$NUF" --socket "$A" send --stream --video --file "$work/vid.mp4" --name vidtest)
 case "$ticket" in
-  iroh-live:*) echo "publish: ticket ok" ;;
+  ilv1:*) echo "publish: ticket ok" ;;
   *) echo "publish: unexpected ticket: $ticket" >&2; exit 1 ;;
 esac
 
@@ -98,11 +104,13 @@ ctx() { "$NUF" --socket "$1" status --json; }
 A_PID=$(ctx "$A" | jq -r .result.identity.public_key)
 B_PID=$(ctx "$B" | jq -r .result.identity.public_key)
 B_EP=$(ctx "$B" | jq -r .result.identity.endpoint_id)
+# Answering accepts only callers it names (contacts or --from).
+A_EP=$(ctx "$A" | jq -r .result.identity.endpoint_id)
 B_ADDR=$(ctx "$B" | jq -r '.result.ticket | implode')
 "$NUF" --socket "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR" > /dev/null
 "$NUF" --socket "$A" access allow --subject "$B_PID" --capability message.send > /dev/null
 
-"$NUF" --socket "$B" recv --stream --video --out "$work/call.h264" --seconds 15 --wait 30 --json \
+"$NUF" --socket "$B" recv --stream --from "$A_EP" --video --out "$work/call.h264" --seconds 15 --wait 30 --json \
   > "$work/answer.json" &
 answer_pid=$!
 sleep 1
