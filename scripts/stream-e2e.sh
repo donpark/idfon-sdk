@@ -140,11 +140,13 @@ A_EP=$(ctx "$A" | jq -r .result.identity.endpoint_id)
 A_ADDR=$(ctx "$A" | jq -r '.result.ticket | implode')
 B_PID=$(ctx "$B" | jq -r .result.identity.public_key)
 B_EP=$(ctx "$B" | jq -r .result.identity.endpoint_id)
+# Answering accepts only callers it names (contacts or --from).
+A_EP=$(ctx "$A" | jq -r .result.identity.endpoint_id)
 B_ADDR=$(ctx "$B" | jq -r '.result.ticket | implode')
 "$NUF" --socket "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR" > /dev/null
 "$NUF" --socket "$A" access allow --subject "$B_PID" --capability message.send > /dev/null
 
-"$NUF" --socket "$B" recv --stream --out "$work/call.wav" --seconds 15 --wait 30 --json > "$work/answer.json" &
+"$NUF" --socket "$B" recv --stream --from "$A_EP" --out "$work/call.wav" --seconds 15 --wait 30 --json > "$work/answer.json" &
 answer_pid=$!
 sleep 1
 "$NUF" --socket "$A" send bob --stream --file "$work/pip.wav" --seconds 12 --json > "$work/dial.json"
