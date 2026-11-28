@@ -191,7 +191,10 @@ export async function runMatrix(opts: MatrixOpts): Promise<MatrixRow[]> {
   const relay = opts.relayUrl ?? DEFAULT_RELAY;
   const configs: Array<{ label: string; env: NodeJS.ProcessEnv }> = [
     { label: "n0", env: {} },
-    { label: "n0-relay-only", env: { IDFON_RELAY_ONLY: "1" } },
+    // `IDFON_RELAY_BULK=any`: this row measures file throughput through n0's
+    // public relays, which the default `auto` path policy keeps file data off
+    // (idfon-core docs/relay-config.md, "Path policy").
+    { label: "n0-relay-only", env: { IDFON_RELAY_ONLY: "1", IDFON_RELAY_BULK: "any" } },
     { label: "idfon", env: { IDFON_RELAY_URLS: relay } },
     { label: "idfon-relay-only", env: { IDFON_RELAY_URLS: relay, IDFON_RELAY_ONLY: "1" } },
   ];

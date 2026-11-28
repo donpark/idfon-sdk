@@ -110,6 +110,12 @@ struct Cli {
     /// Auto-started daemon: drop IP transports (relay-only)
     #[arg(long, global = true, hide = true)]
     relay_only: bool,
+    /// Auto-started daemon: file-transfer paths (auto, direct-only, any)
+    #[arg(long, global = true, value_name = "POLICY", hide = true)]
+    relay_bulk: Option<String>,
+    /// Auto-started daemon: call-media paths (any, direct-only)
+    #[arg(long, global = true, value_name = "POLICY", hide = true)]
+    relay_media: Option<String>,
     /// Replace request params with a JSON document read from stdin
     #[arg(long, global = true, hide = true)]
     stdin_json: bool,
@@ -1048,6 +1054,12 @@ fn run() -> io::Result<()> {
     }
     if cli.relay_only {
         relay_args.push("--relay-only".to_string());
+    }
+    if let Some(bulk) = &cli.relay_bulk {
+        relay_args.extend(["--relay-bulk".to_string(), bulk.clone()]);
+    }
+    if let Some(media) = &cli.relay_media {
+        relay_args.extend(["--relay-media".to_string(), media.clone()]);
     }
     RELAY_ARGS.set(relay_args).expect("run called once");
     let profile = idfon_config::paths::profile(cli.profile.as_deref());
