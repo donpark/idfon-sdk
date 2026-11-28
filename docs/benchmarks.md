@@ -34,7 +34,9 @@ Configs: `n0`, `n0-relay-only`, `idfon` (`https://relay.idfon.net:8443`),
 `idfon-relay-only`. The `*-relay-only` rows force the relay path
 (`IDFON_RELAY_ONLY` drops IP transports — the same knob the apps honor), so
 the relay comparison is honest even on one host; other rows take whatever path
-iroh picks (usually direct on one host).
+iroh picks (usually direct on one host). `n0-relay-only` also sets
+`IDFON_RELAY_BULK=any`: the default path policy keeps file data off n0's public
+relays, so without it that row's blob transfer would wait for a direct path.
 
 ```sh
 scripts/relay-bench.sh --quick        # short smoke run

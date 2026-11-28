@@ -2468,6 +2468,7 @@ dependencies = [
  "iroh-live",
  "moq-audio",
  "moq-mux",
+ "moq-transport-iroh",
  "moq-video",
  "n0-future",
  "serde",
