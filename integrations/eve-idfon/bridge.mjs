@@ -51,6 +51,16 @@ function withSpeakCorrelation(text, correlationId) {
 const roomMembers = new Map();
 // Live-call caller-audio SSE subscribers (standalone TS voice agents).
 const sseClients = new Set();
+// Between calls the stream carries nothing, and Node's fetch drops a body
+// that stays silent for 300 s ("TypeError: terminated"): the voice relay died
+// and reloaded its models every 5 minutes. A comment line keeps it alive;
+// every reader skips events without a `data:` line.
+const SSE_HEARTBEAT_MS = Number(process.env.IDFON_BRIDGE_SSE_HEARTBEAT_MS) || 25_000;
+setInterval(() => {
+  for (const client of sseClients) {
+    try { client.write(": keepalive\n\n"); } catch { sseClients.delete(client); }
+  }
+}, SSE_HEARTBEAT_MS).unref();
 let writeTail = Promise.resolve();
 let nextRequestId = 1;
 // Voice pipeline this holder runs, pushed once at startup (`voice.info`).
