@@ -525,7 +525,9 @@ which:
 
 - forwards each caller PCM frame to the bridge as `audio.frame`;
 - the bridge fans those out over SSE at `GET /live/stream` (requires the
-  `x-idfon-channel-secret` header, like the POST routes);
+  `x-idfon-channel-secret` header, like the POST routes). Between calls it
+  sends a `: keepalive` comment every 25 s: Node's fetch drops a body idle
+  for 300 s, so a reader must skip events without a `data:` line;
 - plays whatever the relay posts back to `POST /live/audio` (the
   `audio.append` IPC path) on the call's return leg.
 
