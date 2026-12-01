@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""Fixture MCP server and stdio driver for the idfon-mcp M1 acceptance test.
+"""Fixture MCP server and stdio drivers for the idfon-mcp end-to-end tests.
 
-Two modes:
+Modes:
 
   server            a minimal newline-delimited JSON-RPC MCP server implementing
                     server/discover, tools/list, tools/call (echo), and
                     subscriptions/listen (acknowledged + one list_changed
                     notification, then idle)
 
-  drive BIN PEER KEY  spawn `BIN connect --peer PEER --key-file KEY` and speak
-                    MCP over its stdio, asserting the M1 acceptance checks
+  drive-uds BIN SOCKET  spawn `BIN connect --uds SOCKET` (the daemon relay's
+                    local socket) and speak MCP over its stdio, asserting the
+                    wire checks
+
+  drive-server IDFON DAEMON_SOCKET FILE  drive `idfon mcp server` as an MCP
+                    client
+
+idfon-core's `scripts/mcp-fixture.py` keeps the `server`/`drive` pair for its
+bridge-only test (`scripts/mcp-e2e.sh`).
 
 The server is a fixture, not a full spec implementation, but it follows the
 2026-07-28 `_meta` rules (required per-request version/capabilities,
@@ -439,15 +446,13 @@ def run_server_drive(binary, socket, blob_file):
 def main():
     if len(sys.argv) >= 2 and sys.argv[1] == "server":
         run_server()
-    elif len(sys.argv) == 5 and sys.argv[1] == "drive":
-        run_drive([sys.argv[2], "connect", "--peer", sys.argv[3], "--key-file", sys.argv[4]])
     elif len(sys.argv) == 4 and sys.argv[1] == "drive-uds":
         run_drive([sys.argv[2], "connect", "--uds", sys.argv[3]])
     elif len(sys.argv) == 5 and sys.argv[1] == "drive-server":
         run_server_drive(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         print(
-            "usage: mcp-fixture.py server | drive BIN PEER KEY | drive-uds BIN SOCKET | drive-server IDFON DAEMON_SOCKET FILE",
+            "usage: mcp-fixture.py server | drive-uds BIN SOCKET | drive-server IDFON DAEMON_SOCKET FILE",
             file=sys.stderr,
         )
         sys.exit(2)
