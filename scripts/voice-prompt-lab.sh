@@ -178,10 +178,10 @@ run_config() {
         --idempotency-key "$key" --capability-ticket "$ticket" --retries 2 >/dev/null 2>&1; then
       if [ -n "$after" ]; then
         response=$("$cli" --socket "$socket" wait --type message.received --after "$after" \
-          --timeout-ms $((timeout_s * 1000)) --json 2>/dev/null || true)
+          --timeout "${timeout_s}s" --json 2>/dev/null || true)
       else
         response=$("$cli" --socket "$socket" wait --type message.received \
-          --timeout-ms $((timeout_s * 1000)) --json 2>/dev/null || true)
+          --timeout "${timeout_s}s" --json 2>/dev/null || true)
       fi
       reply=$(printf '%s' "$response" | jq -r \
         '(.result.events[0] // .result.event // {}).data.text // "<no reply>"' 2>/dev/null || true)

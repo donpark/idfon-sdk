@@ -119,7 +119,7 @@ idfon recv > data.bin                       # waits for the next data message
   `message.send`, and waits for the delivery operation to reach a terminal
   state before printing the ticket. `--retries N` covers transient
   connection handshakes.
-- `recv` waits (default 60 s, `--timeout-ms`) for the next data message that
+- `recv` waits (default 60 s, `--timeout`) for the next data message that
   arrives after it started, fetches the blob, and streams it to stdout or
   `--out FILE`. `--from PEER_ID` filters by sender. The declared size is
   verified against the fetched byte count.

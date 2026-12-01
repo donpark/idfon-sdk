@@ -117,7 +117,7 @@ Useful operational commands:
 
 ```sh
 idfon events --follow
-idfon wait --type message.received --timeout-ms 60000
+idfon wait --type message.received --timeout 60s
 idfon operation get <operation-id>
 idfon access check --subject <peer-id> --capability message.receive
 idfon mcp listen --to <peer>

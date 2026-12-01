@@ -32,5 +32,10 @@ if ! core="$(CDPATH= cd -- "$core" 2>/dev/null && pwd)"; then
   exit 1
 fi
 core_target="$core/target"
+# The CLI starts no daemon behind a script's back: a `status` poll before the
+# script's own idfond listens would start a second one on its data dir. A
+# script that wants the CLI to start the daemon sets IDFON_NO_AUTOSTART=0.
+IDFON_NO_AUTOSTART=${IDFON_NO_AUTOSTART:-1}
+export IDFON_NO_AUTOSTART
 # Runs cargo inside idfon-core (core crates: idfond, iroh-c-ffi, idfon-mcp, …).
 core_cargo() { (cd "$core" && cargo "$@"); }

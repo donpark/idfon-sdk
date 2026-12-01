@@ -64,7 +64,7 @@ case "$mode" in
     answering=$!
     trap 'kill $answering 2>/dev/null || true' EXIT
     # The phone's call invite comes first; give the call a moment to connect.
-    "$idfon" wait --type message.received --timeout-ms 600000 >/dev/null
+    "$idfon" wait --type message.received --timeout 10m >/dev/null
     sleep 3
     id="luigi-$$"
     answer=$("$idfon" card send "$peer" "Table for how many?" --sheet --id "$id" --glyph person.2 \

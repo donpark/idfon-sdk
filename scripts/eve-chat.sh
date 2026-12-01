@@ -172,10 +172,10 @@ send_turn() {
   # again, so a second turn would otherwise print the first reply.
   if [ -n "$after" ]; then
     response=$("$NUF" --socket "$A" wait --type message.received --after "$after" \
-      --timeout-ms $((timeout_s * 1000)) --json 2>/dev/null || true)
+      --timeout "${timeout_s}s" --json 2>/dev/null || true)
   else
     response=$("$NUF" --socket "$A" wait --type message.received \
-      --timeout-ms $((timeout_s * 1000)) --json 2>/dev/null || true)
+      --timeout "${timeout_s}s" --json 2>/dev/null || true)
   fi
   event=$(printf '%s' "$response" | jq -c '(.result.events[0] // .result.event // empty)' 2>/dev/null || true)
   reply=$(printf '%s' "$event" | jq -r '.data.text // empty' 2>/dev/null || true)

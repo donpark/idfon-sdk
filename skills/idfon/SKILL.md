@@ -5,7 +5,8 @@ description: Use the idfon CLI to message contacts, send and receive files, shar
 
 # idfon CLI
 
-`idfon` talks to a local daemon, which it starts automatically. You act as
+`idfon` talks to a local daemon, which it starts automatically
+(`IDFON_NO_AUTOSTART=1` makes that an error). You act as
 one **identity** (one you); the people and agents you talk to are **peers**. Name a
 peer by its name, alias or id anywhere a command takes `PEER`.
 Commands print short human text; add `--json` for machine output.
@@ -90,15 +91,18 @@ Errors end with a `hint:` line naming the command that helps. Common ones:
   file from the last 2 minutes).
 - `no answer within 5m; keep waiting with idfon card wait ...`: run that
   command to keep waiting.
+- `no contact.request within 30s` (from `idfon wait`): nothing arrived; run it
+  again or pass a longer `--timeout`.
 - `hint: ... unknown to the running daemon`: run `idfon shutdown`, then retry.
 
 ## Notes
-- Durations: `30s`, `5m`, `2h`, `30d`. Dates: `2026-12-31`.
+- Durations: `30s`, `5m`, `1m30s`, `500ms`, `2h`, `30d`. Dates: `2026-12-31`.
 - Files you sent show in a peer's `inbox` as `[file, N bytes]`; they save it with `idfon recv`.
 - A card sent again with the same `--id` changes in place on their phone.
 - Adding someone works one way: your first message reaches them as a contact
   request, and you can write again once they accept. Watch for new requests
-  with `idfon wait --type contact.request`.
+  with `idfon wait --type contact.request` (waits 30s; `--timeout 5m` for
+  longer).
 - `idfon ask` asks `--to PEER`, else the `ask.peer` setting. It must be
   another identity, such as the idfon app on the user's phone.
 - `idfon rpc METHOD '{json}'` calls any daemon method directly.

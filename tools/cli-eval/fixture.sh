@@ -86,7 +86,7 @@ cat >"$dir/bob.sh" <<EOF
 #!/bin/sh
 cursor=\$("$NUF" --socket "$B" events --json | jq -r '.result.events | last | .cursor // ""')
 while :; do
-  r=\$("$NUF" --socket "$B" wait --type message.received --after "\$cursor" --timeout-ms 30000 --json 2>/dev/null) || { sleep 0.5; continue; }
+  r=\$("$NUF" --socket "$B" wait --type message.received --after "\$cursor" --timeout 30s --json 2>/dev/null) || { sleep 0.5; continue; }
   n=\$(printf "%s" "\$r" | jq '.result.events | length')
   [ "\$n" = 0 ] && continue
   cursor=\$(printf "%s" "\$r" | jq -r '.result.events | last | .cursor')
@@ -131,7 +131,7 @@ cat >"$dir/dana.sh" <<EOF
 #!/bin/sh
 cursor=\$("$NUF" --socket "$D" events --json | jq -r '.result.events | last | .cursor // ""')
 while :; do
-  r=\$("$NUF" --socket "$D" wait --type message.received --after "\$cursor" --timeout-ms 30000 --json 2>/dev/null) || { sleep 0.5; continue; }
+  r=\$("$NUF" --socket "$D" wait --type message.received --after "\$cursor" --timeout 30s --json 2>/dev/null) || { sleep 0.5; continue; }
   n=\$(printf "%s" "\$r" | jq '.result.events | length')
   [ "\$n" = 0 ] && continue
   cursor=\$(printf "%s" "\$r" | jq -r '.result.events | last | .cursor')

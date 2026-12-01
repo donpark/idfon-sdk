@@ -185,13 +185,17 @@ echo "PASS: events --type filter"
 S=$(Q "$B" events --json --type test.never)
 echo "$S" | jq -e '.result.events | length == 0' >/dev/null
 echo "PASS: events --type with no matches is empty"
-W=$(Q "$B" wait --type test.never --timeout-ms 300 --json)
-echo "$W" | jq -e '.ok == true and (.result.events | length == 0)' >/dev/null
-echo "PASS: wait timeout returns empty success"
+if Q "$B" wait --type test.never --timeout 300ms 2>"$work/wait.err"; then
+  echo "FAIL: wait with no match should exit non-zero" >&2
+  exit 1
+fi
+grep -q 'no test.never within 300ms' "$work/wait.err"
+echo "PASS: wait with no match fails after --timeout"
+fails "wait rejects --timeout-ms" Q "$B" wait --timeout-ms 300
 S=$(Q "$A" operation get "$OPID" --json)
 echo "$S" | jq -e '.result.operation.status == "delivered"' >/dev/null
 echo "PASS: operation get delivered"
-S=$(Q "$A" operation wait "$OPID" --json)
+S=$(Q "$A" operation wait "$OPID" --timeout 1m30s --json)
 echo "$S" | jq -e '.result.operation.status == "delivered"' >/dev/null
 echo "PASS: operation wait terminal"
 fails "operation get missing" Q "$A" operation get op_nope --json
@@ -287,7 +291,7 @@ fails "get garbage ticket" Q "$A" get not-a-ticket
 # --- signaled transfer with recv --out/--from --------------------------------
 # recv baselines on the latest cursor when it starts, so it must be running
 # (with its baseline taken) before the send completes.
-Q "$B" recv --out "$work/signaled.received" --from "$A_PID" --timeout-ms 30000 2>/dev/null < /dev/null &
+Q "$B" recv --out "$work/signaled.received" --from "$A_PID" --timeout 30s 2>/dev/null < /dev/null &
 recv_pid=$!
 sleep 1
 Q "$A" send bob --file --retries 2 < "$work/payload.bin" > /dev/null
@@ -298,7 +302,7 @@ else
   echo "FAIL: recv --out --from" >&2
   exit 1
 fi
-fails "recv timeout" Q "$A" recv --timeout-ms 300 --json
+fails "recv timeout" Q "$A" recv --timeout 300ms --json
 
 # --- stream --list (publish/dial covered by stream-e2e.sh) -------------------
 ok "send --stream --list" Q "$A" send --stream --list --json
@@ -464,23 +468,34 @@ echo "PASS: the provider reads its own pre-restart ticket"
 # The CLI autostarts idfond for a socket nobody serves; once the daemon code
 # on disk changes (touching the dylib stands in for a rebuild), the next
 # command restarts it, but not while another client is connected.
+# scripts/lib/core.sh sets IDFON_NO_AUTOSTART=1 (no daemon behind a script's
+# back); this section turns autostart back on.
+N="$work/n/idfond.sock"
+mkdir -p "$work/n"
+if Q "$N" status 2>"$work/n.err"; then
+  echo "FAIL: IDFON_NO_AUTOSTART=1 started a daemon" >&2
+  exit 1
+fi
+grep -q 'IDFON_NO_AUTOSTART' "$work/n.err" && [ ! -S "$N" ]
+echo "PASS: IDFON_NO_AUTOSTART=1 refuses to start a daemon"
+QA() { IDFON_NO_AUTOSTART=0 "$NUF" --socket "$1" "${@:2}"; }
 E="$work/e/idfond.sock"
 mkdir -p "$work/e"
-Q "$E" status --json | jq -e '.result.autostarted == true and .result.host == "idfond" and .result.build.stale == false and (.result.build.image | endswith("libiroh_c_ffi.dylib"))' >/dev/null
+QA "$E" status --json | jq -e '.result.autostarted == true and .result.host == "idfond" and .result.build.stale == false and (.result.build.image | endswith("libiroh_c_ffi.dylib"))' >/dev/null
 echo "PASS: an autostarted daemon reports its build"
-Q "$E" wait --timeout-ms 4000 --json >/dev/null &
+QA "$E" wait --timeout 4s --json >/dev/null 2>&1 &
 waiter=$!
 sleep 0.5
 touch "$core_target/release/libiroh_c_ffi.dylib"
-Q "$E" status 2>"$work/e.busy" >/dev/null
+QA "$E" status 2>"$work/e.busy" >/dev/null
 grep -q busy "$work/e.busy" && ! grep -q restarted "$work/e.busy"
 echo "PASS: a busy stale daemon keeps running"
-wait "$waiter"
-Q "$E" status 2>"$work/e.idle" >/dev/null
+wait "$waiter" || true # no event in 4s: exits non-zero
+QA "$E" status 2>"$work/e.idle" >/dev/null
 grep -q 'restarted the daemon' "$work/e.idle"
-Q "$E" status --json | jq -e '.result.build.stale == false and .result.autostarted == true' >/dev/null
+QA "$E" status --json | jq -e '.result.build.stale == false and .result.autostarted == true' >/dev/null
 echo "PASS: an idle stale daemon restarts on the next command"
-ok "shutdown (autostarted)" Q "$E" shutdown
+ok "shutdown (autostarted)" QA "$E" shutdown
 
 # --- shutdown (last: A goes away here; do not touch A afterwards) ------------
 ok "shutdown" Q "$A" shutdown
