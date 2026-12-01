@@ -21,8 +21,8 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
 cd "$root"
 
-# The daemon core is reached through the vendored dylib, so build it first (the
-# thin idfond links it); flags must match native/build.zig.
+# The daemon core is reached through the dylib, so build it first (the thin
+# idfond links it).
   core_cargo build --release -p iroh-c-ffi
 core_cargo build --release -p idfond && cargo build --release -p idfon-cli
 # The edge lives in a sibling idfon-edge checkout (private; set IDFON_EDGE to

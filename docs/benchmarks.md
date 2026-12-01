@@ -49,16 +49,9 @@ regularly and diff. `rtt` measures an already-running daemon's real config —
 for cross-network numbers run it between two hosts (e.g. Mac ↔ the edge box),
 once per relay config.
 
-**Known gaps.** (a) No selected-path introspection (`ip` vs `relay`) in the
+**Known gap.** No selected-path introspection (`ip` vs `relay`) in the
 daemon CLI yet — the forced rows are honest by construction, but a natural row
-cannot say which path won. (b) The bare FFI (`irohnet.h`) is not enough to
-build this benchmark in TS on top of iroh directly: its `EndpointConfig` has
-only `RELAY_MODE_DISABLED|DEFAULT` and no path query. A custom relay map,
-auth token, and relay-only now reach the FFI endpoints through the process-level
-relay selection instead (`idfon_relay_settings_set`, `docs/relay-config.md` —
-`RELAY_MODE_DEFAULT` resolves it at bind time), so a TS bench no longer needs
-them in `EndpointConfig`; a path query remains platform work in
-`crates/iroh-c-ffi`, not vertical work.
+cannot say which path won.
 
 ## 2. Voice-turn stages — `voice-report` tool / `scripts/voice-latency-report.sh`
 

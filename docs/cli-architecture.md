@@ -45,8 +45,8 @@ Key facts:
   clients remain. `IDFON_NO_AUTOSTART=1` turns that off (an error instead):
   `scripts/lib/core.sh` sets it, so a script polling its own daemon never
   races a second one onto the same data dir.
-- **One daemon, many clients**: the mac app, native-SDK app, and CLI all share the
-  default `/tmp/idfon/idfond.sock` and can talk to the same daemon.
+- **One daemon, many clients**: the mac app and the CLI share the default
+  `/tmp/idfon/idfond.sock` and can talk to the same daemon.
 - **No win32**: idfond IPC is a Unix socket (`std::os::unix`); Windows needs a
   named-pipe transport first (noted in `idfon.js`).
 - **Contact vCards**: `idfon contact export [--peer REF] [--out F]` wraps a

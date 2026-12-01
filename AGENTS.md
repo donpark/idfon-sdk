@@ -105,12 +105,11 @@ Read this before pairing, renaming, rekeying or retiring an agent.
     tools generated from the CLI, `put`, a grant-gated `send`, `initialize`).
   - `scripts/mcp-daemon-e2e.sh`: the daemon MCP relay (`idfon mcp listen --to`
     to a peer daemon's MCP command), gated by `mcp.transport` both ways.
-  - `scripts/mcp-e2e.sh`: the `idfon/mcp/1` wire binding through `idfon-mcp
-    serve`/`connect`, no daemon. Does not start: `idfon-mcp serve` now
-    requires `--account-id`.
   - `scripts/mcp-ticket-e2e.sh`: a daemon adds an `idfon-mcp` contact ticket
     offline (cached `server/discover`), then discovers it live through the
-    relay. Does not start, for the same `--account-id`.
+    relay.
+  - The bridge-only `idfon/mcp/1` test (`idfon-mcp serve`/`connect`, no
+    daemon) is idfon-core's `scripts/mcp-e2e.sh`.
   - `scripts/room-e2e.sh`: one `room send` reaches two members under one
     conversation (runs `pnpm cli build` first).
   - `scripts/video-e2e.sh`: live H.264 between two daemons, checked with

@@ -35,6 +35,7 @@ Q() { "$NUF" --socket "$A" "${@:2}"; }
 # Agent side: mint the contact ticket (probes its own server/discover).
 "$core_target/release/idfon-mcp" serve \
   --contact \
+  --account-id mcp-agent \
   --key-file "$work/agent.key" \
   --command "python3 $root/scripts/mcp-fixture.py server" \
   >"$work/agent.out" 2>"$work/agent.err" &
@@ -52,7 +53,7 @@ if [ -z "$TICKET" ]; then
 fi
 
 # The ticket carries the cached discovery (transport + peer + discover).
-if ! echo "$TICKET" | jq -e '.transport and .peer.endpoint_id and (.discover.supportedVersions | index("2026-07-28"))' >/dev/null; then
+if ! echo "$TICKET" | jq -e '.transport and .peer.account_id == "mcp-agent" and .peer.endpoint_id and (.discover.supportedVersions | index("2026-07-28"))' >/dev/null; then
   echo "FAIL: contact ticket missing transport/peer/discover" >&2
   echo "$TICKET" >&2
   exit 1
@@ -69,7 +70,7 @@ done
 
 Q "$A" peer add --mcp-ticket "$TICKET" --json >/dev/null
 S=$(Q "$A" peer show "$AGENT_EP" --json)
-if echo "$S" | jq -e '.result.peer.endpoint_id == "'"$AGENT_EP"'" and (.result.mcp_discovery.supportedVersions | index("2026-07-28")) and .result.mcp_discovery.serverInfo.name' >/dev/null; then
+if echo "$S" | jq -e '.result.peer.id == "mcp-agent" and .result.peer.endpoint_id == "'"$AGENT_EP"'" and (.result.mcp_discovery.supportedVersions | index("2026-07-28")) and .result.mcp_discovery.serverInfo.name' >/dev/null; then
   echo "PASS: peer added from ticket offline, with cached server/discover"
 else
   echo "FAIL: offline peer add did not cache discovery" >&2
@@ -77,8 +78,10 @@ else
   exit 1
 fi
 
-Q "$A" access allow --subject "$AGENT_EP" --capability mcp.transport --json >/dev/null
-SOCK=$(Q "$A" mcp listen --to "$AGENT_EP" --json | jq -r .result.socket)
+# The ticket's account id is the peer's id; grants are keyed on it (a bare
+# endpoint id would be taken as the grant subject verbatim).
+Q "$A" access grant mcp-agent mcp.transport --json >/dev/null
+SOCK=$(Q "$A" mcp listen --to mcp-agent --json | jq -r .result.socket)
 if [ -z "$SOCK" ] || [ "$SOCK" = "null" ]; then
   echo "FAIL: mcp.listen returned no socket" >&2
   exit 1

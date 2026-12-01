@@ -9,13 +9,13 @@ IPC frames. Live streaming rides iroh-live (`media.live.*` daemon methods).
 ## Commands
 
 ```sh
-# Sender: pipe or --file. Prints a bare BlobTicket (one line) on success.
+# Sender: FILE or stdin. Prints a bare BlobTicket (one line) on success.
+idfon put recording.wav > ticket.txt
 cat recording.wav | idfon put > ticket.txt
-idfon put --file recording.wav
 
-# Receiver: streams the blob to stdout (or --out FILE).
+# Receiver: streams the blob to stdout (or -o FILE).
 idfon get "$(cat ticket.txt)" > copy.wav
-idfon get "$(cat ticket.txt)" --out copy.wav
+idfon get "$(cat ticket.txt)" -o copy.wav
 ```
 
 - The BlobTicket is the capability: anyone holding it can fetch the data
@@ -56,7 +56,7 @@ idfon publish bundle.json --name site/bundle.json
   minutes of 32–48 kbps Opus speech; enough for a self-contained HTML file with
   inline images and scripts). System/operational files have no per-file limit.
   An oversized
-  file fails with `413`. Live `send --stream`/calls are not affected.
+  file fails with `413`. Live broadcasts and calls are not affected.
 - Edge config: `IDFON_EDGE_URL`, and `IDFON_FILES_TOKEN` (falls back to
   `IDFON_EDGE_TOKEN`) for the upload bearer. `--url` and `--token` override.
 
@@ -95,7 +95,7 @@ enough for the next attempt to fail.
 `scripts/test-e2e.sh` starts two `idfond` endpoints in temp dirs and
 exercises the CLI path end to end:
 
-1. a one-chunk binary file (`--file` source, `--out` sink),
+1. a one-chunk binary file (FILE argument, `-o` sink),
 2. a 1.25 MB multi-chunk transfer through bash pipes on both ends,
 3. a WAV audio file round trip.
 
@@ -112,9 +112,10 @@ own message path, so no side channel is needed.
 
 ```sh
 # Sender endpoint (paired with the receiver; see pairing below):
-cat data.bin | idfon send bob --file        # prints the BlobTicket on delivery
+idfon send bob --file data.bin              # prints the BlobTicket on delivery
+cat data.bin | idfon send bob --file        # bare --file reads stdin
 # Receiver endpoint:
-idfon recv > data.bin                       # waits for the next data message
+idfon recv -o data.bin                      # takes a recent file, else waits
 ```
 
 - `send PEER --file FILE` (or stdin with bare `--file`) stores the data as a
@@ -122,19 +123,22 @@ idfon recv > data.bin                       # waits for the next data message
   `message.send`, and waits for the delivery operation to reach a terminal
   state before printing the ticket. `--retries N` covers transient
   connection handshakes.
-- `recv` waits (default 60 s, `--timeout`) for the next data message that
-  arrives after it started, fetches the blob, and streams it to stdout or
-  `--out FILE`. `--from PEER_ID` filters by sender. The declared size is
-  verified against the fetched byte count.
+- `recv` takes a data message that arrived within the last 2 minutes
+  (`--since`), else waits (default 60 s, `--timeout`) for the next one,
+  fetches the blob, and streams it to stdout or `-o FILE`. `--from PEER`
+  filters by sender. The declared size is verified against the fetched byte
+  count.
 - Received text messages that are not data envelopes are ignored, so `recv`
   coexists with normal chat traffic.
 
 ### Pairing two endpoints (CLI)
 
-The first transfer between two fresh daemons needs three one-time steps per
-direction: cross peer registration, and one grant each. A peer's id and
-public key are the same value (hex of the Ed25519 public key), and
-`context` exposes each endpoint's address.
+The first transfer between two fresh daemons needs two one-time steps per
+direction: cross peer registration and a grant. Between real users, exchange
+cards (`idfon contact export --out me.vcf`, then `idfon peer add me.vcf` on
+the other side). Two local test daemons can register each other directly: a
+peer's id and public key are the same value (hex of the Ed25519 public key),
+and `status` exposes each endpoint's address.
 
 ```sh
 # Peer info — run the same three lines against each daemon socket:
@@ -143,41 +147,66 @@ EP=$(ctx /tmp/idfon-a/idfond.sock | jq -r .result.identity.endpoint_id)
 PID=$(ctx /tmp/idfon-a/idfond.sock | jq -r .result.identity.public_key)   # == peer id
 ADDR=$(ctx /tmp/idfon-a/idfond.sock | jq -r '.result.ticket | implode')   # EndpointAddr JSON
 
-# On daemon A: register B as a peer and allow the send capability
-# On daemon A: register B as a peer and allow sending and live audio:
+# On daemon A: register B as a peer and allow sending to it:
 idfon --socket /tmp/idfon-a/idfond.sock peer add "$B_PID" --name bob \
   --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR"
-idfon --socket /tmp/idfon-a/idfond.sock access allow --subject "$B_PID" \
-  --capability message.send
-idfon --socket /tmp/idfon-a/idfond.sock access allow --subject "$B_PID" \
-  --capability live_audio.subscribe
+idfon --socket /tmp/idfon-a/idfond.sock access grant bob message.send
 
-# On daemon B: register A as a peer and allow the receive capability
+# On daemon B: register A as a peer and allow receiving from it
 # (B's receive gate checks message.receive for A's peer id, or a verified
 # capability ticket presented by the sender):
 idfon --socket /tmp/idfon-b/idfond.sock peer add "$A_PID" --name alice \
   --endpoint-id "$A_EP" --endpoint-addr "$A_ADDR"
-idfon --socket /tmp/idfon-b/idfond.sock access allow --subject "$A_PID" \
-  --capability message.receive
-idfon --socket /tmp/idfon-b/idfond.sock access allow --subject "$A_PID" \
-  --capability live_audio.subscribe
+idfon --socket /tmp/idfon-b/idfond.sock access grant alice message.receive
 ```
 
-Alternatively, a sender can present a capability ticket issued by the
-receiver instead of a local grant: `idfon access ticket --subject SENDER_PEER_ID`
-prints the ticket token, which `send --capability-ticket` accepts; a verified
-ticket satisfies the receive gate and materializes grants on first delivery.
+`access grant PEER` with no capabilities grants both `message.send` and
+`message.receive`. Alternatively, a sender can present a capability ticket
+issued by the receiver instead of a local grant: `idfon access ticket alice`
+(on B) prints the ticket token, which `send --capability-ticket` accepts; a
+verified ticket satisfies the receive gate and materializes grants on first
+delivery.
 
 `scripts/test-e2e.sh` exercises the whole signaled flow (pairing,
 `send --file`, `recv`) as its fourth case.
 
 ## Live audio streaming
 
-`send --stream` (without PEER) publishes live audio over iroh-live; `get` consumes any ticket —
-blob or live (dispatched on the ticket's self-describing prefix: `blob…` vs
-`iroh-live:`). Sources and
-sinks are files — no microphone or GUI required (mic input is a later
-extension).
+`live publish` broadcasts a WAV file over iroh-live; `live watch` records a
+live ticket, and `get` consumes any ticket, blob or live (dispatched on the
+ticket's self-describing prefix: `blob…` vs `iroh-live:`). Sources and sinks
+are files — no microphone or GUI required.
+
+```sh
+# Publisher endpoint: prints a bare live ticket (one line) and returns; the
+# daemon keeps broadcasting.
+idfon live publish speech.wav --loop > ticket.txt
+
+# Consumer endpoint: records the broadcast to stdout (or -o FILE).
+idfon live watch "$(cat ticket.txt)" -o copy.wav --duration 30s
+idfon get "$(cat ticket.txt)" -o copy.wav --seconds 30
+```
+
+- The live ticket embeds the publisher's endpoint and broadcast name; it is
+  the subscriber capability. No pairing, grants, or side channel needed —
+  distribute it over any channel (chat, SSH, QR).
+- `--loop` repeats the source indefinitely; without it the broadcast ends
+  when the file does (the publisher stays reachable until stopped).
+- `--name NAME` sets a stable broadcast name; default is
+  `idfon-live-<nanos>`.
+- `live watch --duration` (or `get --seconds`) caps the capture window
+  (default 15 s, max 600 s); it returns when the window ends or the
+  broadcast ends.
+- `--no-relay` disables iroh relay transport entirely: subscribers connect
+  straight to the publisher (loopback/LAN), generating no traffic on n0's
+  public relays (which have unspecified rate limits). Without it, n0's
+  public relays serve as the discovery/hole-punch fallback automatically —
+  media always flows directly, so relays never carry stream bytes in this
+  mode.
+- `--json` on `live publish` returns the id, name, kind, ticket and a
+  wall-clock anchor (`wall_ms`); on a live `get`/`live watch` it includes
+  duration, packet count, arrival jitter, and the playback-UX metrics
+  described below.
 
 Video broadcasts ride the same commands with `--video` (Annex B `.h264`
 recording, `--quality` rendition selection); see
@@ -185,56 +214,30 @@ recording, `--quality` rendition selection); see
 
 ### 1:1 calls
 
-`send PEER --stream` dials a paired peer and publishes on that session only —
+`call PEER` dials a contact and streams a WAV file on that session only —
 session-scoped, so no ticket exists and no third party can subscribe. It
-requires an explicit `live_audio.subscribe` grant for the peer. The callee runs
-`recv --stream`, which blocks waiting for an inbound call and records it:
+requires a `message.send` grant for the peer. The callee runs `answer`,
+which blocks waiting for an inbound call and records it:
 
 ```sh
 # Callee (paired with the caller):
-idfon recv --stream --out call.wav --seconds 15 --wait 30
+idfon answer -o call.wav --duration 15s --timeout 30s
 # Caller:
-idfon send bob --stream --file speech.wav        # blocks until the callee hangs up
+idfon call bob --file speech.wav        # blocks until the callee hangs up
 ```
 
 - The caller returns when the callee hangs up (its capture window ends) or
-  `--seconds` expires; the callee's capture ends when the caller's audio ends
-  or the window ends.
-- `recv --stream --from ENDPOINT_ID` filters callers by endpoint id. Without it,
-  the endpoint does not apply that client-side filter; the daemon's
-  `live_audio.subscribe` grant check still applies.
+  `--duration` expires; the callee's capture ends when the caller's audio
+  ends or the window ends (default 60 s, max 600 s).
+- `call` without `--file` streams stdin (spooled by the CLI).
+- `answer` takes calls from the identity's contacts only; `--from` narrows
+  that to one caller. It takes the caller's endpoint id: a name is passed
+  through unresolved and matches no one. `--timeout` bounds the wait for a
+  caller (default 120 s).
 - Calls ride the daemon's transport endpoint through a side-channel ALPN, so
   they do not require a separate port.
-
-```sh
-# Publisher endpoint: streams FILE (or stdin) as a live broadcast.
-# Prints a bare live ticket (one line) on success.
-idfon send --stream --file speech.wav --loop > ticket.txt
-cat song.flac | idfon send --stream > ticket.txt # stdin is spooled by the CLI
-
-# Consumer endpoint: records the broadcast to stdout (or --out FILE).
-idfon get "$(cat ticket.txt)" > copy.wav
-idfon get "$(cat ticket.txt)" --out copy.wav --seconds 30
-```
-
-- The live ticket embeds the publisher's endpoint and broadcast name; it is
-  the subscriber capability. No pairing, grants, or side channel needed —
-  distribute it over any channel (chat, SSH, QR).
-- `send --stream --loop` repeats the source indefinitely; without it the broadcast ends
-  when the file does (the publisher stays reachable until stopped).
-- `send --stream --name NAME` sets a stable broadcast name; default is
-  `idfon-live-<nanos>`.
-- `get --seconds N` (live tickets) caps the capture window (default 15, max
-  600); the request returns when the window ends or the broadcast ends.
-- `--no-relay` disables iroh relay transport entirely: subscribers connect
-  straight to the publisher (loopback/LAN), generating no traffic on n0's
-  public relays (which have unspecified rate limits). Without it, n0's
-  public relays serve as the discovery/hole-punch fallback automatically —
-  media always flows directly, so relays never carry stream bytes in this
-  mode.
-- `--json` on `stream` includes the publisher id and wall-clock anchor;
-  on `get` of a live ticket it includes duration, packet count, arrival
-  jitter, and the playback-UX metrics described below.
+- Known issue: CLI daemon-to-daemon calls do not connect yet (the 1:1 half
+  of `scripts/video-e2e.sh` fails); broadcasts work.
 
 ### Publisher lifecycle
 
@@ -242,14 +245,15 @@ Publishers run inside the daemon and are kept in an in-memory registry
 (not persisted across daemon restarts):
 
 ```sh
-idfon send --stream --file speech.wav --loop --name radio  # prints the ticket
-idfon send --stream --list                             # list running publishers
-idfon send --stream --stop live-<name>                 # graceful stop
+idfon live publish speech.wav --loop --name radio   # prints the ticket
+idfon live list                                     # id, kind, ticket per broadcast
+idfon live stop live-radio                          # graceful stop
 ```
 
-`stop` sends the underlying iroh session a graceful shutdown before tearing
-it down — dropping the session without it would break subscribers mid-
-stream.
+The id is `live-` plus the broadcast name (without its `idfon-live-`
+prefix). `stop` sends the underlying iroh session a graceful shutdown
+before tearing it down — dropping the session without it would break
+subscribers mid-stream.
 
 ### Implementation notes
 
