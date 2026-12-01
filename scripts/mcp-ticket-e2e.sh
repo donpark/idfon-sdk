@@ -78,10 +78,12 @@ else
   exit 1
 fi
 
-# The ticket's account id is the peer's id; grants are keyed on it (a bare
-# endpoint id would be taken as the grant subject verbatim).
-Q "$A" access grant mcp-agent mcp.transport --json >/dev/null
-SOCK=$(Q "$A" mcp listen --to mcp-agent --json | jq -r .result.socket)
+# Grant and listen by the endpoint id from the ticket. The grant resolves it to
+# the peer, whose id is the ticket's account id, and keys on that id.
+Q "$A" access allow --subject "$AGENT_EP" --capability mcp.transport --json \
+  | jq -e '.result.grants[0].grant.subject == "mcp-agent"' >/dev/null \
+  || { echo "FAIL: a grant by endpoint id did not land on the peer id" >&2; exit 1; }
+SOCK=$(Q "$A" mcp listen --to "$AGENT_EP" --json | jq -r .result.socket)
 if [ -z "$SOCK" ] || [ "$SOCK" = "null" ]; then
   echo "FAIL: mcp.listen returned no socket" >&2
   exit 1
