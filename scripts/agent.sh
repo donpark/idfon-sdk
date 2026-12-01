@@ -82,7 +82,8 @@ list_agents() {
 }
 
 usage() {
-  printf 'Usage: pnpm agent {start|stop|restart|kill|build|clean|list} <agent|all>\n' >&2
+  printf 'Usage: pnpm agent {start|stop|restart|kill|build|clean} <agent|all>\n' >&2
+  printf '       pnpm agent {list|served}\n' >&2
   printf 'Served agents: %s\n' "$(available_agents)" >&2
   printf 'All agents:    %s\n' "$(all_agents)" >&2
   exit 2
@@ -90,6 +91,12 @@ usage() {
 
 if [[ "$action" == list ]]; then
   list_agents
+  exit 0
+fi
+
+# The agents `all` starts, one name per line (for scripts).
+if [[ "$action" == served ]]; then
+  for agent in $(available_agents); do printf '%s\n' "$agent"; done
   exit 0
 fi
 

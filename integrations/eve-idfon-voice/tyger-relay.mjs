@@ -45,6 +45,7 @@ import { exec } from "node:child_process";
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { readFileSync, writeFileSync, unlinkSync, appendFileSync } from "node:fs";
+import { forwardToWrap } from "./wrap-forward.mjs";
 
 const bridge = process.env.IDFON_BRIDGE_URL || "http://127.0.0.1:18766";
 const secret = process.env.IDFON_BRIDGE_SECRET || "m2-test-secret";
@@ -723,7 +724,7 @@ async function mainShape2({ smoke, outPath }) {
       if (!response.ok) log.error("live audio HTTP", { status: response.status });
     },
     ears,
-    wrap: engine.wrap ? forward : null,
+    wrap: engine.wrap ? (text) => forwardToWrap({ bridge, secret, wrap: engine.wrap }, text) : null,
     preamble: process.env.TYGER_PREAMBLE || TRAIT.mouth.preamble || "",
   });
   log.info("listening", { bridge });

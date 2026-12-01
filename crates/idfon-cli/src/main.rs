@@ -1172,18 +1172,16 @@ fn run() -> io::Result<()> {
         Command::Web(WebCmd::Open { target }) => cmd_web_open(socket, &target, identity),
         Command::Recv(args) => {
             if args.stream {
-                cmd_answer(
-                    socket,
-                    args.out.as_ref(),
-                    args.seconds,
-                    args.wait,
-                    args.from.as_deref(),
-                    args.video,
-                    args.quality.as_deref(),
-                    !args.no_relay,
-                    json,
-                    identity,
-                )
+                let answer = AnswerArgs {
+                    from: args.from,
+                    out: args.out,
+                    timeout: args.wait.map(Duration::from_secs),
+                    duration: args.seconds.map(Duration::from_secs),
+                    video: args.video,
+                    quality: args.quality,
+                    no_relay: args.no_relay,
+                };
+                cmd_answer(socket, &answer, json, identity)
             } else {
                 cmd_recv(
                     socket,
@@ -2042,18 +2040,7 @@ fn run() -> io::Result<()> {
             );
             Ok(())
         }
-        Command::Answer(args) => cmd_answer(
-            socket,
-            args.out.as_ref(),
-            args.duration.map(|d| d.as_secs()),
-            args.timeout.map(|d| d.as_secs()),
-            args.from.as_deref(),
-            args.video,
-            args.quality.as_deref(),
-            !args.no_relay,
-            json,
-            identity,
-        ),
+        Command::Answer(args) => cmd_answer(socket, &args, json, identity),
         Command::Rpc { method, params } => {
             let params: Value = match params.as_deref() {
                 None => json!({}),
@@ -3707,25 +3694,20 @@ fn cmd_listen(
 /// selected rendition's encoded H.264 (Annex B).
 fn cmd_answer(
     socket: &str,
-    out: Option<&String>,
-    seconds: Option<u64>,
-    wait: Option<u64>,
-    from: Option<&str>,
-    video: bool,
-    quality: Option<&str>,
-    relay: bool,
+    args: &AnswerArgs,
     json: bool,
     identity: Option<&str>,
 ) -> io::Result<()> {
-    let ext = if video { "h264" } else { "wav" };
+    let out = args.out.as_ref();
+    let ext = if args.video { "h264" } else { "wav" };
     let params = rpc::LiveAnswer {
-        peer: from.map(str::to_owned),
+        peer: args.from.clone(),
         out: out_path(out, "answer", ext),
-        video,
-        relay,
-        quality: quality.map(str::to_owned),
-        seconds,
-        wait,
+        video: args.video,
+        relay: !args.no_relay,
+        quality: args.quality.clone(),
+        seconds: args.duration.map(|d| d.as_secs()),
+        wait: args.timeout.map(|d| d.as_secs()),
     };
     let response = call_plain(socket, &params, identity)?;
     if !response.ok {

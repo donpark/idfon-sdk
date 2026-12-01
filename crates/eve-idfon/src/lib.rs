@@ -404,7 +404,7 @@ type LivePublishers = Arc<Mutex<HashMap<String, LivePublisherEntry>>>;
 
 enum LivePublisherKind {
     Audio(idfon_media::live::LivePublisher),
-    Video(idfon_media::video::VideoPublisher),
+    Video(Box<idfon_media::video::VideoPublisher>),
 }
 
 impl LivePublisherKind {
@@ -455,7 +455,7 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
                 .map(|path| load_ticket(&path))
                 .transpose()?;
             let live_params = load_live_params(live_config.as_deref())?;
-            serve(
+            serve(ServeOptions {
                 socket,
                 allow,
                 allow_file,
@@ -463,9 +463,9 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
                 blob_dir,
                 reply_ticket,
                 live_ttl_secs,
-                Arc::new(live_registry),
+                live_registry: Arc::new(live_registry),
                 live_params,
-            )
+            })
             .await
         }
         Mode::Id => {
@@ -495,11 +495,11 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
             println!(
                 "{}",
                 TicketSpec {
-                    subject: subject,
+                    subject,
                     conversation: None,
                     capabilities: grants,
-                    expires_at: expires_at,
-                    ticket_id: ticket_id.into(),
+                    expires_at,
+                    ticket_id,
                     voice: Some(voice),
                     path_scope: None,
                 }
@@ -851,7 +851,7 @@ fn load_key(path: Option<&Path>, ephemeral: bool) -> Result<IdentityKey> {
     }
 }
 
-async fn serve(
+struct ServeOptions {
     socket: PathBuf,
     allow: Vec<String>,
     allow_file: Option<PathBuf>,
@@ -861,7 +861,20 @@ async fn serve(
     live_ttl_secs: u64,
     live_registry: Arc<live::LiveCallRegistry>,
     live_params: serde_json::Value,
-) -> Result<()> {
+}
+
+async fn serve(options: ServeOptions) -> Result<()> {
+    let ServeOptions {
+        socket,
+        allow,
+        allow_file,
+        key,
+        blob_dir,
+        reply_ticket,
+        live_ttl_secs,
+        live_registry,
+        live_params,
+    } = options;
     if socket.exists() {
         std::fs::remove_file(&socket)
             .with_context(|| format!("remove stale socket {}", socket.display()))?;
@@ -1014,16 +1027,18 @@ async fn serve(
     }
     let transport_task = {
         let transport = Arc::clone(&transport);
-        let targets = Arc::clone(&targets);
-        let seen = Arc::clone(&seen);
-        let rate_limits = Arc::clone(&rate_limits);
-        let out_tx = out_tx.clone();
-        let allow = Arc::clone(&allow);
-        let holder_peer_id = holder_peer_id.clone();
-        let transport_for_calls = Arc::clone(&transport);
-        let key_for_calls = key.clone();
-        let live_registry = Arc::clone(&live_registry);
-        let live_params = live_params.clone();
+        let inbound = Inbound {
+            targets: Arc::clone(&targets),
+            seen: Arc::clone(&seen),
+            rate_limits: Arc::clone(&rate_limits),
+            out_tx: out_tx.clone(),
+            allow: Arc::clone(&allow),
+            holder_peer_id: holder_peer_id.clone(),
+            transport: Arc::clone(&transport),
+            key: key.clone(),
+            live_registry: Arc::clone(&live_registry),
+            live_params: live_params.clone(),
+        };
         tokio::spawn(async move {
             transport
                 .serve_with_peer(move |message, remote_id| {
@@ -1039,21 +1054,8 @@ async fn serve(
                         telemetry = ?message.telemetry,
                     );
                     idfon_telemetry::set_remote_parent(&span, message.trace.as_deref());
-                    handle_message(
-                        message,
-                        remote_id.to_string(),
-                        Arc::clone(&targets),
-                        Arc::clone(&seen),
-                        Arc::clone(&rate_limits),
-                        out_tx.clone(),
-                        allow.clone(),
-                        holder_peer_id.clone(),
-                        Arc::clone(&transport_for_calls),
-                        key_for_calls.clone(),
-                        Arc::clone(&live_registry),
-                        live_params.clone(),
-                    )
-                    .instrument(span)
+                    handle_message(message, remote_id.to_string(), inbound.clone())
+                        .instrument(span)
                 })
                 .await
         })
@@ -1209,8 +1211,10 @@ async fn serve(
                     .ok()
                     .map(|bytes| {
                         let samples: Vec<i16> = bytes
-                            .chunks_exact(2)
-                            .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|pair| i16::from_le_bytes(*pair))
                             .collect();
                         live_audio::append(&peer_id, samples)
                     })
@@ -1397,20 +1401,38 @@ fn load_allow_file(path: &Path) -> Vec<String> {
     peers
 }
 
-async fn handle_message(
-    message: MessageEnvelope,
-    remote_endpoint_id: String,
+/// What every inbound message handler shares: one clone per message.
+#[derive(Clone)]
+struct Inbound {
     targets: Targets,
     seen: Seen,
     rate_limits: RateLimits,
     out_tx: mpsc::Sender<IpcFrame>,
     allow: Arc<RwLock<Vec<String>>>,
     holder_peer_id: String,
-    transport_for_calls: Arc<IrohTransport>,
-    key_for_calls: IdentityKey,
+    transport: Arc<IrohTransport>,
+    key: IdentityKey,
     live_registry: Arc<live::LiveCallRegistry>,
     live_params: serde_json::Value,
+}
+
+async fn handle_message(
+    message: MessageEnvelope,
+    remote_endpoint_id: String,
+    inbound: Inbound,
 ) -> std::result::Result<MessageAck, TransportError> {
+    let Inbound {
+        targets,
+        seen,
+        rate_limits,
+        out_tx,
+        allow,
+        holder_peer_id,
+        transport: transport_for_calls,
+        key: key_for_calls,
+        live_registry,
+        live_params,
+    } = inbound;
     let decoded = message
         .capability_ticket
         .as_deref()
@@ -1912,6 +1934,7 @@ use idfon_protocol::speech::speak_text;
 #[cfg(test)]
 use idfon_protocol::speech::strip_envelopes;
 
+#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
 async fn handle_status(
     request_id: String,
     in_reply_to: String,
@@ -1979,6 +2002,7 @@ async fn handle_status(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
 async fn handle_input(
     request_id: String,
     target_peer_id: String,
@@ -2148,6 +2172,7 @@ fn ticket_for_target(
     ticket.filter(|ticket| ticket.issuer() == target_peer_id)
 }
 
+#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
 async fn handle_peer_send(
     request_id: String,
     target_peer_id: String,
@@ -2309,6 +2334,7 @@ async fn fetch_blob_once(
     Ok(tokio::fs::read(output).await?)
 }
 
+#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
 async fn handle_live_publish(
     request_id: String,
     path: String,
@@ -2331,7 +2357,7 @@ async fn handle_live_publish(
         let (publisher, ticket) =
             idfon_media::video::VideoPublisher::start(&path, &name, relay, presets)
                 .with_context(|| format!("publish live video from {}", path.display()))?;
-        (LivePublisherKind::Video(publisher), ticket)
+        (LivePublisherKind::Video(Box::new(publisher)), ticket)
     } else {
         let (publisher, ticket) =
             idfon_media::live::LivePublisher::start(&path, loop_playback, &name, relay)
@@ -2428,6 +2454,7 @@ async fn handle_live_stop(
 /// Mint a subject-bound capability ticket for `subject` with the holder's key
 /// and return it plus the holder's endpoint address. The agent (not a central
 /// agency) signs its own card, freshly per request.
+#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
 async fn handle_ticket_issue(
     request_id: String,
     subject: String,
@@ -2450,7 +2477,7 @@ async fn handle_ticket_issue(
         conversation: None,
         capabilities: grants,
         expires_at: None,
-        ticket_id: (format!("eve-ticket-{}", now_seconds())).into(),
+        ticket_id: format!("eve-ticket-{}", now_seconds()),
         voice: Some(voice.clone()),
         path_scope: None,
     }
@@ -2459,7 +2486,7 @@ async fn handle_ticket_issue(
         .send(IpcFrame::TicketIssueResult {
             request_id,
             ticket: serde_json::to_value(&ticket)?,
-            endpoint_addr: serde_json::to_value(&transport.endpoint().addr())?,
+            endpoint_addr: serde_json::to_value(transport.endpoint().addr())?,
         })
         .await
         .map_err(|_| anyhow!("IPC client disconnected"))?;

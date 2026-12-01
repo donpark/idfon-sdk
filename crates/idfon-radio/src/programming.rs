@@ -82,6 +82,10 @@ impl Schedule {
         self.slots.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
     /// The slot whose start is the latest at or before `now` (within a day).
     pub fn active(&self, now: NaiveDateTime) -> Option<(&Slot, NaiveDateTime)> {
         let mut best: Option<(&Slot, NaiveDateTime)> = None;
@@ -94,7 +98,7 @@ impl Schedule {
                     continue;
                 }
                 let start = date.and_time(slot.at);
-                if start <= now && best.map_or(true, |(_, best)| start >= best) {
+                if start <= now && best.is_none_or(|(_, best)| start >= best) {
                     best = Some((slot, start));
                 }
             }
@@ -114,7 +118,7 @@ impl Schedule {
                     continue;
                 }
                 let start = date.and_time(slot.at);
-                if start > now && next.map_or(true, |next| start < next) {
+                if start > now && next.is_none_or(|next| start < next) {
                     next = Some(start);
                 }
             }

@@ -5,6 +5,7 @@ runs them:
 
 ```sh
 pnpm agent list                 # every agent, its status, port and voice mode
+pnpm agent served               # the agents `all` starts, one per line (for scripts)
 pnpm agent start <agent>        # serve it (holder + bridge + Eve), prints pairing lines
 pnpm agent stop|restart|kill <agent>
 pnpm agent build|clean <agent|all>
