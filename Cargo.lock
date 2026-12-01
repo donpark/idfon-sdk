@@ -2391,6 +2391,7 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
+ "hex",
  "idfon-config",
  "idfon-protocol",
  "iroh",
@@ -2461,7 +2462,6 @@ version = "0.15.0"
 dependencies = [
  "anyhow",
  "bytes",
- "futures-util",
  "idfon-core",
  "idfon-protocol",
  "iroh",
