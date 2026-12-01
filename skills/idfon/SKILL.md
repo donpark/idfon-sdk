@@ -9,7 +9,11 @@ description: Use the idfon CLI to message contacts, send and receive files, shar
 (`IDFON_NO_AUTOSTART=1` makes that an error). You act as
 one **identity** (one you); the people and agents you talk to are **peers**. Name a
 peer by its name, alias or id anywhere a command takes `PEER`.
-Commands print short human text; add `--json` for machine output.
+Commands print short human text; add `--json` for machine output: one JSON
+envelope on stdout, `{"ok": true, "result": {...}}` or, with a non-zero exit,
+`{"ok": false, "error": {"code", "message", "next": [hint]}}`. `inbox -f`
+prints one JSON event per line instead. Without `-o`, `--json` saves files
+(`get`, `recv`, `answer`) to a temp file and names it in `result.out`.
 
 ## Everyday commands
 ```
@@ -79,7 +83,8 @@ idfon visibility --photo off        # hide your photo from everyone by default
   yourself.
 
 ## When things fail
-Errors end with a `hint:` line naming the command that helps. Common ones:
+Errors print `idfon: <error>`, then often a `hint:` line naming the command
+that helps (with `--json`: `error.message` and `error.next`). Common ones:
 - `no peer named "x"`: names are exact; `idfon peer list` shows contacts.
 - `CapabilityDenied: message.send capability denied`: you may not message
   them; `idfon access check PEER` shows it. Granting needs the user's OK.
@@ -94,6 +99,8 @@ Errors end with a `hint:` line naming the command that helps. Common ones:
 - `no contact.request within 30s` (from `idfon wait`): nothing arrived; run it
   again or pass a longer `--timeout`.
 - `hint: ... unknown to the running daemon`: run `idfon shutdown`, then retry.
+- `no data on stdin; pass FILE`: `put`, `send --file` and `call` read stdin
+  when given no file; pass the file (MCP tool calls have no stdin).
 
 ## Notes
 - Durations: `30s`, `5m`, `1m30s`, `500ms`, `2h`, `30d`. Dates: `2026-12-31`.

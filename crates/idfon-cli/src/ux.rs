@@ -13,7 +13,7 @@ use crate::{call_plain, request_error};
 pub fn ok_result(response: Response) -> io::Result<Value> {
     match response.body {
         ResponseBody::Success { result, .. } => Ok(result),
-        ResponseBody::Failure { .. } => Err(io::Error::other(request_error(&response))),
+        ResponseBody::Failure { .. } => Err(request_error(&response)),
     }
 }
 
@@ -179,6 +179,7 @@ pub fn cmd_inbox(
         from.as_ref()
             .is_none_or(|peer| peer_matches(peer, event["data"]["peer_id"].as_str().unwrap_or("")))
     };
+    // --json: one envelope (`messages`), or with -f one event per line.
     let print = |event: &Value| {
         if json {
             println!("{event}");
@@ -208,8 +209,12 @@ pub fn cmd_inbox(
     if new && skip > 0 && !json {
         eprintln!("({skip} earlier new messages not shown; raise -n to see them)");
     }
-    for event in &events[skip..] {
-        print(event);
+    if json && !follow {
+        crate::print_result(serde_json::json!({"messages": &events[skip..], "not_shown": skip}))?;
+    } else {
+        for event in &events[skip..] {
+            print(event);
+        }
     }
     if let (Some(mark), Some(cursor)) = (&mark, &newest) {
         mark.save(cursor);

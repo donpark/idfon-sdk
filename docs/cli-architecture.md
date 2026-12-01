@@ -82,9 +82,17 @@ The CLI is judged by how easily an agent uses it from the skill alone
   the tools, so any call may be a prompt injection; these stay terminal-only.
   The skill is the server's instructions. Code:
   `crates/idfon-cli/src/mcp_server.rs`.
-- **Errors name the next command**: daemon errors print a `hint:` line
-  (`hint_for` in `main.rs`), and timeouts say how to keep waiting
-  (`idfon card wait … --card ID`, `idfon inbox --from bob --new`).
+- **Errors name the next command**: an error prints once, `idfon: <error>`,
+  then for daemon errors a `hint:` line (`hint_for` in `main.rs`); timeouts
+  say how to keep waiting (`idfon card wait … --card ID`, `idfon inbox --from
+  bob --new`).
+- **`--json` is one envelope**: every command prints one JSON value on
+  stdout in the daemon's `Response` shape, errors included (`ok: false`,
+  `error.code`/`message`, the hint in `error.next`, non-zero exit). Results
+  the CLI composes (`card send`, `ask`, `doctor`, `config`, `inbox`, …) use
+  `id: "cli"` and the command as `operation`. `inbox -f` and `events
+  --follow` stream one JSON object per line. Under `idfon mcp server` a
+  `json: true` call returns only that envelope.
 - **Every wait has a deadline**: `wait` (default 30s) and `operation wait`
   (default 60s) take `--timeout DURATION` and exit non-zero when it passes
   (`no contact.request within 30s`). The daemon caps one `event.wait` and

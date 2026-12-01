@@ -4,9 +4,11 @@
 //! MCP surface never falls behind the CLI: `peer add` is the tool `peer_add`,
 //! its positionals and flags are the tool's arguments. A call runs this same
 //! binary with those arguments and returns what it printed (`json: true` adds
-//! `--json`). A denied call comes back as a tool error with the daemon's
-//! message. The daemon trusts every local caller, so the commands that
-//! reconfigure it are not tools (see [`EXCLUDED`]).
+//! `--json`: the text is then exactly one JSON envelope, errors included). A
+//! denied call comes back as a tool error with the daemon's message and hint.
+//! Calls get no stdin, so a command that reads it fails ("no data on stdin;
+//! pass FILE") rather than sending nothing. The daemon trusts every local
+//! caller, so the commands that reconfigure it are not tools (see [`EXCLUDED`]).
 //!
 //! Speaks MCP `2026-07-28` (`server/discover`, `_meta` on every request) and
 //! the older `initialize` handshake, for clients that still use it.
@@ -190,7 +192,7 @@ impl Tool {
         }
         properties.insert(
             "json".into(),
-            json!({"type": "boolean", "description": "Machine output (the full response envelope) instead of short text"}),
+            json!({"type": "boolean", "description": "Machine output: one JSON envelope ({ok, result} or {ok: false, error: {code, message, next}}) instead of short text"}),
         );
         json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
     }
@@ -399,8 +401,10 @@ fn call(tools: &[Tool], globals: &[String], id: &Value, params: &Value) -> Value
 }
 
 /// Runs `idfon GLOBALS ARGV` with no stdin; returns stdout plus stderr (hints
-/// and errors go there) and whether it failed.
+/// and errors go there) and whether it failed. With `--json` stdout holds the
+/// whole answer (errors too), so stderr's notes are left out of it.
 fn run(globals: &[String], argv: &[String]) -> (String, bool) {
+    let json = argv.first().is_some_and(|arg| arg == "--json");
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => return (format!("cannot find the idfon binary: {error}"), true),
@@ -417,7 +421,7 @@ fn run(globals: &[String], argv: &[String]) -> (String, bool) {
         ),
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.trim().is_empty() {
+    if !stderr.trim().is_empty() && !(json && !text.trim().is_empty()) {
         text.push_str(&stderr);
     }
     let failed = !output.status.success();

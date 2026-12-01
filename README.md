@@ -80,21 +80,21 @@ idfon peer list
 idfon peer add <endpoint-id-or-address> --name bob
 
 # Store data and retrieve it by ticket
-idfon put --file recording.wav > ticket.txt
-idfon get "$(cat ticket.txt)" --out copy.wav
+idfon put recording.wav > ticket.txt
+idfon get "$(cat ticket.txt)" -o copy.wav
 
 # Send text or a signaled file to a peer
-idfon send bob --text "hello"
+idfon send bob "hello"
 idfon send bob --file notes.pdf
-idfon recv --out notes.pdf
+idfon recv -o notes.pdf
 
-# Publish or receive live audio
-idfon send --stream --file audio.wav --loop > live-ticket.txt
-idfon get "$(cat live-ticket.txt)" --out capture.wav
+# Publish or record live audio
+idfon live publish audio.wav --loop > live-ticket.txt
+idfon live watch "$(cat live-ticket.txt)" -o capture.wav
 
-# A session-scoped 1:1 stream
-idfon send bob --stream --file audio.wav
-idfon recv --stream --out reply.wav
+# A session-scoped 1:1 call
+idfon call bob --file audio.wav
+idfon answer -o reply.wav
 ```
 
 `put` stores data and prints a `BlobTicket`. `get` fetches a blob ticket to
@@ -106,12 +106,18 @@ data does not go through the chat message path.
 require the relevant local capability grants. See
 [CLI data transfer](docs/cli-data.md) for pairing and transfer details.
 
-`send --stream` without a peer publishes live audio and prints an
-`iroh-live:` ticket. With a peer it opens a session-scoped 1:1 stream instead.
-`recv --stream` accepts that stream. The CLI supports file sources. The native
-clients provide microphone capture, not this command. Use
-`send --stream --video` for video broadcasts. See
+`live publish` broadcasts a file and prints an `ilv1:` ticket; it returns and
+the daemon keeps broadcasting until `idfon live stop ID` (`live list` shows
+them). `live watch TICKET` records a broadcast. `call PEER` opens a
+session-scoped 1:1 stream instead, and `answer` takes it. The CLI supports
+file sources. The native clients provide microphone capture, not this
+command. `live publish --video` broadcasts video. See
 [video media](docs/video-media.md).
+
+With `--json`, every command prints one JSON envelope on stdout, errors
+included: `{"ok": true, "result": …}` or `{"ok": false, "error": {"code",
+"message", "next"}}` with a non-zero exit. `inbox -f` and `events --follow`
+print one JSON object per line.
 
 Useful operational commands:
 
