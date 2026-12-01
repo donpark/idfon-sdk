@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as StdCommand, Stdio},
     sync::OnceLock,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use clap::{Parser, Subcommand};
@@ -179,8 +179,8 @@ enum Command {
     Contact(ContactCmd),
     /// Fetch daemon events (follow with --follow)
     Events(EventsArgs),
-    /// Block until a matching event arrives (--json prints the Response envelope,
-    /// like events without --follow)
+    /// Block until a matching event arrives (`wait --type contact.request`); exits
+    /// non-zero if none arrives within --timeout
     Wait(WaitArgs),
     /// Track async operations
     #[command(subcommand)]
@@ -307,7 +307,7 @@ enum CardCmd {
         #[arg(long)]
         card: Option<String>,
         /// How long to wait (default 5m)
-        #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait, default_value = "5m")]
+        #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "5m")]
         timeout: Duration,
     },
 }
@@ -350,7 +350,7 @@ struct CardSendArgs {
     #[arg(long)]
     wait: bool,
     /// How long --wait waits (default 5m)
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait, default_value = "5m")]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "5m")]
     timeout: Duration,
 }
 
@@ -373,7 +373,7 @@ struct AskArgs {
     #[arg(long, default_value = "Deny")]
     deny: String,
     /// How long to wait; no answer counts as no (default 5m)
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait, default_value = "5m")]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "5m")]
     timeout: Duration,
 }
 
@@ -536,7 +536,7 @@ struct SendArgs {
     #[arg(long)]
     wait: bool,
     /// How long --wait waits (default 60s)
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait, default_value = "60s")]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "60s")]
     timeout: Duration,
     /// Legacy: use `idfon live publish` / `idfon call`
     #[arg(long, hide = true)]
@@ -590,13 +590,11 @@ struct RecvArgs {
     #[arg(long, short = 'o')]
     out: Option<String>,
     /// Take a file that already arrived within this window (default 2m)
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait, default_value = "2m")]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "2m")]
     since: Duration,
-    /// Give up waiting after this long (default 60s)
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait)]
-    timeout: Option<Duration>,
-    #[arg(long = "timeout-ms", hide = true)]
-    timeout_ms: Option<u64>,
+    /// Give up waiting after this long
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "60s")]
+    timeout: Duration,
     /// Legacy: use `idfon answer`
     #[arg(long, hide = true)]
     stream: bool,
@@ -676,7 +674,7 @@ enum LiveCmd {
         #[arg(long, short = 'o')]
         out: Option<String>,
         /// Stop after this long (default 15s)
-        #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait)]
+        #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
         duration: Option<Duration>,
         #[arg(long)]
         video: bool,
@@ -696,7 +694,7 @@ struct CallArgs {
     #[arg(long)]
     file: Option<String>,
     /// Hang up after this long
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait)]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
     duration: Option<Duration>,
     #[arg(long = "no-relay")]
     no_relay: bool,
@@ -711,10 +709,10 @@ struct AnswerArgs {
     #[arg(long, short = 'o')]
     out: Option<String>,
     /// Give up if nobody calls within this long
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait)]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
     timeout: Option<Duration>,
     /// Stop recording after this long
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_wait)]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
     duration: Option<Duration>,
     #[arg(long)]
     video: bool,
@@ -820,28 +818,28 @@ enum RoomCallCmd {
 
 #[derive(clap::Args)]
 struct WaitArgs {
+    /// Event type, e.g. message.received or contact.request (default: any)
     #[arg(long = "type")]
     event_type: Option<String>,
     /// Only events after this cursor (default: only events newer than now)
     #[arg(long)]
     after: Option<String>,
-    #[arg(long = "timeout-ms")]
-    timeout_ms: Option<u64>,
+    /// Give up after this long
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "30s")]
+    timeout: Duration,
 }
 
 #[derive(Subcommand)]
 enum OperationCmd {
     /// Fetch operation state
-    Get {
-        operation_id: String,
-        #[arg(long = "timeout-ms")]
-        timeout_ms: Option<u64>,
-    },
-    /// Poll an operation until it reaches a terminal state
+    Get { operation_id: String },
+    /// Wait until an operation is delivered, failed, expired or cancelled; exits
+    /// non-zero if it is still pending after --timeout
     Wait {
         operation_id: String,
-        #[arg(long = "timeout-ms")]
-        timeout_ms: Option<u64>,
+        /// Give up after this long
+        #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "60s")]
+        timeout: Duration,
     },
     /// Cancel an operation
     Cancel { operation_id: String },
@@ -981,35 +979,12 @@ struct PublishArgs {
     token: Option<String>,
     /// Rental term, e.g. 30d, 12h, 90m (the edge may cap it). User publishes
     /// default to 24h; without a paid tier a user pin cannot exceed that.
-    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_seconds)]
     expires_in: Option<u64>,
     /// Operational file: never expires (requires the edge operations token,
     /// IDFON_FILES_OPS_TOKEN).
     #[arg(long, conflicts_with = "expires_in")]
     permanent: bool,
-}
-
-/// `30d`, `12h`, `90m`, `60s`; a bare number is seconds.
-fn parse_duration(value: &str) -> Result<u64, String> {
-    let split = value
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(value.len());
-    let (digits, unit) = value.split_at(split);
-    let amount: u64 = digits
-        .parse()
-        .map_err(|_| format!("invalid duration {value:?}"))?;
-    let scale = match unit {
-        "" | "s" => 1,
-        "m" => 60,
-        "h" => 3_600,
-        "d" => 86_400,
-        "w" => 604_800,
-        _ => return Err(format!("invalid duration unit {unit:?} (use s, m, h, d, w)")),
-    };
-    amount
-        .checked_mul(scale)
-        .filter(|seconds| *seconds > 0)
-        .ok_or_else(|| format!("invalid duration {value:?}"))
 }
 
 #[derive(clap::Args)]
@@ -1188,9 +1163,7 @@ fn run() -> io::Result<()> {
                     args.out.as_ref(),
                     args.from.as_deref(),
                     args.since,
-                    args.timeout
-                        .or(args.timeout_ms.map(Duration::from_millis))
-                        .unwrap_or(Duration::from_secs(60)),
+                    args.timeout,
                     identity,
                 )
             }
@@ -1203,52 +1176,11 @@ fn run() -> io::Result<()> {
             json,
             identity,
         ),
-        Command::Wait(args) => {
-            // Default: only events newer than now (an old match would return
-            // at once and look like a fresh one).
-            let after = args.after.or_else(|| ux::latest_cursor(socket, identity));
-            let params = rpc::EventWait {
-                after,
-                event_type: args.event_type,
-                timeout_ms: args.timeout_ms,
-                ..Default::default()
-            };
-            let response = call(socket, &params, identity, cli.stdin_json)?;
-            finish(response, json)
-        }
+        Command::Wait(args) => cmd_wait(socket, args, json, identity, cli.stdin_json),
         Command::Operation(OperationCmd::Wait {
             operation_id,
-            timeout_ms,
-        }) => {
-            let request = request_for(
-                &rpc::OperationWait {
-                    operation_id,
-                    timeout_ms,
-                },
-                identity,
-            );
-            let mut client = connect_or_start_daemon(socket)?;
-            let payload = encode_json(&request).map_err(io::Error::other)?;
-            let mut response = read_json(&mut client, &payload)?;
-            loop {
-                let terminal = match &response.body {
-                    ResponseBody::Success { result, .. } => result
-                        .get("operation")
-                        .and_then(|value| value.get("status"))
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|status| {
-                            matches!(status, "delivered" | "failed" | "expired" | "cancelled")
-                        }),
-                    _ => true,
-                };
-                if terminal {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                response = read_json(&mut client, &payload)?;
-            }
-            finish(response, json)
-        }
+            timeout,
+        }) => cmd_operation_wait(socket, operation_id, timeout, json, identity),
         Command::Status => finish(
             call(socket, &rpc::DaemonStatus {}, identity, cli.stdin_json)?,
             json,
@@ -1731,15 +1663,12 @@ fn run() -> io::Result<()> {
                 send_payload(socket, cli.stdin_json, &args, peer, json, identity)
             }
         }
-        Command::Operation(OperationCmd::Get {
-            operation_id,
-            timeout_ms,
-        }) => finish(
+        Command::Operation(OperationCmd::Get { operation_id }) => finish(
             call(
                 socket,
                 &rpc::OperationGet {
                     operation_id,
-                    timeout_ms,
+                    timeout_ms: None,
                 },
                 identity,
                 cli.stdin_json,
@@ -2008,7 +1937,7 @@ fn run() -> io::Result<()> {
                 socket,
                 &ticket,
                 out.as_ref(),
-                duration.map(|d| d.as_secs()),
+                duration.map(ux::ceil_secs),
                 video,
                 quality.as_deref(),
                 !no_relay,
@@ -2026,7 +1955,7 @@ fn run() -> io::Result<()> {
                 file,
                 video: false,
                 relay: !args.no_relay,
-                seconds: args.duration.map(|d| d.as_secs()),
+                seconds: args.duration.map(ux::ceil_secs),
                 delivery: Some(DeliveryPolicy::default()),
             };
             let response = call_plain(socket, &params, identity)?;
@@ -2263,6 +2192,89 @@ fn cmd_request(
             println!("{}", if unblocked { "unblocked" } else { "was not blocked" });
             Ok(())
         }
+    }
+}
+
+/// `idfon wait`: the daemon caps one `event.wait` (30 s by default, 5 min at
+/// most) and then answers with no events, so wait in rounds until --timeout.
+fn cmd_wait(
+    socket: &str,
+    args: WaitArgs,
+    json: bool,
+    identity: Option<&str>,
+    stdin_json: bool,
+) -> io::Result<()> {
+    // Default: only events newer than now (an old match would return at once
+    // and look like a fresh one).
+    let after = args.after.or_else(|| ux::latest_cursor(socket, identity));
+    let deadline = Instant::now() + args.timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let params = rpc::EventWait {
+            after: after.clone(),
+            event_type: args.event_type.clone(),
+            timeout_ms: Some(remaining.as_millis().clamp(1, 300_000) as u64),
+            ..Default::default()
+        };
+        let response = call(socket, &params, identity, stdin_json)?;
+        let matched = match &response.body {
+            ResponseBody::Success { result, .. } => {
+                result["events"].as_array().is_some_and(|events| !events.is_empty())
+            }
+            ResponseBody::Failure { .. } => true,
+        };
+        // --stdin-json replaced the params (stdin is read once): one round.
+        if matched || stdin_json || Instant::now() >= deadline {
+            if !matched && !stdin_json {
+                let what = args.event_type.as_deref().unwrap_or("event");
+                return Err(io::Error::other(format!(
+                    "no {what} within {}",
+                    ux::human_duration(args.timeout)
+                )));
+            }
+            return finish(response, json);
+        }
+    }
+}
+
+/// `idfon operation wait`: polls until the operation is terminal. The daemon
+/// answers `operation.wait` at once (it ignores `timeout_ms`), so the
+/// deadline lives here.
+fn cmd_operation_wait(
+    socket: &str,
+    operation_id: String,
+    timeout: Duration,
+    json: bool,
+    identity: Option<&str>,
+) -> io::Result<()> {
+    let request = request_for(
+        &rpc::OperationWait {
+            operation_id: operation_id.clone(),
+            timeout_ms: None,
+        },
+        identity,
+    );
+    let deadline = Instant::now() + timeout;
+    let mut client = connect_or_start_daemon(socket)?;
+    let payload = encode_json(&request).map_err(io::Error::other)?;
+    loop {
+        let response = read_json(&mut client, &payload)?;
+        let status = match &response.body {
+            ResponseBody::Success { result, .. } => {
+                result["operation"]["status"].as_str().unwrap_or_default().to_owned()
+            }
+            ResponseBody::Failure { .. } => return finish(response, json),
+        };
+        if matches!(status.as_str(), "delivered" | "failed" | "expired" | "cancelled") {
+            return finish(response, json);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "operation {operation_id} is still {status} after {}",
+                ux::human_duration(timeout)
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -2734,12 +2746,22 @@ fn start_mac_app(socket: &str) -> Option<Client> {
 /// daemon, not one daemon per command), but shuts itself down after
 /// DAEMON_IDLE_EXIT_SECS with no connected clients; the next command
 /// restarts it. IDFON_IDLE_EXIT_SECS=0 disables the idle exit.
+/// IDFON_NO_AUTOSTART=1 never starts or restarts a daemon: a script that
+/// runs its own idfond polls it without racing a second one onto its data dir.
 fn connect_or_start_daemon(socket: &str) -> io::Result<Client> {
     match Client::connect(socket) {
         Ok(client) => restart_if_stale(socket, client),
+        Err(ClientError::Connect(_)) if autostart_disabled() => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no daemon is listening on {socket} (IDFON_NO_AUTOSTART=1: start idfond first)"),
+        )),
         Err(ClientError::Connect(_)) => start_daemon(socket),
         Err(other) => Err(io::Error::other(other.to_string())),
     }
+}
+
+fn autostart_disabled() -> bool {
+    idfon_config::flag("IDFON_NO_AUTOSTART") == Some(true)
 }
 
 /// Checked once per CLI run: the first connection only.
@@ -2750,7 +2772,7 @@ static FRESHNESS_CHECKED: OnceLock<()> = OnceLock::new();
 /// connected; otherwise keeps `client`. An app's in-process daemon, a daemon
 /// a script started, and a busy one are never restarted.
 fn restart_if_stale(socket: &str, mut client: Client) -> io::Result<Client> {
-    if FRESHNESS_CHECKED.set(()).is_err() {
+    if FRESHNESS_CHECKED.set(()).is_err() || autostart_disabled() {
         return Ok(client);
     }
     let request = Request::call("cli-fresh", &rpc::DaemonStatus {});
@@ -3706,8 +3728,8 @@ fn cmd_answer(
         video: args.video,
         relay: !args.no_relay,
         quality: args.quality.clone(),
-        seconds: args.duration.map(|d| d.as_secs()),
-        wait: args.timeout.map(|d| d.as_secs()),
+        seconds: args.duration.map(ux::ceil_secs),
+        wait: args.timeout.map(ux::ceil_secs),
     };
     let response = call_plain(socket, &params, identity)?;
     if !response.ok {
@@ -3782,14 +3804,4 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn parses_rental_durations() {
-        assert_eq!(parse_duration("60"), Ok(60));
-        assert_eq!(parse_duration("45m"), Ok(2_700));
-        assert_eq!(parse_duration("12h"), Ok(43_200));
-        assert_eq!(parse_duration("30d"), Ok(2_592_000));
-        assert!(parse_duration("0d").is_err());
-        assert!(parse_duration("30y").is_err());
-        assert!(parse_duration("d").is_err());
-    }
 }

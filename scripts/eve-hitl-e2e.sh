@@ -193,7 +193,7 @@ send_response() {
   send_response_json=$("$NUF" --socket "$A" send "$HOLDER_PID" --text "$1" \
     --idempotency-key "$2" --capability-ticket "$HOLDER_TICKET" --retries 5 --json)
   send_response_op=$(printf '%s' "$send_response_json" | jq -r '.result.operation_id // .operation_id')
-  "$NUF" --socket "$A" operation wait "$send_response_op" --timeout-ms 60000 --json >"$3"
+  "$NUF" --socket "$A" operation wait "$send_response_op" --timeout 60s --json >"$3"
 }
 
 hitl_response() {

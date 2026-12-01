@@ -38,7 +38,7 @@ B="$work/b/idfond.sock"
 Q() { "$NUF" --socket "$1" "${@:2}"; }
 
 mkdir -p "$work/a" "$work/b"
-"$NUF" --socket "$A" --data-dir "$work/a" >"$work/a.log" 2>&1 &
+"$core_target/release/idfond" --socket "$A" --data-dir "$work/a" >"$work/a.log" 2>&1 &
 pids="$pids $!"
 IDFON_MCP_COMMAND="python3 $root/scripts/mcp-fixture.py server" \
   "$core_target/release/idfond" --socket "$B" --data-dir "$work/b" >"$work/b.log" 2>&1 &

@@ -42,7 +42,9 @@ Key facts:
 - **CLI is a thin client**: `crates/idfon-cli` only parses args and maps them onto
   daemon methods; all networking lives in `idfond`. The CLI auto-starts `idfond`
   (located next to its own binary) which exits after an idle timeout when no
-  clients remain.
+  clients remain. `IDFON_NO_AUTOSTART=1` turns that off (an error instead):
+  `scripts/lib/core.sh` sets it, so a script polling its own daemon never
+  races a second one onto the same data dir.
 - **One daemon, many clients**: the mac app, native-SDK app, and CLI all share the
   default `/tmp/idfon/idfond.sock` and can talk to the same daemon.
 - **No win32**: idfond IPC is a Unix socket (`std::os::unix`); Windows needs a
@@ -83,6 +85,11 @@ The CLI is judged by how easily an agent uses it from the skill alone
 - **Errors name the next command**: daemon errors print a `hint:` line
   (`hint_for` in `main.rs`), and timeouts say how to keep waiting
   (`idfon card wait … --card ID`, `idfon inbox --from bob --new`).
+- **Every wait has a deadline**: `wait` (default 30s) and `operation wait`
+  (default 60s) take `--timeout DURATION` and exit non-zero when it passes
+  (`no contact.request within 30s`). The daemon caps one `event.wait` and
+  answers `operation.wait` at once, so the CLI waits in rounds. Durations read
+  `30s`, `1m30s`, `500ms`, `2h`, `30d`, as `human_duration` prints them.
 - **`inbox --new`** shows messages since the last `inbox --new`; the mark is a
   cursor in `<idfon home>/cli/`, per daemon socket, identity and `--from`.
 - **A stale daemon restarts itself**: when the daemon the CLI autostarted

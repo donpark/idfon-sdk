@@ -272,10 +272,12 @@ impl SeenMark {
     }
 }
 
-/// `90s` → `1m30s`, `300s` → `5m`, `7200s` → `2h`: durations as people type them.
+/// `90s` → `1m30s`, `300s` → `5m`, `7200s` → `2h`, `0.3s` → `300ms`:
+/// durations as people type them ([`parse_duration`] reads them back).
 pub fn human_duration(duration: Duration) -> String {
     let secs = duration.as_secs();
     let (hours, minutes, seconds) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let millis = duration.subsec_millis();
     let mut out = String::new();
     if hours > 0 {
         out.push_str(&format!("{hours}h"));
@@ -283,8 +285,14 @@ pub fn human_duration(duration: Duration) -> String {
     if minutes > 0 {
         out.push_str(&format!("{minutes}m"));
     }
-    if seconds > 0 || out.is_empty() {
+    if seconds > 0 {
         out.push_str(&format!("{seconds}s"));
+    }
+    if millis > 0 {
+        out.push_str(&format!("{millis}ms"));
+    }
+    if out.is_empty() {
+        out.push_str("0s");
     }
     out
 }
@@ -333,14 +341,56 @@ pub fn parse_expiry(value: &str) -> Result<String, String> {
     if value.contains('T') {
         return Ok(value.to_owned());
     }
-    crate::parse_duration(value)
+    parse_seconds(value)
         .map(|secs| rfc3339(unix_now() + secs))
         .map_err(|_| format!("invalid expiry {value:?}: use 2026-12-31, an RFC 3339 time, or 30d"))
 }
 
-/// `--timeout` style durations: `30s`, `5m`, `2h`; a bare number is seconds.
-pub fn parse_wait(value: &str) -> Result<Duration, String> {
-    crate::parse_duration(value).map(Duration::from_secs)
+/// A duration as people type it and [`human_duration`] prints it: `30s`,
+/// `5m`, `1m30s`, `500ms`, `2h`, `30d`, `1w`. Segments add up; a bare number
+/// is seconds. Zero is refused.
+pub fn parse_duration(value: &str) -> Result<Duration, String> {
+    let invalid = || format!("invalid duration {value:?} (e.g. 30s, 5m, 1m30s, 500ms, 2h, 30d)");
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = value.parse().map_err(|_| invalid())?;
+        return Some(Duration::from_secs(secs))
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(invalid);
+    }
+    let mut total = Duration::ZERO;
+    let mut rest = value;
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let unit_len = rest[digits..].find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len() - digits);
+        let (amount, unit) = (&rest[..digits], &rest[digits..digits + unit_len]);
+        let amount: u64 = amount.parse().map_err(|_| invalid())?;
+        let segment = match unit {
+            "ms" => Duration::from_millis(amount),
+            "s" => Duration::from_secs(amount),
+            "m" => Duration::from_secs(amount.checked_mul(60).ok_or_else(invalid)?),
+            "h" => Duration::from_secs(amount.checked_mul(3_600).ok_or_else(invalid)?),
+            "d" => Duration::from_secs(amount.checked_mul(86_400).ok_or_else(invalid)?),
+            "w" => Duration::from_secs(amount.checked_mul(604_800).ok_or_else(invalid)?),
+            _ => return Err(format!("invalid duration unit {unit:?} in {value:?} (use ms, s, m, h, d, w)")),
+        };
+        total = total.checked_add(segment).ok_or_else(invalid)?;
+        rest = &rest[digits + unit_len..];
+    }
+    Some(total).filter(|total| !total.is_zero()).ok_or_else(invalid)
+}
+
+/// Whole seconds for a daemon field that takes them, rounded up (`500ms` is 1).
+pub fn ceil_secs(duration: Duration) -> u64 {
+    duration.as_secs() + u64::from(duration.subsec_nanos() > 0)
+}
+
+/// [`parse_duration`] in whole seconds, at least one (rental terms, expiry).
+pub fn parse_seconds(value: &str) -> Result<u64, String> {
+    let secs = parse_duration(value)?.as_secs();
+    if secs == 0 {
+        return Err(format!("invalid duration {value:?}: at least 1s"));
+    }
+    Ok(secs)
 }
 
 /// A path the daemon can open: relative paths are resolved here, because
@@ -387,6 +437,44 @@ mod tests {
         assert_eq!(human_duration(Duration::from_secs(90)), "1m30s");
         assert_eq!(human_duration(Duration::from_secs(7200)), "2h");
         assert_eq!(human_duration(Duration::from_secs(0)), "0s");
+        assert_eq!(human_duration(Duration::from_millis(300)), "300ms");
+        assert_eq!(human_duration(Duration::from_millis(61_500)), "1m1s500ms");
+    }
+
+    #[test]
+    fn durations_parse_compound_segments_and_ms() {
+        let secs = Duration::from_secs;
+        assert_eq!(parse_duration("60"), Ok(secs(60)));
+        assert_eq!(parse_duration("30s"), Ok(secs(30)));
+        assert_eq!(parse_duration("45m"), Ok(secs(2_700)));
+        assert_eq!(parse_duration("12h"), Ok(secs(43_200)));
+        assert_eq!(parse_duration("30d"), Ok(secs(2_592_000)));
+        assert_eq!(parse_duration("1w"), Ok(secs(604_800)));
+        assert_eq!(parse_duration("1m30s"), Ok(secs(90)));
+        assert_eq!(parse_duration("1h30m"), Ok(secs(5_400)));
+        assert_eq!(parse_duration("2h0m5s"), Ok(secs(7_205)));
+        assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
+        assert_eq!(parse_duration("1s500ms"), Ok(Duration::from_millis(1_500)));
+        for bad in ["", "0", "0s", "0d", "d", "ms", "30y", "1m30", "1.5s", "-5s", "5 s", "s5"] {
+            assert!(parse_duration(bad).is_err(), "{bad:?} should not parse");
+        }
+        assert!(parse_duration("99999999999999999999w").is_err());
+    }
+
+    #[test]
+    fn human_durations_parse_back() {
+        for ms in [1, 300, 1_000, 59_000, 90_000, 3_600_000, 3_661_250, 7_200_000] {
+            let duration = Duration::from_millis(ms);
+            assert_eq!(parse_duration(&human_duration(duration)), Ok(duration));
+        }
+    }
+
+    #[test]
+    fn seconds_are_whole_and_positive() {
+        assert_eq!(parse_seconds("30d"), Ok(2_592_000));
+        assert_eq!(parse_seconds("1m30s"), Ok(90));
+        assert!(parse_seconds("500ms").is_err());
+        assert!(parse_seconds("0").is_err());
     }
 
     #[test]

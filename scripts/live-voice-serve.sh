@@ -32,6 +32,8 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+# The user's daemon: the CLI may start it (the mac app, else idfond), as before.
+export IDFON_NO_AUTOSTART=0
 cli="${IDFON_CLI:-$core_target/release/idfon}"
 socket="${IDFON_SOCKET:-/tmp/idfon/idfond.sock}"
 agent="${EVE_AGENT:-llm}"

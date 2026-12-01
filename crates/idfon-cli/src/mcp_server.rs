@@ -70,6 +70,8 @@ struct Param {
     help: String,
     required: bool,
     choices: Vec<String>,
+    /// The CLI's default, applied when the call leaves the argument out.
+    default: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +123,9 @@ fn tool(command: &clap::Command, path: &[String]) -> Tool {
             ArgAction::Append => Kind::List,
             _ => Kind::Value,
         };
+        let default = (kind == Kind::Value)
+            .then(|| arg.get_default_values().first().map(|value| value.to_string_lossy().into_owned()))
+            .flatten();
         let long = arg.get_long().map(str::to_owned);
         let mut name = if arg.is_positional() {
             arg.get_value_names()
@@ -147,6 +152,7 @@ fn tool(command: &clap::Command, path: &[String]) -> Tool {
                 .filter(|value| !value.is_hide_set())
                 .map(|value| value.get_name().to_owned())
                 .collect(),
+            default,
         });
     }
     Tool {
@@ -173,6 +179,9 @@ impl Tool {
             if !param.choices.is_empty() {
                 let target = if param.kind == Kind::List { &mut property["items"] } else { &mut property };
                 target["enum"] = json!(param.choices);
+            }
+            if let Some(default) = &param.default {
+                property["default"] = json!(default);
             }
             properties.insert(param.name.clone(), property);
             if param.required {
@@ -509,6 +518,19 @@ mod tests {
         let card = find("card_send").schema();
         assert_eq!(card["properties"]["action"]["type"], "array");
         assert_eq!(card["required"], json!(["peer", "title"]));
+    }
+
+    #[test]
+    fn wait_tools_always_have_a_deadline() {
+        assert_eq!(find("wait").schema()["properties"]["timeout"]["default"], "30s");
+        assert_eq!(find("operation_wait").schema()["properties"]["timeout"]["default"], "60s");
+        let argv = find("operation_wait").argv(&json!({"operation_id": "op_1", "timeout": "2m"})).unwrap();
+        assert_eq!(argv, ["operation", "wait", "--timeout=2m", "--", "op_1"]);
+        // A call that leaves timeout out still gets the CLI's default.
+        let argv = find("wait").argv(&json!({"type": "contact.request"})).unwrap();
+        let cli = <crate::Cli as clap::Parser>::try_parse_from(std::iter::once("idfon".to_owned()).chain(argv)).unwrap();
+        let crate::Command::Wait(args) = cli.command else { panic!("not wait") };
+        assert_eq!(args.timeout, std::time::Duration::from_secs(30));
     }
 
     #[test]
