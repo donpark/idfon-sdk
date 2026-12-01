@@ -204,6 +204,27 @@ ok "send --text --idempotency-key" Q "$A" send bob --text dedupe --idempotency-k
 ok "send --text --idempotency-key (resend)" Q "$A" send bob --text dedupe --idempotency-key cli-test-k1 --json
 fails "send without PEER" Q "$A" send --text hi --json
 ok "send to an unknown contact names the next step" sh -c "\"$NUF\" --socket '$A' send nobody hi 2>&1 | grep -q 'idfon peer list'"
+# An error prints once: the error, then its hint (no trailing "request failed").
+Q "$A" send nobody hi 2>"$work/err.txt" >/dev/null || true
+head -1 "$work/err.txt" | grep -q '^idfon: InvalidRequest: peer not found$'
+sed -n 2p "$work/err.txt" | grep -q '^hint: .*idfon peer list'
+[ "$(wc -l < "$work/err.txt" | tr -d ' ')" = 2 ]
+echo "PASS: an error prints once, then its hint"
+# --json: one envelope on stdout for errors too, the hint in error.next.
+if Q "$A" send nobody hi --json >"$work/err.json" 2>/dev/null; then echo "FAIL: send to nobody exited 0" >&2; exit 1; fi
+jq -e '.ok == false and .error.code == "invalid_request" and (.error.next[0] | contains("idfon peer list"))' "$work/err.json" >/dev/null
+echo "PASS: --json errors are an envelope with the hint in error.next"
+Q "$A" --json bogus-command >"$work/usage.json" 2>/dev/null && exit 1
+jq -e '.ok == false and (.error.message | contains("bogus-command"))' "$work/usage.json" >/dev/null
+echo "PASS: --json usage errors are an envelope"
+Q "$A" doctor --json | jq -e '.ok and .operation == "doctor" and (.result.peers | length >= 1)' >/dev/null
+Q "$A" config path --json | jq -e --arg s "$A" '.ok and .result.socket == $s' >/dev/null
+Q "$A" config show --json | jq -e '.ok and (.result.settings | length > 0)' >/dev/null
+Q "$A" skill --json | jq -e '.ok and (.result.text | contains("idfon CLI"))' >/dev/null
+Q "$B" inbox --json | jq -e '.ok and .operation == "inbox" and (.result.messages | length >= 1)' >/dev/null
+Q "$A" contact export --peer bob --json | jq -e '.ok and (.result.vcard | contains("BEGIN:VCARD"))' >/dev/null
+fails "contact export --peer nobody" Q "$A" contact export --peer nobody
+echo "PASS: doctor, config, skill, inbox and contact export --json are envelopes"
 
 # --- inbox --new: only what you haven't seen (the mark lives in IDFON_HOME) --
 H() { IDFON_HOME="$work/home" "$NUF" --socket "$1" "${@:2}"; }
@@ -225,12 +246,12 @@ Q "$B" inbox --json | grep -q 'IDFON-UI/1' || { echo "FAIL: card not received"; 
 values=$(printf '{"note":"noon"}' | base64)
 ok "card answer" Q "$B" send alice --text "$(printf 'IDFON-UI-ACTION/1\ncard=cli-card-1\naction=yes\nvalues=%s' "$values")" --json
 wait "$card_pid"
-jq -e '.card == "cli-card-1" and .action == "yes" and .values.note == "noon"' "$work/card.json" >/dev/null
+jq -e '.ok and .operation == "card.send" and .result.card == "cli-card-1" and .result.action == "yes" and .result.values.note == "noon"' "$work/card.json" >/dev/null
 echo "PASS: card send --wait reads the answer and its values"
 
 # --- ask: an Allow/Deny card; exit 0 only on allow --------------------------
 newest_card() { # socket: id of the newest card in its inbox
-  Q "$1" inbox --json | jq -r 'select(.data.text | startswith("IDFON-UI/1")) | .data.text' \
+  Q "$1" inbox --json | jq -r '.result.messages[] | select(.data.text | startswith("IDFON-UI/1")) | .data.text' \
     | sed -n 's/^payload=//p' | tail -1 | base64 --decode | jq -r .id
 }
 await_ask() { # previous card id: waits for a newer ask card on B, prints its id
@@ -248,7 +269,7 @@ answer_card() { # card id, action
 Q "$A" ask "Delete old.log?" --to bob --detail "rm old.log" --timeout 30s >"$work/ask1.out" 2>/dev/null &
 ask_pid=$!
 CARD=$(await_ask "")
-Q "$B" inbox --json | jq -r 'select(.data.text | startswith("IDFON-UI/1")) | .data.text' \
+Q "$B" inbox --json | jq -r '.result.messages[] | select(.data.text | startswith("IDFON-UI/1")) | .data.text' \
   | sed -n 's/^payload=//p' | tail -1 | base64 --decode | jq -e '.kind == "ask" and ([.actions[].id] == ["allow", "deny"])' >/dev/null
 echo "PASS: ask sends an ask card with allow and deny"
 answer_card "$CARD" allow
@@ -265,7 +286,7 @@ echo "PASS: ask fails when denied"
 fails "ask with no answer is no" Q "$A" ask "Anyone there?" --to bob --timeout 2s
 expired=false
 for _ in $(seq 1 50); do
-  if Q "$B" inbox --json | jq -r 'select(.data.text | startswith("IDFON-UI/1")) | .data.text' \
+  if Q "$B" inbox --json | jq -r '.result.messages[] | select(.data.text | startswith("IDFON-UI/1")) | .data.text' \
     | sed -n 's/^payload=//p' | tail -1 | base64 --decode \
     | jq -e '(.id | startswith("ask-")) and .actions == null and (.subtitle | startswith("Expired"))' >/dev/null 2>&1; then
     expired=true; break
@@ -287,6 +308,17 @@ echo "$S" | jq -e '.result.blob_ticket != "" and .result.size_bytes > 0' >/dev/n
 echo "PASS: put --json envelope"
 fails "get bogus ticket" Q "$A" get blob-does-not-exist
 fails "get garbage ticket" Q "$A" get not-a-ticket
+S=$(Q "$A" get "$T" --json)
+echo "$S" | jq -e '.ok and .result.bytes == 16' >/dev/null
+cmp -s "$work/payload.bin" "$(echo "$S" | jq -r .result.out)"
+rm -f "$(echo "$S" | jq -r .result.out)"
+echo "PASS: get --json saves to a file the envelope names"
+Q "$A" get "$T" -o "$work/no-such-dir/x" 2>&1 | grep -q "cannot write $work/no-such-dir/x"
+echo "PASS: get -o names the file it cannot write"
+Q "$A" put </dev/null 2>&1 | grep -q 'no data on stdin; pass FILE'
+echo "PASS: put with empty stdin refuses to store nothing"
+Q "$A" contact import "$work/no-such.vcf" 2>&1 | grep -q "cannot read $work/no-such.vcf"
+echo "PASS: contact import names the file it cannot read"
 
 # --- signaled transfer with recv --out/--from --------------------------------
 # recv baselines on the latest cursor when it starts, so it must be running
@@ -438,7 +470,7 @@ ok "phone goes offline" Q "$G" shutdown
 if Q "$F" ask "Deploy now?" --to phone --timeout 6s --json >"$work/ask-asleep.json" 2>/dev/null; then
   echo "FAIL: an unanswered ask exited 0" >&2; exit 1
 fi
-jq -e '.rang == true and .answered == false' "$work/ask-asleep.json" >/dev/null
+jq -e '.ok == false and .error.code == "timeout" and (.error.message | contains("it rang"))' "$work/ask-asleep.json" >/dev/null
 jq -e --arg p "/$G_PID/_push/doorbell" --arg c "$F_PID" \
   'select(.path == $p) | (.ticket | length > 0) and .body.caller_id == $c and (.body.sealed | length > 44)' "$work/edge.log" >/dev/null
 echo "PASS: an ask to a sleeping phone rings its doorbell"

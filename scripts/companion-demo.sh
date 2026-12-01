@@ -26,8 +26,8 @@ mode=${1:-}
 peer=${2:-}
 [ -n "$mode" ] && [ -n "$peer" ] || { sed -n '2,24p' "$0"; exit 2; }
 
-field() { python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1"; }
-value() { python3 -c 'import json,sys; print(json.load(sys.stdin)["values"].get(sys.argv[1], ""))' "$1"; }
+field() { python3 -c 'import json,sys; print(json.load(sys.stdin)["result"].get(sys.argv[1], ""))' "$1"; }
+value() { python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["values"].get(sys.argv[1], ""))' "$1"; }
 
 book() {
   local answer action name people

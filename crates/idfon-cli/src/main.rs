@@ -6,9 +6,17 @@
 //! (`crates/idfond/src/main.rs`).
 //!
 //! Output contracts the scripts rely on:
-//! - `--json` prints the full `Response` envelope; default is human output.
-//! - `put`/`stream`/`send-data` print a bare ticket; `get`/`listen` stream
-//!   bytes; bare `wait` prints one JSON line per event.
+//! - `--json` prints exactly one JSON envelope on stdout, the daemon's
+//!   `Response` shape (`{version, id, ok, operation, result}`), errors
+//!   included (`ok: false`, `error: {code, message, next}`, non-zero exit).
+//!   Results the CLI composes use the same shape with `id: "cli"` and the
+//!   command as `operation` (`card.send`). Only `inbox -f` and `events
+//!   --follow` stream: one JSON object per line. Bytes that would go to
+//!   stdout (`get`, `recv`, `live watch`, `answer` without -o) go to a temp
+//!   file named in `result.out`.
+//! - Default is human output; errors print once (`idfon: …`, then `hint: …`)
+//!   on stderr.
+//! - `put` prints a bare ticket; `get`/`live watch` stream bytes.
 //! - `--stdin-json` (hidden) replaces the request params wholesale from
 //!   stdin, for RPC pass-through scripting.
 
@@ -20,7 +28,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod card;
 mod mcp_server;
@@ -30,7 +38,7 @@ use idfon_protocol::{
     encode_json,
     vcf::{contact_ticket_vcard, vcard_contact_tickets},
     rpc::{self, Method},
-    ContactTicket, DeliveryMode, DeliveryPolicy, ErrorCode, Peer, Request, Response,
+    ApiError, ContactTicket, DeliveryMode, DeliveryPolicy, ErrorCode, Request, Response,
     ResponseBody,
 };
 use serde_json::{json, Value};
@@ -41,6 +49,10 @@ pub const SKILL: &str = include_str!("../../../skills/idfon/SKILL.md");
 
 /// The active profile (`--profile` / `IDFON_PROFILE`), set once in `run`.
 static PROFILE: OnceLock<Option<String>> = OnceLock::new();
+/// `--json`, and the command as a dotted path (`card.send`): the `operation`
+/// of the envelopes the CLI composes. Set once in `main`.
+static JSON: OnceLock<bool> = OnceLock::new();
+static COMMAND: OnceLock<String> = OnceLock::new();
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Auto-started daemons exit after this long with no connected clients.
 const DAEMON_IDLE_EXIT_SECS: &str = "600";
@@ -95,7 +107,9 @@ struct Cli {
     /// Daemon identity to act as
     #[arg(long, global = true, value_name = "ID")]
     identity: Option<String>,
-    /// Machine output: print the full Response envelope
+    /// Machine output: one JSON envelope on stdout, errors included ({ok, result}
+    /// or {ok: false, error}); `inbox -f` and `events --follow` print one JSON
+    /// object per line
     #[arg(long, global = true)]
     json: bool,
     /// Auto-started daemon: disable idle shutdown (stays running until `idfon shutdown`)
@@ -615,7 +629,8 @@ struct InboxArgs {
     /// Only messages from this peer
     #[arg(long)]
     from: Option<String>,
-    /// Keep printing new messages as they arrive
+    /// Keep printing new messages as they arrive (with --json: one JSON event
+    /// per line instead of one envelope)
     #[arg(long, short = 'f')]
     follow: bool,
     /// Only messages since your last `inbox --new` (the first shows all; kept per
@@ -648,7 +663,8 @@ enum ConfigCmd {
 
 #[derive(Subcommand)]
 enum LiveCmd {
-    /// Broadcast an audio FILE (.wav); prints the live ticket and keeps running
+    /// Broadcast an audio FILE (.wav); prints the live ticket and returns (the
+    /// daemon keeps broadcasting until `live stop ID`)
     Publish {
         file: String,
         /// Repeat the file forever
@@ -1011,14 +1027,141 @@ fn main() {
     // Shared subscriber on stderr; stdout stays reserved for the CLI's output
     // contracts. Conservative default so borrowed iroh/daemon noise stays quiet.
     idfon_telemetry::init("idfon", "warn");
-    if let Err(error) = run() {
-        eprintln!("idfon: {error}");
+    let matches = Cli::command().try_get_matches().unwrap_or_else(|error| usage_error(error));
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| usage_error(error));
+    let mut path = Vec::new();
+    let mut level = &matches;
+    while let Some((name, sub)) = level.subcommand() {
+        path.push(name);
+        level = sub;
+    }
+    COMMAND.set(path.join(".")).expect("main runs once");
+    JSON.set(cli.json).expect("main runs once");
+    if let Err(error) = run(cli) {
+        report(&error);
         std::process::exit(1);
     }
 }
 
-fn run() -> io::Result<()> {
-    let cli = Cli::parse();
+fn json_output() -> bool {
+    JSON.get().copied().unwrap_or(false)
+}
+
+fn command_name() -> String {
+    COMMAND.get().cloned().unwrap_or_default()
+}
+
+/// A bad command line. Under `--json` it is a failure envelope like any other
+/// error (exit 2, as clap's); help and version print as usual.
+fn usage_error(error: clap::Error) -> ! {
+    use clap::error::ErrorKind;
+    let shows_text = matches!(
+        error.kind(),
+        ErrorKind::DisplayHelp | ErrorKind::DisplayVersion | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    if shows_text || !env::args_os().any(|arg| arg == "--json") {
+        error.exit();
+    }
+    // The first paragraph: clap's usage lines and --help pointer are for people.
+    let text = error.render().to_string();
+    let first = text.trim().split("\n\n").next().unwrap_or_default();
+    let message = first.strip_prefix("error: ").unwrap_or(first).to_owned();
+    let _ = print_envelope(&failure_envelope("cli", ErrorCode::InvalidRequest, message));
+    std::process::exit(2);
+}
+
+/// The daemon's failure envelope as an error: `main` reports it once (see
+/// [`report`]); its hint comes from [`hint_for`].
+#[derive(Debug)]
+struct Failure(Response);
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0.body {
+            ResponseBody::Failure { error, .. } => write!(f, "{:?}: {}", error.code, error.message),
+            ResponseBody::Success { .. } => write!(f, "request failed"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
+/// A failure envelope in the daemon's shape, for an error the CLI raised.
+fn failure_envelope(operation: &str, code: ErrorCode, message: String) -> Response {
+    Response {
+        version: idfon_protocol::PROTOCOL_VERSION,
+        id: "cli".into(),
+        ok: false,
+        body: ResponseBody::Failure {
+            operation: operation.to_owned(),
+            error: ApiError { code, message, retryable: false, retry_after_ms: None, next: Vec::new() },
+        },
+    }
+}
+
+/// A success envelope in the daemon's shape for a result the CLI composed:
+/// `operation` is the command (`card.send`), `id` is `cli`.
+fn cli_envelope(result: Value) -> Response {
+    Response {
+        version: idfon_protocol::PROTOCOL_VERSION,
+        id: "cli".into(),
+        ok: true,
+        body: ResponseBody::Success { operation: command_name(), result },
+    }
+}
+
+/// `--json` output: one envelope on stdout.
+fn print_envelope(response: &Response) -> io::Result<()> {
+    println!("{}", serde_json::to_string(response).map_err(io::Error::other)?);
+    Ok(())
+}
+
+/// Prints the result the CLI composed, as an envelope.
+fn print_result(result: Value) -> io::Result<()> {
+    print_envelope(&cli_envelope(result))
+}
+
+/// Reports a failed command once. `--json`: the failure envelope on stdout
+/// (the daemon's, or one made from the CLI's error), its hint in
+/// `error.next`. Otherwise `idfon: <error>`, then `hint: <hint>`, on stderr.
+fn report(error: &io::Error) {
+    let daemon = error.get_ref().and_then(|inner| inner.downcast_ref::<Failure>());
+    let mut envelope = match daemon {
+        Some(Failure(response)) => response.clone(),
+        None => {
+            let code = match error.kind() {
+                io::ErrorKind::TimedOut => ErrorCode::Timeout,
+                io::ErrorKind::PermissionDenied => ErrorCode::CapabilityDenied,
+                _ => ErrorCode::InvalidRequest,
+            };
+            failure_envelope(&command_name(), code, error.to_string())
+        }
+    };
+    let hint = match (&envelope.body, daemon) {
+        (ResponseBody::Failure { operation, error }, Some(_)) => hint_for(operation, &error.code, &error.message),
+        _ => None,
+    };
+    if json_output() {
+        if let (ResponseBody::Failure { error, .. }, Some(hint)) = (&mut envelope.body, &hint) {
+            if !error.next.contains(hint) {
+                error.next.push(hint.clone());
+            }
+        }
+        let _ = print_envelope(&envelope);
+    } else {
+        eprintln!("idfon: {error}");
+        if let Some(hint) = hint {
+            eprintln!("hint: {hint}");
+        }
+    }
+}
+
+/// An error that `--json` reports as `timeout` (a wait that ran out).
+fn timed_out(message: String) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, message)
+}
+
+fn run(cli: Cli) -> io::Result<()> {
     KEEP_ALIVE.set(cli.keep_alive).expect("run called once");
     let mut relay_args = Vec::new();
     if let Some(urls) = &cli.relay_urls {
@@ -1057,14 +1200,10 @@ fn run() -> io::Result<()> {
                 .map_err(io::Error::other)?
                 .json()
                 .map_err(io::Error::other)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&response).map_err(io::Error::other)?
-                );
-            } else {
-                println!("daemon stopped");
+            if json || !response.ok {
+                return finish(response, json);
             }
+            println!("daemon stopped");
             Ok(())
         }
         Command::Contact(ContactCmd::Export { peer, out }) => {
@@ -1095,19 +1234,11 @@ fn run() -> io::Result<()> {
                 permanent: args.permanent,
             };
             let response = call(socket, &params, identity, false)?;
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&response).map_err(io::Error::other)?
-                );
-                return Ok(());
+            if json || !response.ok {
+                return finish(response, json);
             }
-            if response.ok {
-                println!("{}", result_str(&response, "url"));
-                Ok(())
-            } else {
-                finish(response, false)
-            }
+            println!("{}", result_str(&response, "url"));
+            Ok(())
         }
         Command::Get(args) => {
             // Tickets are self-describing: live tickets carry an "ilv1:" (or legacy "iroh-live:")
@@ -1125,7 +1256,7 @@ fn run() -> io::Result<()> {
                     identity,
                 )
             } else {
-                cmd_get(socket, &args.ticket, args.out.as_ref(), identity)
+                cmd_get(socket, &args.ticket, args.out.as_ref(), json, identity)
             }
         }
         Command::Gateway(GatewayCmd::Start) => cmd_gateway_start(socket, identity, json),
@@ -1142,9 +1273,9 @@ fn run() -> io::Result<()> {
             json,
         ),
         Command::Fetch(args) => {
-            cmd_fetch(socket, &args.url, args.out.as_ref(), identity, &args.prefer)
+            cmd_fetch(socket, &args.url, args.out.as_ref(), identity, &args.prefer, json)
         }
-        Command::Web(WebCmd::Open { target }) => cmd_web_open(socket, &target, identity),
+        Command::Web(WebCmd::Open { target }) => cmd_web_open(socket, &target, identity, json),
         Command::Recv(args) => {
             if args.stream {
                 let answer = AnswerArgs {
@@ -1164,6 +1295,7 @@ fn run() -> io::Result<()> {
                     args.from.as_deref(),
                     args.since,
                     args.timeout,
+                    json,
                     identity,
                 )
             }
@@ -1570,7 +1702,7 @@ fn run() -> io::Result<()> {
                         };
                         let response = call_plain(socket, &params, identity)?;
                         if !response.ok {
-                            return Err(io::Error::other(request_error(&response)));
+                            return Err(request_error(&response));
                         }
                         if json {
                             println!(
@@ -1591,7 +1723,7 @@ fn run() -> io::Result<()> {
                         let response =
                             call_plain(socket, &rpc::LiveStop { id: id.to_owned() }, identity)?;
                         if !response.ok {
-                            return Err(io::Error::other(request_error(&response)));
+                            return Err(request_error(&response));
                         }
                         if json {
                             println!(
@@ -1616,7 +1748,7 @@ fn run() -> io::Result<()> {
                             };
                             let response = call_plain(socket, &params, identity)?;
                             if !response.ok {
-                                return Err(io::Error::other(request_error(&response)));
+                                return Err(request_error(&response));
                             }
                             if json {
                                 println!(
@@ -1638,7 +1770,7 @@ fn run() -> io::Result<()> {
                         };
                         let response = call_plain(socket, &params, identity)?;
                         if !response.ok {
-                            return Err(io::Error::other(request_error(&response)));
+                            return Err(request_error(&response));
                         }
                         if json {
                             println!(
@@ -1731,6 +1863,7 @@ fn run() -> io::Result<()> {
             if capabilities.is_empty() {
                 capabilities = vec!["message.send".into(), "message.receive".into()];
             }
+            let mut grants = Vec::new();
             for capability in &capabilities {
                 let response = call(
                     socket,
@@ -1741,11 +1874,14 @@ fn run() -> io::Result<()> {
                     identity,
                     cli.stdin_json,
                 )?;
-                if json || !response.ok {
-                    finish(response, json)?;
-                } else {
+                let result = ux::ok_result(response)?;
+                if !json {
                     println!("granted {capability} for {reference}");
                 }
+                grants.push(result);
+            }
+            if json {
+                return print_result(json!({"peer": reference, "grants": grants}));
             }
             Ok(())
         }
@@ -1763,6 +1899,9 @@ fn run() -> io::Result<()> {
             mcp_server::serve(globals)
         }
         Command::Skill => {
+            if json {
+                return print_result(json!({"text": SKILL}));
+            }
             print!("{SKILL}");
             Ok(())
         }
@@ -1813,7 +1952,7 @@ fn run() -> io::Result<()> {
                     .iter()
                     .map(|(name, path)| (name.to_string(), json!(path.display().to_string())))
                     .collect();
-                println!("{}", Value::Object(map));
+                print_result(Value::Object(map))?;
             } else {
                 for (name, path) in rows {
                     println!("{name:<7}{}", path.display());
@@ -1824,15 +1963,21 @@ fn run() -> io::Result<()> {
         Command::Config(ConfigCmd::Set { key, value }) => {
             let path = idfon_config::set(&key, &value).map_err(io::Error::other)?;
             let setting = idfon_config::find(&key).expect("set validated the key");
-            println!("set {} in {}", setting.key, path.display());
             note_config_overrides(setting);
+            if json {
+                return print_result(json!({"key": setting.key, "env": setting.env, "file": path.display().to_string()}));
+            }
+            println!("set {} in {}", setting.key, path.display());
             Ok(())
         }
         Command::Config(ConfigCmd::Unset { key }) => {
             let path = idfon_config::unset(&key).map_err(io::Error::other)?;
             let setting = idfon_config::find(&key).expect("unset validated the key");
-            println!("removed {} from {}", setting.key, path.display());
             note_config_overrides(setting);
+            if json {
+                return print_result(json!({"key": setting.key, "env": setting.env, "file": path.display().to_string()}));
+            }
+            println!("removed {} from {}", setting.key, path.display());
             Ok(())
         }
         Command::Config(ConfigCmd::Show) => {
@@ -1858,7 +2003,7 @@ fn run() -> io::Result<()> {
                         json!({"key": setting.key, "env": setting.env, "value": shown, "source": source, "help": setting.help})
                     })
                     .collect();
-                println!("{}", Value::Array(list));
+                print_result(json!({"settings": list}))?;
             } else {
                 println!("# {}  (env vars override it)", idfon_config::paths::config_file().display());
                 for (setting, shown, source) in rows {
@@ -1993,15 +2138,14 @@ fn run() -> io::Result<()> {
                 &mut client,
                 &encode_json(&request).map_err(io::Error::other)?,
             )?;
+            if json || !response.ok {
+                return finish(response, json);
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&response).map_err(io::Error::other)?
             );
-            if response.ok {
-                Ok(())
-            } else {
-                Err(io::Error::other("request failed"))
-            }
+            Ok(())
         }
     }
 }
@@ -2017,25 +2161,11 @@ fn cmd_contact_export(
 ) -> io::Result<()> {
     let ticket = match peer_ref {
         None => {
-            let response = call(socket, &rpc::ContactTicket {}, identity, false)?;
-            let result = match response.body {
-                ResponseBody::Success { result, .. } => result,
-                _ => return finish(response, json),
-            };
+            let result = ux::ok_result(call(socket, &rpc::ContactTicket {}, identity, false)?)?;
             serde_json::from_value(result).map_err(io::Error::other)?
         }
         Some(reference) => {
-            let response = call(socket, &rpc::PeerList {}, identity, false)?;
-            let result = match response.body {
-                ResponseBody::Success { result, .. } => result,
-                _ => return finish(response, json),
-            };
-            let peers: Vec<Peer> =
-                serde_json::from_value(result["peers"].clone()).map_err(io::Error::other)?;
-            let peer = peers
-                .into_iter()
-                .find(|peer| peer.id == reference || peer.name == reference)
-                .ok_or_else(|| io::Error::other(format!("no such peer: {reference}")))?;
+            let peer = ux::resolve_peer(socket, identity, reference)?;
             let (Some(endpoint_id), Some(endpoint_addr)) =
                 (peer.endpoint_id.clone(), peer.endpoint_addr.clone())
             else {
@@ -2055,11 +2185,18 @@ fn cmd_contact_export(
         }
     };
     let vcard = contact_ticket_vcard(&ticket);
-    match out {
-        Some(path) => std::fs::write(path, vcard)?,
-        None => print!("{vcard}"),
+    if let Some(path) = out {
+        std::fs::write(path, &vcard).map_err(|error| cannot("write", path, error))?;
     }
-    Ok(())
+    match (json, out) {
+        (true, Some(path)) => print_result(json!({"out": path})),
+        (true, None) => print_result(json!({"vcard": vcard})),
+        (false, Some(_)) => Ok(()),
+        (false, None) => {
+            print!("{vcard}");
+            Ok(())
+        }
+    }
 }
 
 /// Imports every idfon card in a vCard file as a peer (`peer.add` per card).
@@ -2070,13 +2207,12 @@ fn cmd_contact_import(
     json: bool,
 ) -> io::Result<()> {
     let text = match file {
-        None | Some("-") => {
-            let mut text = String::new();
-            io::Read::read_to_string(&mut io::stdin(), &mut text)?;
-            text
-        }
-        Some(path) => std::fs::read_to_string(path)?,
+        None | Some("-") => String::from_utf8(read_stdin()?).map_err(|_| io::Error::other("stdin is not a vCard (not UTF-8)"))?,
+        Some(path) => std::fs::read_to_string(path).map_err(|error| cannot("read", path, error))?,
     };
+    // One envelope for the whole file under --json: `peer` is the first
+    // contact added (as for a single `peer add`), `peers` all of them.
+    let mut added = Vec::new();
     for ticket in vcard_contact_tickets(&text).map_err(io::Error::other)? {
         let name = ticket.label.clone();
         let params = rpc::PeerAdd {
@@ -2084,8 +2220,17 @@ fn cmd_contact_import(
             name,
             ..Default::default()
         };
-        let response = call(socket, &params, identity, false)?;
-        print_added(response, json)?;
+        let result = ux::ok_result(call(socket, &params, identity, false)?)?;
+        if !json {
+            println!("added {}", result["peer"]["name"].as_str().unwrap_or("contact"));
+        }
+        added.push(result["peer"].clone());
+    }
+    if added.is_empty() {
+        return Err(io::Error::other("no idfon contact in that vCard"));
+    }
+    if json {
+        return print_result(json!({"peer": added[0], "peers": added}));
     }
     Ok(())
 }
@@ -2111,8 +2256,6 @@ fn print_added(response: Response, json: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Prints the response (JSON envelope with `--json`, human text otherwise)
-/// and maps `ok: false` onto a non-zero exit.
 /// `idfon request …`: held messages from senders who aren't contacts
 /// (idfon-core docs/protocol.md "Contact requests").
 fn cmd_request(
@@ -2227,7 +2370,7 @@ fn cmd_wait(
         if matched || stdin_json || Instant::now() >= deadline {
             if !matched && !stdin_json {
                 let what = args.event_type.as_deref().unwrap_or("event");
-                return Err(io::Error::other(format!(
+                return Err(timed_out(format!(
                     "no {what} within {}",
                     ux::human_duration(args.timeout)
                 )));
@@ -2269,7 +2412,7 @@ fn cmd_operation_wait(
             return finish(response, json);
         }
         if Instant::now() >= deadline {
-            return Err(io::Error::other(format!(
+            return Err(timed_out(format!(
                 "operation {operation_id} is still {status} after {}",
                 ux::human_duration(timeout)
             )));
@@ -2278,19 +2421,17 @@ fn cmd_operation_wait(
     }
 }
 
+/// Prints a successful response (the envelope with `--json`, human text
+/// otherwise); a failure becomes the error `main` reports.
 fn finish(response: Response, json: bool) -> io::Result<()> {
+    if !response.ok {
+        return Err(request_error(&response));
+    }
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&response).map_err(io::Error::other)?
-        );
+        print_envelope(&response)
     } else {
         print_human(&response);
-    }
-    if response.ok {
         Ok(())
-    } else {
-        Err(io::Error::other("request failed"))
     }
 }
 
@@ -2318,6 +2459,7 @@ fn cmd_fetch(
     out: Option<&String>,
     identity: Option<&str>,
     prefer: &str,
+    json: bool,
 ) -> io::Result<()> {
     use std::io::Write as _;
 
@@ -2328,7 +2470,7 @@ fn cmd_fetch(
     let response = call(socket, &params, identity, false)?;
     let result = match &response.body {
         ResponseBody::Success { result, .. } => result,
-        _ => return finish(response, false),
+        _ => return Err(request_error(&response)),
     };
     let addr = result["addr"].as_str().unwrap_or_default();
     let token = result["token"].as_str().unwrap_or_default();
@@ -2339,15 +2481,34 @@ fn cmd_fetch(
             String::from_utf8_lossy(&body).trim()
         )));
     }
+    if json {
+        // stdout carries the envelope: text inline, anything else to a file.
+        let mut result = json!({"url": url, "bytes": body.len()});
+        match (out, String::from_utf8(body)) {
+            (None, Ok(text)) => result["text"] = json!(text),
+            (out, body) => {
+                let body = body.map_or_else(|error| error.into_bytes(), String::into_bytes);
+                let file = out.cloned().unwrap_or_else(|| out_path(None, "fetch", "bin"));
+                std::fs::write(&file, &body).map_err(|error| cannot("write", &file, error))?;
+                result["out"] = json!(file);
+            }
+        }
+        return print_result(result);
+    }
     match out {
-        Some(file) => std::fs::write(file, &body)?,
+        Some(file) => std::fs::write(file, &body).map_err(|error| cannot("write", file, error))?,
         None => io::stdout().write_all(&body)?,
     }
     Ok(())
 }
 
+/// An I/O error that names the file: `cannot write out.bin: Permission denied`.
+fn cannot(action: &str, path: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("cannot {action} {path}: {error}"))
+}
+
 /// Prints the public edge URL for `<ref>/<path>` via the daemon.
-fn cmd_web_open(socket: &str, target: &str, identity: Option<&str>) -> io::Result<()> {
+fn cmd_web_open(socket: &str, target: &str, identity: Option<&str>, json: bool) -> io::Result<()> {
     let (reference, path) = match target.split_once('/') {
         Some((reference, path)) => (reference.to_owned(), format!("/{path}")),
         None => (target.to_owned(), "/".to_owned()),
@@ -2360,13 +2521,11 @@ fn cmd_web_open(socket: &str, target: &str, identity: Option<&str>) -> io::Resul
         path,
     };
     let response = call(socket, &params, identity, false)?;
-    match &response.body {
-        ResponseBody::Success { result, .. } => {
-            println!("{}", result["url"].as_str().unwrap_or_default());
-            Ok(())
-        }
-        _ => finish(response, false),
+    if json || !response.ok {
+        return finish(response, json);
     }
+    println!("{}", result_str(&response, "url"));
+    Ok(())
 }
 
 /// Splits `idfon://<account>/<path>` into the account and a leading-slash path.
@@ -2453,16 +2612,10 @@ fn call<M: Method>(
         }
     }
     let mut client = connect_or_start_daemon(socket)?;
-    let response = read_json(
+    read_json(
         &mut client,
         &encode_json(&request).map_err(io::Error::other)?,
-    )?;
-    if let ResponseBody::Failure { error, .. } = &response.body {
-        if let Some(hint) = hint_for(&request.method, &error.code, &error.message) {
-            eprintln!("hint: {hint}");
-        }
-    }
-    Ok(response)
+    )
 }
 
 /// What to do next after a daemon error, for people and agents: one line
@@ -2551,16 +2704,8 @@ fn cmd_doctor(
     json: bool,
     stdin_json: bool,
 ) -> io::Result<()> {
-    let status = call(socket, &rpc::DaemonStatus {}, identity, stdin_json)?;
-    let peers = call(socket, &rpc::PeerList {}, identity, stdin_json)?;
-    let status_result = match &status.body {
-        ResponseBody::Success { result, .. } => result,
-        _ => return finish(status, json),
-    };
-    let peers_result = match &peers.body {
-        ResponseBody::Success { result, .. } => result,
-        _ => return finish(peers, json),
-    };
+    let status_result = &ux::ok_result(call(socket, &rpc::DaemonStatus {}, identity, stdin_json)?)?;
+    let peers_result = &ux::ok_result(call(socket, &rpc::PeerList {}, identity, stdin_json)?)?;
     let local = status_result
         .get("identity")
         .and_then(|v| v.get("endpoint_id"))
@@ -2583,11 +2728,7 @@ fn cmd_doctor(
     }
     let result = json!({"local_endpoint_id": local, "peers": checks});
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&json!({"ok": true, "result": result}))
-                .map_err(io::Error::other)?
-        );
+        print_result(result)?;
     } else {
         println!(
             "local endpoint: {}",
@@ -2666,32 +2807,29 @@ fn print_events(response: &Response) -> io::Result<()> {
 }
 
 fn print_human(response: &Response) {
-    match &response.body {
-        idfon_protocol::ResponseBody::Success { result, .. } => {
-            if response.id == "cli-1" {
-                if let Some(ready) = result.get("ready").and_then(serde_json::Value::as_bool) {
-                    let identity = result
-                        .get("identity")
-                        .and_then(|identity| identity.get("name"))
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("none");
-                    println!(
-                        "{}: {}, identity: {}",
-                        response.id,
-                        if ready { "ready" } else { "not ready" },
-                        identity
-                    );
-                } else {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(result).unwrap_or_default()
-                    );
-                }
-            }
-        }
-        idfon_protocol::ResponseBody::Failure { error, .. } => {
-            eprintln!("{:?}: {}", error.code, error.message);
-        }
+    let ResponseBody::Success { result, .. } = &response.body else {
+        return;
+    };
+    if response.id != "cli-1" {
+        return;
+    }
+    if let Some(ready) = result.get("ready").and_then(serde_json::Value::as_bool) {
+        let identity = result
+            .get("identity")
+            .and_then(|identity| identity.get("name"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("none");
+        println!(
+            "{}: {}, identity: {}",
+            response.id,
+            if ready { "ready" } else { "not ready" },
+            identity
+        );
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(result).unwrap_or_default()
+        );
     }
 }
 
@@ -2954,14 +3092,8 @@ fn put_data(
     identity: Option<&str>,
 ) -> io::Result<Response> {
     let data = match file {
-        Some(path) => std::fs::read(path).map_err(|error| {
-            io::Error::new(error.kind(), format!("cannot read {path}: {error}"))
-        })?,
-        None => {
-            let mut data = Vec::new();
-            std::io::Read::read_to_end(&mut std::io::stdin(), &mut data)?;
-            data
-        }
+        Some(path) => std::fs::read(path).map_err(|error| cannot("read", path, error))?,
+        None => read_stdin()?,
     };
     let resource_id = resource_id.unwrap_or_else(generated_resource_id);
     let mime = mime
@@ -2992,7 +3124,7 @@ fn put_data(
     }
     let response = response.expect("at least one request");
     if !response.ok {
-        return Err(io::Error::other(request_error(&response)));
+        return Err(request_error(&response));
     }
     Ok(response)
 }
@@ -3019,11 +3151,9 @@ fn result_usize(response: &Response, key: &str) -> usize {
     }
 }
 
-fn request_error(response: &Response) -> String {
-    match &response.body {
-        ResponseBody::Failure { error, .. } => format!("{:?}: {}", error.code, error.message),
-        _ => "request failed".into(),
-    }
+/// A failed daemon response as the error `main` reports (message and hint).
+fn request_error(response: &Response) -> io::Error {
+    io::Error::other(Failure(response.clone()))
 }
 
 fn cmd_put(
@@ -3047,13 +3177,21 @@ fn cmd_put(
 }
 
 /// `idfon get TICKET`: streams the blob to stdout (or --out FILE) in chunks.
+/// With `--json` and no --out it goes to a temp file the envelope names.
 fn cmd_get(
     socket: &str,
     ticket: &str,
     out: Option<&String>,
+    json: bool,
     identity: Option<&str>,
 ) -> io::Result<()> {
-    fetch_to(socket, ticket, out, identity).map(|_| ())
+    let spill = (json && out.is_none()).then(|| out_path(None, "get", "bin"));
+    let out = out.or(spill.as_ref());
+    let bytes = fetch_to(socket, ticket, out, identity)?;
+    if json {
+        print_result(json!({"ticket": ticket, "out": out, "bytes": bytes}))?;
+    }
+    Ok(())
 }
 
 /// Streams the blob to stdout or a file in slices; returns bytes written.
@@ -3065,8 +3203,14 @@ fn fetch_to(
 ) -> io::Result<usize> {
     let resource_id = generated_resource_id();
     let mut writer: Box<dyn std::io::Write> = match out {
-        Some(path) => Box::new(std::io::BufWriter::new(std::fs::File::create(path)?)),
+        Some(path) => Box::new(std::io::BufWriter::new(
+            std::fs::File::create(path).map_err(|error| cannot("write", path, error))?,
+        )),
         None => Box::new(std::io::stdout().lock()),
+    };
+    let named = |error: io::Error| match out {
+        Some(path) => cannot("write", path, error),
+        None => error,
     };
     let mut offset = 0usize;
     loop {
@@ -3078,7 +3222,7 @@ fn fetch_to(
         };
         let response = call_plain(socket, &params, identity)?;
         if !response.ok {
-            return Err(io::Error::other(request_error(&response)));
+            return Err(request_error(&response));
         }
         let (bytes, total_size) = match &response.body {
             ResponseBody::Success { result, .. } => (
@@ -3090,7 +3234,7 @@ fn fetch_to(
             ),
             _ => return Err(io::Error::other("unexpected response")),
         };
-        writer.write_all(&bytes)?;
+        writer.write_all(&bytes).map_err(named)?;
         offset += bytes.len();
         if offset >= total_size {
             break;
@@ -3099,14 +3243,10 @@ fn fetch_to(
             return Err(io::Error::other("fetch stalled: empty chunk"));
         }
     }
-    writer.flush()?;
+    writer.flush().map_err(named)?;
     Ok(offset)
 }
 
-/// `idfon send-data PEER`: stores stdin/FILE as a blob, then signals the
-/// ticket to the peer through the message path (IDFON-DATA/1 envelope).
-/// Prints the bare BlobTicket once delivery is acknowledged.
-/// Text and signaled-blob modes of `send` (PEER required).
 fn cmd_card_send(socket: &str, args: &CardSendArgs, json: bool, identity: Option<&str>) -> io::Result<()> {
     let id = args.id.clone().unwrap_or_else(|| {
         format!(
@@ -3165,14 +3305,17 @@ fn cmd_card_send(socket: &str, args: &CardSendArgs, json: bool, identity: Option
     };
     let response = call_plain(socket, &params, identity)?;
     if !response.ok {
-        return finish(response, json);
+        return Err(request_error(&response));
     }
     if !args.wait {
         if json {
-            println!("{}", json!({"card": id, "operation_id": result_str(&response, "operation_id")}));
-        } else {
-            println!("sent card {id} to {}", target.name);
+            return print_result(json!({
+                "card": id,
+                "peer": target.name,
+                "operation_id": result_str(&response, "operation_id"),
+            }));
         }
+        println!("sent card {id} to {}", target.name);
         return Ok(());
     }
     print_answer(socket, identity, Some(&target), Some(&id), baseline, args.timeout, json)
@@ -3217,14 +3360,10 @@ fn print_answer(
             (Some(peer), Some(card)) => format!("; keep waiting with `idfon card wait {} --card {card}`", peer.name),
             _ => String::new(),
         };
-        return Err(io::Error::other(format!("no answer within {}{keep_waiting}", ux::human_duration(timeout))));
+        return Err(timed_out(format!("no answer within {}{keep_waiting}", ux::human_duration(timeout))));
     };
     if json {
-        println!(
-            "{}",
-            json!({"peer": peer, "card": answer.card, "action": answer.action, "values": answer.values})
-        );
-        return Ok(());
+        return print_result(json!({"peer": peer, "card": answer.card, "action": answer.action, "values": answer.values}));
     }
     let who = target.map(|peer| peer.name.clone()).unwrap_or(peer);
     println!("{who} chose {} (card {})", answer.action, answer.card);
@@ -3291,7 +3430,7 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
     let baseline = ux::latest_cursor(socket, identity);
     let response = send(&body, "ask")?;
     if !response.ok {
-        return finish(response, json);
+        return Err(request_error(&response));
     }
     let operation_id = result_str(&response, "operation_id");
     let rang = ring_if_waiting(socket, identity, &target, &operation_id, json);
@@ -3318,22 +3457,23 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
             let _ = send(&expired, "expired");
         }
     }
-    if json {
-        println!(
-            "{}",
-            json!({"allowed": allowed, "answered": answer.is_some(), "peer": target.name, "card": id, "rang": rang})
-        );
-    }
+    // Only Allow succeeds. With --json a deny is a `capability_denied` failure
+    // and no answer a `timeout` one; the message says whether it rang.
+    let rang_note = if rang { " (their phone was asleep; it rang)" } else { "" };
     match answer {
         Some(_) if allowed => {
-            if !json {
-                println!("allowed by {}", target.name);
+            if json {
+                return print_result(json!({"allowed": true, "peer": target.name, "card": id, "rang": rang}));
             }
+            println!("allowed by {}", target.name);
             Ok(())
         }
-        Some(_) => Err(io::Error::other(format!("denied by {}", target.name))),
-        None => Err(io::Error::other(format!(
-            "no answer from {} within {}; treat it as no",
+        Some(_) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("denied by {}", target.name),
+        )),
+        None => Err(timed_out(format!(
+            "no answer from {} within {}{rang_note}; treat it as no",
             target.name,
             ux::human_duration(args.timeout)
         ))),
@@ -3387,6 +3527,7 @@ fn ring_if_waiting(
     false
 }
 
+/// Text and signaled-blob modes of `send` (PEER required).
 fn send_payload(
     socket: &str,
     stdin_json: bool,
@@ -3451,8 +3592,9 @@ fn send_payload(
             return Ok(());
         };
         if !response.ok {
-            return finish(response, json);
+            return Err(request_error(&response));
         }
+        let operation_id = result_str(&response, "operation_id");
         let reply = ux::wait_message(socket, identity, baseline, args.timeout, |event| {
             let data = &event["data"];
             ux::peer_matches(&target, data["peer_id"].as_str().unwrap_or(""))
@@ -3460,14 +3602,19 @@ fn send_payload(
                 && !data["text"].as_str().unwrap_or("").starts_with("IDFON-")
         })?;
         match reply {
-            Some(event) if json => println!("{event}"),
+            Some(event) if json => print_result(json!({
+                "operation_id": operation_id,
+                "from": target.name,
+                "text": event["data"]["text"],
+                "reply": event,
+            }))?,
             Some(event) => println!(
                 "{}: {}",
                 target.name,
                 event["data"]["text"].as_str().unwrap_or_default()
             ),
             None => {
-                return Err(io::Error::other(format!(
+                return Err(timed_out(format!(
                     "sent, but no reply from {peer} within {}; a later reply shows in \
                      `idfon inbox --from {peer} --new`",
                     ux::human_duration(args.timeout)
@@ -3478,6 +3625,9 @@ fn send_payload(
     }
 }
 
+/// `idfon send PEER --file FILE`: stores stdin/FILE as a blob, then signals
+/// the ticket to the peer through the message path (IDFON-DATA/1 envelope)
+/// and waits until the peer acknowledges delivery.
 fn cmd_send_data(
     socket: &str,
     peer: &str,
@@ -3502,7 +3652,7 @@ fn cmd_send_data(
     };
     let response = call_plain(socket, &params, identity)?;
     if !response.ok {
-        return Err(io::Error::other(request_error(&response)));
+        return Err(request_error(&response));
     }
     let operation_id = result_str(&response, "operation_id");
     loop {
@@ -3529,9 +3679,12 @@ fn cmd_send_data(
         }
     }
     if json {
-        println!(
-            "{{\"blob_ticket\":\"{ticket}\",\"operation_id\":\"{operation_id}\",\"status\":\"delivered\"}}"
-        );
+        print_result(json!({
+            "blob_ticket": ticket,
+            "operation_id": operation_id,
+            "size_bytes": size,
+            "status": "delivered",
+        }))?;
     } else {
         println!(
             "sent {} to {peer} ({size} bytes, delivered)",
@@ -3549,6 +3702,7 @@ fn cmd_recv(
     from: Option<&str>,
     since: Duration,
     timeout: Duration,
+    json: bool,
     identity: Option<&str>,
 ) -> io::Result<()> {
     let from = from
@@ -3575,7 +3729,7 @@ fn cmd_recv(
             let after = ux::latest_cursor(socket, identity);
             eprintln!("waiting up to {} for a file...", ux::human_duration(timeout));
             ux::wait_message(socket, identity, after, timeout, is_file)?.ok_or_else(|| {
-                io::Error::other(format!(
+                timed_out(format!(
                     "no file arrived within {}{}; once it is sent, run recv again (it takes a \
                      file that arrived in the last {})",
                     ux::human_duration(timeout),
@@ -3590,6 +3744,9 @@ fn cmd_recv(
     let data = &event["data"];
     let (ticket, declared_size) =
         ux::data_envelope(data["text"].as_str().unwrap_or("")).expect("filtered to files");
+    // With --json, stdout carries the envelope: no --out saves to a temp file.
+    let spill = (json && out.is_none()).then(|| out_path(None, "recv", "bin"));
+    let out = out.or(spill.as_ref());
     let written = fetch_to(socket, &ticket, out, identity)?;
     if let Some(size) = declared_size {
         if written != size {
@@ -3599,19 +3756,18 @@ fn cmd_recv(
         }
     }
     let peers = ux::all_peers(socket, identity);
+    let sender = ux::sender_name(&peers, data["peer_id"].as_str().unwrap_or(""));
+    if json {
+        return print_result(json!({"from": sender, "ticket": ticket, "out": out, "bytes": written}));
+    }
     eprintln!(
-        "saved {written} bytes from {}{}",
-        ux::sender_name(&peers, data["peer_id"].as_str().unwrap_or("")),
+        "saved {written} bytes from {sender}{}",
         out.map(|path| format!(" to {path}")).unwrap_or_default()
     );
     Ok(())
 }
 
-/// `idfon stream`: publishes FILE (or stdin, spooled to a temp file) as a
-/// live iroh broadcast through the daemon. Prints the bare live ticket.
-/// Resolves --file to a daemon-readable path; stdin (None or "-") is spooled
-/// to a temp file because the daemon opens the path itself. Returns the path
-/// string and the temp path to keep alive for the call.
+/// Copies stdin to a temp file the daemon can open; returns its path.
 fn spool_stdin() -> io::Result<std::path::PathBuf> {
     let path = std::env::temp_dir().join(format!(
         "idfon-stream-{}.wav",
@@ -3620,10 +3776,21 @@ fn spool_stdin() -> io::Result<std::path::PathBuf> {
             .expect("clock before epoch")
             .as_nanos()
     ));
+    let data = read_stdin()?;
+    std::fs::write(&path, data).map_err(|error| cannot("write", &path.display().to_string(), error))?;
+    Ok(path)
+}
+
+/// All of stdin. Empty is an error: a command with no FILE reads stdin, and
+/// under `idfon mcp server` (or `< /dev/null`) it is empty, which would send
+/// or store nothing.
+fn read_stdin() -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin(), &mut data)?;
-    std::fs::write(&path, data)?;
-    Ok(path)
+    if data.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no data on stdin; pass FILE"));
+    }
+    Ok(data)
 }
 
 /// Resolves --file to a daemon-readable path; stdin (None or "-") is spooled
@@ -3672,7 +3839,7 @@ fn cmd_listen(
     };
     let response = call_plain(socket, &params, identity)?;
     if !response.ok {
-        return Err(io::Error::other(request_error(&response)));
+        return Err(request_error(&response));
     }
     let written_path = match &response.body {
         ResponseBody::Success { result, .. } => result
@@ -3682,6 +3849,10 @@ fn cmd_listen(
             .to_string(),
         _ => return Err(io::Error::other("unexpected response")),
     };
+    // With --json, stdout carries the envelope; its `out` names the temp file.
+    if json {
+        return print_envelope(&response);
+    }
     if out.is_none() {
         std::io::copy(
             &mut std::fs::File::open(&written_path)?,
@@ -3689,12 +3860,7 @@ fn cmd_listen(
         )?;
         let _ = std::fs::remove_file(&written_path);
     }
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&response).map_err(io::Error::other)?
-        );
-    } else if video {
+    if video {
         eprintln!(
             "listen: wrote {} ({} frames, {} ms)",
             written_path,
@@ -3733,7 +3899,7 @@ fn cmd_answer(
     };
     let response = call_plain(socket, &params, identity)?;
     if !response.ok {
-        return Err(io::Error::other(request_error(&response)));
+        return Err(request_error(&response));
     }
     let written_path = match &response.body {
         ResponseBody::Success { result, .. } => result
@@ -3743,6 +3909,10 @@ fn cmd_answer(
             .to_string(),
         _ => return Err(io::Error::other("unexpected response")),
     };
+    // With --json, stdout carries the envelope; its `out` names the temp file.
+    if json {
+        return print_envelope(&response);
+    }
     if out.is_none() {
         std::io::copy(
             &mut std::fs::File::open(&written_path)?,
@@ -3750,24 +3920,32 @@ fn cmd_answer(
         )?;
         let _ = std::fs::remove_file(&written_path);
     }
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string(&response).map_err(io::Error::other)?
-        );
-    } else {
-        eprintln!(
-            "answer: wrote {} ({})",
-            written_path,
-            result_str(&response, "duration_ms") + " ms audio"
-        );
-    }
+    eprintln!(
+        "answer: wrote {} ({})",
+        written_path,
+        result_str(&response, "duration_ms") + " ms audio"
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_failures_share_the_daemon_envelope() {
+        let envelope = serde_json::to_value(failure_envelope("send", ErrorCode::Timeout, "no reply".into())).unwrap();
+        assert_eq!(envelope["ok"], false);
+        assert_eq!(envelope["id"], "cli");
+        assert_eq!(envelope["operation"], "send");
+        assert_eq!(envelope["error"]["code"], "timeout");
+        assert_eq!(envelope["error"]["message"], "no reply");
+        assert!(envelope.get("result").is_none());
+        let daemon = failure_envelope("message.send", ErrorCode::InvalidRequest, "peer not found".into());
+        let error = request_error(&daemon);
+        assert_eq!(error.to_string(), "InvalidRequest: peer not found");
+        assert!(error.get_ref().and_then(|inner| inner.downcast_ref::<Failure>()).is_some());
+    }
 
     #[test]
     fn splits_idfon_resource_urls() {

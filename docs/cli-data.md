@@ -24,7 +24,10 @@ idfon get "$(cat ticket.txt)" --out copy.wav
 - `--resource-id ID` names the sender-side stored resource; without it a
   unique `data-<nanos>` id is generated.
 - `--json` on `put` prints the full daemon response (includes
-  `content_hash`, `size_bytes`, `mime`).
+  `content_hash`, `size_bytes`, `mime`). `get --json` without `--out` saves
+  to a temp file and names it in `result.out` (stdout carries the JSON).
+- `put` with no FILE reads stdin; empty stdin is an error (`no data on
+  stdin; pass FILE`), not an empty blob.
 - The resource's mime type is inferred from the file extension (e.g. `video/mp4`)
   and can be overridden with `--mime`.
 - `--socket PATH` / `--identity ID` select the daemon and identity as usual.

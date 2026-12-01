@@ -388,6 +388,15 @@ def run_server_drive(binary, socket, blob_file):
         is_error, text = call("send", {"peer": "carol", "message": "nope"})
         assert is_error and "capability" in text.lower() and "hint:" in text, text
 
+        # json: the text is exactly one envelope, errors too, the hint in next.
+        is_error, text = call("send", {"peer": "carol", "message": "nope", "json": True})
+        envelope = json.loads(text)
+        assert is_error and envelope["ok"] is False and envelope["error"]["next"], text
+
+        # A tool call has no stdin: reading it is an error, not an empty send.
+        is_error, text = call("put", {})
+        assert is_error and "no data on stdin" in text, text
+
         is_error, text = call("send", {"peer": "bob", "message": "hi from mcp"})
         assert not is_error and "sent to bob" in text, text
     finally:
