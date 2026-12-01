@@ -686,8 +686,8 @@ async fn run_stream(
                 break;
             }
         }
-        for (sample, chunk) in frame.iter_mut().zip(bytes.chunks_exact(2)) {
-            *sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for (sample, chunk) in frame.iter_mut().zip(bytes.as_chunks::<2>().0) {
+            *sample = i16::from_le_bytes(*chunk);
         }
         audio.push_samples(&frame);
         sent += frame.len() as u64;

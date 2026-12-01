@@ -25,7 +25,7 @@ home_of() { printf '%s' "$HOME/.idfon/$1"; }
 running() { local pid; pid=$(cat "$(home_of "$1")/holder.pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null; }
 # Keys from the old serve script: `printf '%064d' $((RANDOM*RANDOM))`.
 weak_key() { grep -qE '^0{40}' "$(home_of "$1")/holder.key" 2>/dev/null; }
-served_agents() { bash "$root/scripts/agent.sh" list 2>/dev/null | sed -n 's/^Served agents: *//p'; }
+served_agents() { bash "$root/scripts/agent.sh" served | tr '\n' ' '; }
 
 rekey() {
   local agents=() a h stamp started

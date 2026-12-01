@@ -505,8 +505,10 @@ pub async fn subscribe_caller(
                     match item {
                         Some(Ok(frame)) => {
                             let samples: Vec<i16> = frame.data
-                                .chunks_exact(2)
-                                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]))
+                                .as_chunks::<2>()
+                                .0
+                                .iter()
+                                .map(|pair| i16::from_le_bytes(*pair))
                                 .collect();
                             pacer.accept_frame(frame.timestamp.as_micros().unwrap_or(0) as i128, &samples);
                         }
@@ -529,6 +531,12 @@ pub struct CallerPacer {
     pub sent_samples: u64,
     pub dropped_samples: u64,
     origin_pts_us: Option<i128>,
+}
+
+impl Default for CallerPacer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CallerPacer {
@@ -564,7 +572,7 @@ impl CallerPacer {
                 self.dropped_samples += media_silence - MAX_INPUT_BUFFER as u64;
             }
             self.input.extend(
-                std::iter::repeat(0i16).take(media_silence.min(MAX_INPUT_BUFFER as u64) as usize),
+                std::iter::repeat_n(0i16, media_silence.min(MAX_INPUT_BUFFER as u64) as usize),
             );
         }
         let cursor_after_gap = self.sent_samples + self.dropped_samples + self.input.len() as u64;

@@ -113,6 +113,10 @@ fn push_at(
 /// Feed one delta and send the snapshot when due. Fail-open: a send failure
 /// or poisoned registry costs one missing snapshot, never the turn (the final
 /// reply message still arrives).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the IpcFrame::StreamAppend fields plus the holder context"
+)]
 pub async fn push_and_send(
     key: &IdentityKey,
     transport: &IrohTransport,

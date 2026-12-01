@@ -45,21 +45,17 @@ try {
   }
 }
 
-const args = process.argv.slice(2);
-let child;
+// Some environments strip the exec bit from installed files. spawn reports
+// EACCES through the child's 'error' event, not a throw, so fix it up front.
 try {
-  child = spawn(bin, args, { stdio: "inherit" });
-} catch (err) {
-  if (err.code === "EACCES") {
-    // Some environments strip the exec bit from installed files.
-    try {
-      fs.chmodSync(bin, 0o755);
-    } catch {}
-    child = spawn(bin, args, { stdio: "inherit" });
-  } else {
-    throw err;
-  }
+  fs.accessSync(bin, fs.constants.X_OK);
+} catch {
+  try {
+    fs.chmodSync(bin, 0o755);
+  } catch {}
 }
+
+const child = spawn(bin, process.argv.slice(2), { stdio: "inherit" });
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
   process.on(sig, () => child.kill(sig));

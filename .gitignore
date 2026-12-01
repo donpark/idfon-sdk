@@ -13,6 +13,7 @@ geo-timings.json
 # cli platform packages: binaries are built by scripts/build-cli.sh, not committed
 cli/idfon-*/bin/
 # generated copies of the root license files
+cli/idfon/LICENSE-*
 cli/idfon-*/LICENSE-*
 
 # eve channel platform packages: built by scripts/build-eve.sh
@@ -96,3 +97,5 @@ agents/radio/instances/
 open-yap-1k_2026-11-07_flac_372fb0fd/
 
 .env
+# the repo uses pnpm (pnpm-lock.yaml)
+/package-lock.json

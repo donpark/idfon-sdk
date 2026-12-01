@@ -7,9 +7,10 @@
   "bin": {
     "idfon": "bin/idfon.js"
   },
+  "scripts": {
+    "prepack": "cp ../../LICENSE-APACHE ../../LICENSE-MIT ."
+  },
   "files": [
-    "LICENSE-APACHE",
-    "LICENSE-MIT",
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "bin",
