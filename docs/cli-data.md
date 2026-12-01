@@ -161,11 +161,18 @@ idfon --socket /tmp/idfon-b/idfond.sock access grant alice message.receive
 ```
 
 `access grant PEER` with no capabilities grants both `message.send` and
-`message.receive`. Alternatively, a sender can present a capability ticket
-issued by the receiver instead of a local grant: `idfon access ticket alice`
-(on B) prints the ticket token, which `send --capability-ticket` accepts; a
-verified ticket satisfies the receive gate and materializes grants on first
-delivery.
+`message.receive`. `access grant`, `check` and `ticket` resolve PEER to a
+saved peer (name, alias, id or endpoint id) and use its peer id, which is
+what the daemon's checks look up: an endpoint id of a peer whose id differs
+(an MCP contact, for example) resolves to that id. A 64-hex key that is no
+saved peer is used as is, so a key can be granted before its contact is
+added. A name that matches no saved peer, or a PEER that matches more than
+one (`ambiguous_peer`), is an error.
+
+Alternatively, a sender can present a capability ticket issued by the
+receiver instead of a local grant: `idfon access ticket alice` (on B) prints
+the ticket token, which `send --capability-ticket` accepts; a verified ticket
+satisfies the receive gate and materializes grants on first delivery.
 
 `scripts/test-e2e.sh` exercises the whole signaled flow (pairing,
 `send --file`, `recv`) as its fourth case.
@@ -230,10 +237,11 @@ idfon call bob --file speech.wav        # blocks until the callee hangs up
   `--duration` expires; the callee's capture ends when the caller's audio
   ends or the window ends (default 60 s, max 600 s).
 - `call` without `--file` streams stdin (spooled by the CLI).
-- `answer` takes calls from the identity's contacts only; `--from` narrows
-  that to one caller. It takes the caller's endpoint id: a name is passed
-  through unresolved and matches no one. `--timeout` bounds the wait for a
-  caller (default 120 s).
+- `answer` takes calls from the identity's contacts only; `--from PEER`
+  narrows that to one contact (name, alias, id or endpoint id), on any of its
+  devices. A name two contacts share is refused (`ambiguous_peer`). A
+  `--from` that is no contact must be an endpoint id, and then only that
+  endpoint may call. `--timeout` bounds the wait for a caller (default 120 s).
 - Calls ride the daemon's transport endpoint through a side-channel ALPN, so
   they do not require a separate port.
 - Known issue: CLI daemon-to-daemon calls do not connect yet (the 1:1 half

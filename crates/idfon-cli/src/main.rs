@@ -718,7 +718,8 @@ struct CallArgs {
 
 #[derive(clap::Args)]
 struct AnswerArgs {
-    /// Only answer this peer
+    /// Only answer this peer (name, alias, id or endpoint id; a call from any
+    /// of its devices), or a caller's endpoint id
     #[arg(long)]
     from: Option<String>,
     /// Record the call to FILE (default: stdout)
@@ -865,7 +866,7 @@ enum OperationCmd {
 enum AccessCmd {
     /// Check a capability for a peer: `access check bob message.send`
     Check {
-        /// Peer name, alias or id
+        /// Peer name, alias, id or endpoint id, or a 64-hex key
         peer: Option<String>,
         /// Capability (default message.send: may you message them?)
         capability: Option<String>,
@@ -877,7 +878,8 @@ enum AccessCmd {
     /// Grant yourself a capability for a peer (default: send to and receive from them)
     #[command(alias = "allow")]
     Grant {
-        /// Peer name, alias or id
+        /// Peer name, alias, id or endpoint id (keyed on its peer id), or a
+        /// 64-hex key not yet added; a name two peers share is refused
         peer: Option<String>,
         /// Capabilities (default: message.send message.receive)
         capabilities: Vec<String>,
@@ -946,7 +948,7 @@ enum McpCmd {
 
 #[derive(clap::Args)]
 struct TicketArgs {
-    /// Who the ticket is for: peer name, alias or id
+    /// Who the ticket is for: peer name, alias, id or endpoint id, or a 64-hex key
     peer: Option<String>,
     #[arg(long, hide = true)]
     subject: Option<String>,
@@ -2639,7 +2641,9 @@ fn hint_for(method: &str, code: &ErrorCode, message: &str) -> Option<String> {
         ErrorCode::CapabilityDenied if sends => "you have no message.send grant for this contact: \
              `idfon access check PEER` shows what you may do, `idfon access grant PEER` adds it"
             .into(),
-        ErrorCode::InvalidRequest if sends && message == "peer not found" => {
+        ErrorCode::InvalidRequest
+            if (sends || matches!(method, "live.answer" | "media.live.answer")) && message == "peer not found" =>
+        {
             "`idfon peer list` shows your contacts (names are exact); `idfon peer add` adds one".into()
         }
         ErrorCode::InvalidRequest if message.contains("sending identity") => {

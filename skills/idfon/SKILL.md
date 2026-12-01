@@ -8,7 +8,7 @@ description: Use the idfon CLI to message contacts, send and receive files, shar
 `idfon` talks to a local daemon, which it starts automatically
 (`IDFON_NO_AUTOSTART=1` makes that an error). You act as
 one **identity** (one you); the people and agents you talk to are **peers**. Name a
-peer by its name, alias or id anywhere a command takes `PEER`.
+peer by its name, alias, id or endpoint id anywhere a command takes `PEER`.
 Commands print short human text; add `--json` for machine output: one JSON
 envelope on stdout, `{"ok": true, "result": {...}}` or, with a non-zero exit,
 `{"ok": false, "error": {"code", "message", "next": [hint]}}`. `inbox -f`
@@ -38,7 +38,7 @@ idfon live publish song.wav --loop  # broadcast audio; prints its ticket and ret
 idfon live list | stop ID           # running broadcasts: id, kind, ticket
 idfon live watch TICKET -o rec.wav  # record someone's broadcast
 idfon call bob --file song.wav      # 1:1 call; blocks until hangup
-idfon answer -o call.wav            # take the next incoming call
+idfon answer -o call.wav            # take the next incoming call (--from PEER: only theirs)
 
 idfon room create team --member bob # group with members
 idfon room send team "standup"
@@ -86,6 +86,8 @@ idfon visibility --photo off        # hide your photo from everyone by default
 Errors print `idfon: <error>`, then often a `hint:` line naming the command
 that helps (with `--json`: `error.message` and `error.next`). Common ones:
 - `no peer named "x"`: names are exact; `idfon peer list` shows contacts.
+- `"x" names more than one peer` (`ambiguous_peer`): use the peer's id from
+  `idfon peer list`.
 - `CapabilityDenied: message.send capability denied`: you may not message
   them; `idfon access check PEER` shows it. Granting needs the user's OK.
 - Your first message to someone who hasn't added you goes as a contact

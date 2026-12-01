@@ -4,10 +4,10 @@
 use std::io;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use idfon_protocol::{rpc, Peer, Response, ResponseBody};
+use idfon_protocol::{rpc, ErrorCode, Peer, Response, ResponseBody};
 use serde_json::Value;
 
-use crate::{call_plain, request_error};
+use crate::{call_plain, command_name, failure_envelope, request_error};
 
 /// The result object of a successful response, or the error as `io::Error`.
 pub fn ok_result(response: Response) -> io::Result<Value> {
@@ -17,31 +17,73 @@ pub fn ok_result(response: Response) -> io::Result<Value> {
     }
 }
 
-/// Looks up a saved peer by name, alias, id or endpoint id.
+/// Looks up the one saved peer a reference names: its name, an alias, its id
+/// or one of its endpoint ids (`peer.resolve`). A reference that names two
+/// peers is an error, never a guess: grants and asks must not reach the
+/// wrong one.
 pub fn resolve_peer(socket: &str, identity: Option<&str>, reference: &str) -> io::Result<Peer> {
-    let response = call_plain(
+    peer_of(reference, peer_resolve(socket, identity, reference)?)
+}
+
+/// The subject `access grant`, `check` and `ticket` key on: the id of the
+/// saved peer `reference` names, so an endpoint id of a peer whose id differs
+/// (an MCP contact) lands on the id the daemon's checks look up. A 64-hex key
+/// that names no saved peer is kept verbatim: granting a key before its
+/// contact is added is supported (the agent serve scripts grant the holder
+/// first; tickets go to bearer keys). An unknown name or an ambiguous
+/// reference is an error.
+pub fn peer_key(socket: &str, identity: Option<&str>, reference: &str) -> io::Result<String> {
+    key_of(reference, peer_resolve(socket, identity, reference)?)
+}
+
+fn peer_resolve(socket: &str, identity: Option<&str>, reference: &str) -> io::Result<Response> {
+    call_plain(
         socket,
-        &rpc::PeerShow {
+        &rpc::PeerResolve {
             peer: reference.to_owned(),
         },
         identity,
-    )?;
+    )
+}
+
+/// The peer in a `peer.resolve` response, or the error naming `reference`.
+fn peer_of(reference: &str, response: Response) -> io::Result<Peer> {
     if !response.ok {
-        return Err(io::Error::other(format!(
-            "no peer named {reference:?} (see `idfon peer list`)"
-        )));
+        return Err(resolve_error(reference, &response));
     }
     let result = ok_result(response)?;
     serde_json::from_value(result["peer"].clone()).map_err(io::Error::other)
 }
 
-/// A peer id for capability params: a 64-hex key passes through, anything
-/// else is resolved as a saved peer.
-pub fn peer_key(socket: &str, identity: Option<&str>, reference: &str) -> io::Result<String> {
-    if reference.len() == 64 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
+/// [`peer_key`] given the `peer.resolve` response for `reference`.
+fn key_of(reference: &str, response: Response) -> io::Result<String> {
+    let not_found = matches!(&response.body, ResponseBody::Failure { error, .. }
+        if error.code == ErrorCode::InvalidRequest && error.message == "peer not found");
+    if not_found && reference.len() == 64 && reference.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(reference.to_owned());
     }
-    Ok(resolve_peer(socket, identity, reference)?.id)
+    Ok(peer_of(reference, response)?.id)
+}
+
+/// A failed `peer.resolve` as the error the command reports, naming the
+/// reference. An ambiguous one keeps the `ambiguous_peer` code, so `--json`
+/// callers can tell it from a name that matches no one, and `hint_for` adds
+/// the next step.
+fn resolve_error(reference: &str, response: &Response) -> io::Error {
+    let ResponseBody::Failure { error, .. } = &response.body else {
+        return request_error(response);
+    };
+    match error.code {
+        ErrorCode::AmbiguousPeer => request_error(&failure_envelope(
+            &command_name(),
+            ErrorCode::AmbiguousPeer,
+            format!("{reference:?} names more than one peer"),
+        )),
+        ErrorCode::InvalidRequest if error.message == "peer not found" => io::Error::other(format!(
+            "no peer named {reference:?} (see `idfon peer list`)"
+        )),
+        _ => request_error(response),
+    }
 }
 
 pub fn peer_matches(peer: &Peer, id: &str) -> bool {
@@ -420,6 +462,68 @@ pub fn resolve_room(socket: &str, identity: Option<&str>, reference: &str) -> io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn daemon_failure(code: ErrorCode, message: &str) -> Response {
+        failure_envelope("peer.resolve", code, message.into())
+    }
+
+    /// The envelope `main` reports for an error: the daemon's (or one the
+    /// CLI built), or `None` for a plain message.
+    fn reported(error: &io::Error) -> Option<(ErrorCode, String)> {
+        let crate::Failure(response) = error.get_ref()?.downcast_ref::<crate::Failure>()?;
+        match &response.body {
+            ResponseBody::Failure { error, .. } => Some((error.code.clone(), error.message.clone())),
+            ResponseBody::Success { .. } => None,
+        }
+    }
+
+    #[test]
+    fn an_ambiguous_peer_is_an_error_that_says_so() {
+        let error = resolve_error("sam", &daemon_failure(ErrorCode::AmbiguousPeer, "peer reference is ambiguous"));
+        let (code, message) = reported(&error).expect("an envelope with a code");
+        assert_eq!(code, ErrorCode::AmbiguousPeer);
+        assert_eq!(message, "\"sam\" names more than one peer");
+    }
+
+    #[test]
+    fn an_unknown_peer_names_the_reference_and_the_next_step() {
+        let error = resolve_error("nobody", &daemon_failure(ErrorCode::InvalidRequest, "peer not found"));
+        assert!(reported(&error).is_none());
+        assert_eq!(error.to_string(), "no peer named \"nobody\" (see `idfon peer list`)");
+    }
+
+    fn resolved(id: &str) -> Response {
+        let peer = serde_json::json!({"id": id, "identity": "default", "name": "bob", "endpoint_id": "e".repeat(64), "aliases": []});
+        Response {
+            version: idfon_protocol::PROTOCOL_VERSION,
+            id: "cli-1".into(),
+            ok: true,
+            body: ResponseBody::Success { operation: "peer.resolve".into(), result: serde_json::json!({"peer": peer}) },
+        }
+    }
+
+    /// Grant subjects: a resolved reference (an endpoint id included) keys
+    /// on the peer id; an unknown 64-hex key stays verbatim; an unknown
+    /// name, or an ambiguous key, is an error.
+    #[test]
+    fn grant_subjects_key_on_the_peer_id() {
+        let endpoint = "e".repeat(64);
+        assert_eq!(key_of(&endpoint, resolved("mcp-agent")).unwrap(), "mcp-agent");
+        assert_eq!(key_of("bob", resolved("mcp-agent")).unwrap(), "mcp-agent");
+        let not_found = || daemon_failure(ErrorCode::InvalidRequest, "peer not found");
+        let stranger = "a".repeat(64);
+        assert_eq!(key_of(&stranger, not_found()).unwrap(), stranger);
+        assert!(key_of("nobody", not_found()).is_err());
+        assert!(key_of(&"a".repeat(63), not_found()).is_err(), "not a key: a name");
+        let ambiguous = key_of(&stranger, daemon_failure(ErrorCode::AmbiguousPeer, "peer reference is ambiguous"));
+        assert_eq!(reported(&ambiguous.unwrap_err()).map(|(code, _)| code), Some(ErrorCode::AmbiguousPeer));
+    }
+
+    #[test]
+    fn other_resolve_failures_pass_through() {
+        let error = resolve_error("bob", &daemon_failure(ErrorCode::Internal, "store unavailable"));
+        assert_eq!(reported(&error), Some((ErrorCode::Internal, "store unavailable".into())));
+    }
 
     #[test]
     fn rfc3339_formats_known_instants() {

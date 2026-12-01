@@ -8,7 +8,9 @@ set -eu
 # Verified: status, shutdown, identity (list/rename; create/delete refused),
 # tag (add/list/set/rename/remove/delete), visibility, card (send --wait), peer
 # (add/list/show/resolve/status/update/remove), access
-# (allow/check/ticket), request (list/accept/decline --block/unblock: a one-way
+# (allow/grant/check/ticket; grant by name, endpoint id, unknown name or key,
+# ambiguous name),
+# answer --from (name, unknown, ambiguous; no call connects), request (list/accept/decline --block/unblock: a one-way
 # add held as a contact request), send --text (+ --idempotency-key), send --file,
 # recv (+ --out/--from), put (+ --resource-id/--json), get, events (+ --type),
 # wait, operation (get/wait/cancel), --json envelopes, and documented failure
@@ -169,6 +171,46 @@ ok "access allow (open namespaced capability)" Q "$A" access allow --subject "$B
 S=$(Q "$A" access check --subject "$B_PID" --capability vendor.custom.thing --json)
 echo "$S" | jq -e '.result.allowed == true and .result.capability == "vendor.custom.thing"' >/dev/null
 echo "PASS: open namespaced capability round-trips"
+# Grants resolve PEER to a saved peer and key on its peer id, which is what the
+# daemon's checks look up.
+S=$(Q "$A" access grant bob vendor.by.name --json)
+echo "$S" | jq -e '.result.peer == "bob" and .result.grants[0].grant.subject == "'"$B_PID"'"' >/dev/null
+echo "PASS: access grant by name keys on the peer id"
+# Like an MCP contact, this peer's id (an account id) is not its endpoint id:
+# a grant by endpoint id must land on the peer id.
+M_EP=$(printf '%064d' 7)
+ok "peer add (id differs from endpoint id)" Q "$A" peer add mcp-like --name mcpish --endpoint-id "$M_EP" --json
+S=$(Q "$A" access grant "$M_EP" vendor.by.endpoint --json)
+echo "$S" | jq -e '.result.grants[0].grant.subject == "mcp-like"' >/dev/null
+Q "$A" rpc access.check '{"subject":"mcp-like","capability":"vendor.by.endpoint"}' --json | jq -e '.result.allowed == true' >/dev/null
+Q "$A" rpc access.check '{"subject":"'"$M_EP"'","capability":"vendor.by.endpoint"}' --json | jq -e '.result.allowed == false' >/dev/null
+Q "$A" access check "$M_EP" vendor.by.endpoint --json | jq -e '.result.allowed == true' >/dev/null
+echo "PASS: access grant/check by endpoint id resolve to the peer id"
+S=$(Q "$A" access grant nobody message.send --json || true)
+echo "$S" | jq -e '.ok == false and .error.code == "invalid_request" and .error.message == "no peer named \"nobody\" (see `idfon peer list`)"' >/dev/null
+echo "PASS: access grant to an unknown name fails, naming the next step"
+# A key that is no saved peer yet is granted verbatim (agents grant a holder
+# before its contact is added).
+S=$(Q "$A" access grant "$A_PID" vendor.pre.added --json)
+echo "$S" | jq -e '.result.grants[0].grant.subject == "'"$A_PID"'"' >/dev/null
+echo "PASS: access grant to an unknown key keeps the key"
+# A reference two peers share is refused, never guessed.
+ok "peer update (alias shared with bob's name)" Q "$A" peer update mcpish --alias bob --json
+S=$(Q "$A" access grant bob message.send --json || true)
+echo "$S" | jq -e '.ok == false and .error.code == "ambiguous_peer" and (.error.message | contains("names more than one peer")) and (.error.next[0] | contains("idfon peer list"))' >/dev/null
+echo "PASS: access grant with an ambiguous name fails (ambiguous_peer)"
+S=$(Q "$A" answer --from bob --timeout 1s --json || true)
+echo "$S" | jq -e '.ok == false and .error.code == "ambiguous_peer"' >/dev/null
+echo "PASS: answer --from with an ambiguous name fails (ambiguous_peer)"
+ok "peer remove (the MCP-like peer)" Q "$A" peer remove mcpish --json
+# answer --from resolves a name to the contact's endpoints: with no call it
+# waits out --timeout (an unresolved name used to fail as a bad endpoint id).
+S=$(Q "$A" answer --from bob --timeout 1s --json || true)
+echo "$S" | jq -e '.ok == false and (.error.message | contains("no incoming call"))' >/dev/null
+echo "PASS: answer --from by name waits for that contact"
+S=$(Q "$A" answer --from nobody --timeout 1s --json || true)
+echo "$S" | jq -e '.ok == false and .error.message == "peer not found" and (.error.next[0] | contains("idfon peer list"))' >/dev/null
+echo "PASS: answer --from an unknown name fails, naming the next step"
 
 # --- send --text / events / wait / operation --------------------------------
 CURSOR=$(Q "$B" events --json | jq -r '.result.events | last | .cursor // empty')
