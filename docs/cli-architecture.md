@@ -95,8 +95,8 @@ The CLI is judged by how easily an agent uses it from the skill alone
   `json: true` call returns only that envelope.
 - **Every wait has a deadline**: `wait` (default 30s) and `operation wait`
   (default 60s) take `--timeout DURATION` and exit non-zero when it passes
-  (`no contact.request within 30s`). The daemon caps one `event.wait` and
-  answers `operation.wait` at once, so the CLI waits in rounds. Durations read
+  (`no contact.request within 30s`). The daemon holds one `event.wait` or
+  `operation.wait` for at most 5 minutes, so the CLI waits in rounds. Durations read
   `30s`, `1m30s`, `500ms`, `2h`, `30d`, as `human_duration` prints them.
 - **`inbox --new`** shows messages since the last `inbox --new`; the mark is a
   cursor in `<idfon home>/cli/`, per daemon socket, identity and `--from`.

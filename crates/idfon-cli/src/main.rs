@@ -2380,9 +2380,9 @@ fn cmd_wait(
     }
 }
 
-/// `idfon operation wait`: polls until the operation is terminal. The daemon
-/// answers `operation.wait` at once (it ignores `timeout_ms`), so the
-/// deadline lives here.
+/// `idfon operation wait`: waits until the operation is terminal. The daemon
+/// holds each `operation.wait` until the operation settles or `timeout_ms`
+/// (capped at 5 minutes) passes, so longer deadlines take several rounds.
 fn cmd_operation_wait(
     socket: &str,
     operation_id: String,
@@ -2390,17 +2390,19 @@ fn cmd_operation_wait(
     json: bool,
     identity: Option<&str>,
 ) -> io::Result<()> {
-    let request = request_for(
-        &rpc::OperationWait {
-            operation_id: operation_id.clone(),
-            timeout_ms: None,
-        },
-        identity,
-    );
     let deadline = Instant::now() + timeout;
     let mut client = connect_or_start_daemon(socket)?;
-    let payload = encode_json(&request).map_err(io::Error::other)?;
     loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let request = request_for(
+            &rpc::OperationWait {
+                operation_id: operation_id.clone(),
+                timeout_ms: Some(remaining.as_millis().clamp(1, 300_000) as u64),
+            },
+            identity,
+        );
+        let payload = encode_json(&request).map_err(io::Error::other)?;
+        let round = Instant::now();
         let response = read_json(&mut client, &payload)?;
         let status = match &response.body {
             ResponseBody::Success { result, .. } => {
@@ -2417,7 +2419,11 @@ fn cmd_operation_wait(
                 ux::human_duration(timeout)
             )));
         }
-        std::thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
+        // A round that came back early unsettled (a daemon that answers at
+        // once) must not spin.
+        if round.elapsed() < Duration::from_millis(100) {
+            std::thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
+        }
     }
 }
 
