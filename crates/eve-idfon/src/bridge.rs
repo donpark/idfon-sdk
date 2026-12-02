@@ -44,8 +44,9 @@ use tokio::{
 use crate::{locked, IpcFrame};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
-/// Turn ids kept for speak correlation; a turn that is never answered never
-/// drains, so the map is cleared past this.
+/// Turn ids kept for speak correlation. An answer does not remove its turn's
+/// id (a reply comes in parts, and once per member in a room), so the map is
+/// cleared past this.
 const MAX_TURN_IDS: usize = 5000;
 const SECRET_HEADER: &str = "x-idfon-channel-secret";
 const DEFAULT_SSE_HEARTBEAT_MS: f64 = 25_000.0;
@@ -215,7 +216,8 @@ struct Bridge {
     replies: Waiters<Value>,
     /// Reply correlation (`docs/voice-agent-loop-contract.md`): a turn whose
     /// context has `Turn: <id>` is answered with that id as the reply's
-    /// `speak.correlation_id`, applied here, never left to the model.
+    /// `speak.correlation_id`, applied here, never left to the model. Keyed
+    /// by the turn's message id ([`answered_turn`]).
     turn_of: Mutex<HashMap<String, String>>,
     /// The pipeline this holder runs (`voice.info` at startup), merged with
     /// what a live engine declares on `/voice/info`.
@@ -1017,7 +1019,7 @@ impl Bridge {
             chars = text.encode_utf16().count(),
             "agent replied"
         );
-        let turn_id = locked(&self.turn_of).remove(in_reply_to);
+        let turn_id = locked(&self.turn_of).get(answered_turn(in_reply_to)).cloned();
         let reply_text = with_speak_correlation(text, turn_id.as_deref());
         // A local turn (a voice engine wrapping this instance's agent) waits
         // on the reply itself: resolve it here, skipping the holder.
@@ -1273,6 +1275,19 @@ fn decode_base64_like_node(text: &str) -> Vec<u8> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The message id of the turn a reply answers. The channel posts
+/// `<member's message>|<turn's message>|<member>` (one key per recipient of a
+/// room reply); the turn is the middle part, or the first when the channel
+/// has no turn yet (`null`). A bare id is the turn itself.
+fn answered_turn(in_reply_to: &str) -> &str {
+    let mut parts = in_reply_to.splitn(3, '|');
+    let member = parts.next().unwrap_or_default();
+    match parts.next() {
+        Some(turn) if !turn.is_empty() && turn != "null" => turn,
+        _ => member,
+    }
 }
 
 /// `^Turn: <id>` or `\nTurn: <id>` in a turn's context: the caller's turn id.
@@ -1617,18 +1632,17 @@ mod tests {
             .unwrap();
         h.next_post().await;
         let IpcFrame::TurnAck { .. } = h.next_frame().await else { panic!("expected turn.ack") };
+        // The channel's key: member's message | turn's message | member.
         let reply = api.post_json(
             "/reply",
-            json!({ "in_reply_to": "peer-a:m1|step", "text": "IDFON-SPEAK/1\n{\"text\":\"hello\"}" }),
+            json!({ "in_reply_to": "peer-a:m1|peer-a:m1|peer-a", "text": "IDFON-SPEAK/1\n{\"text\":\"hello\"}" }),
         );
         // `/reply` waits for the holder's reply.ack; play the holder meanwhile.
         let holder = async {
             let frame = h.holder_in.recv().await.unwrap();
             let IpcFrame::ReplyOut { in_reply_to, text, .. } = frame else { panic!("expected reply.out, got {frame:?}") };
-            assert_eq!(in_reply_to, "peer-a:m1|step");
-            // Correlation is keyed by the exact turn id (as in bridge.mjs), so
-            // a compound in_reply_to gets none.
-            assert_eq!(text, "IDFON-SPEAK/1\n{\"text\":\"hello\"}");
+            assert_eq!(in_reply_to, "peer-a:m1|peer-a:m1|peer-a");
+            assert_eq!(text, "IDFON-SPEAK/1\n{\"text\":\"hello\",\"correlation_id\":\"t-42\"}");
             h.holder_out
                 .send(IpcFrame::ReplyAck { in_reply_to, message_id: "r1".into(), status: "accepted".into() })
                 .await
@@ -1638,6 +1652,7 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["type"], "reply.ack");
 
+        // A second part of the same reply (a bare id) is correlated too.
         let reply = api.post_json(
             "/reply",
             json!({ "in_reply_to": "peer-a:m1", "text": "Sure.\nIDFON-SPEAK/1\n{\"text\":\"hello\"}\nIDFON-SPEAK/1\n{\"text\":\"again\",\"correlation_id\":\"kept\"}" }),
@@ -1719,9 +1734,7 @@ mod tests {
         assert_eq!(status, 200);
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["ok"], true);
-        // Correlation is keyed by the bare turn id; the channel's compound
-        // in_reply_to does not match it (as in bridge.mjs).
-        assert_eq!(body["reply"]["text"], "IDFON-SPEAK/1\n{\"text\":\"noon\"}");
+        assert_eq!(body["reply"]["text"], "IDFON-SPEAK/1\n{\"text\":\"noon\",\"correlation_id\":\"t-7\"}");
         // Nothing went through the holder.
         assert!(h.holder_in.try_recv().is_err());
     }
@@ -1841,6 +1854,15 @@ mod tests {
         assert_eq!(reply_to_of("hi\nreply_to=intro.1-x_y|z"), Some("intro.1-x_y"));
         assert_eq!(reply_to_of("reply_to= nope"), None);
         assert_eq!(reply_to_of("say reply_to=x"), None);
+    }
+
+    #[test]
+    fn a_reply_answers_the_middle_turn_of_the_channel_key() {
+        assert_eq!(answered_turn("m-2|m-1|peer"), "m-1");
+        assert_eq!(answered_turn("m-2|null|peer"), "m-2");
+        assert_eq!(answered_turn("m-2||peer"), "m-2");
+        assert_eq!(answered_turn("m-1"), "m-1");
+        assert_eq!(answered_turn("m-1|m-1|peer|with|bars"), "m-1");
     }
 
     #[test]
