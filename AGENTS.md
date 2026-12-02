@@ -106,11 +106,12 @@ Read this before pairing, renaming, rekeying or retiring an agent.
 - **A new key is a new endpoint id.** Every holder of the old card must re-add
   it (the scripts cover the mac and one iPhone). Rekey the agency first: the
   others admit its peer id and register with it at start.
-- **Homes** (`~/.idfon/<instance>`) come from three launchers: `pnpm agent`
-  (the agents in `agents/`), saved profiles (`instance.env`, e.g. agency
-  roster runs: `EVE_INSTANCE=<instance> AGENCY_URL=http://127.0.0.1:18777
-  scripts/llm-serve.sh`, see `agents/agency/roster.json`), and radio stations
-  (`scripts/radio-serve.sh <instance>`). A home with no `holder.key` mints a
+- **Homes** (`~/.idfon/<instance>`) come from two launchers: `pnpm agent`
+  (the agents in `agents/` and the agency's roster runs in
+  `agents/agency/roster.json`) and radio stations (`scripts/radio-serve.sh
+  <instance>`). A saved profile (`instance.env`) in a home overrides the
+  launcher's settings. `pnpm agent:pair`/`rekey` cover the agents, not the
+  roster runs (the agency introduces those). A home with no `holder.key` mints a
   strong one at its next start. Retired homes move to `~/.idfon/retired/`.
 
 ## Checks

@@ -168,22 +168,26 @@ case "$(cat "$key")" in
     echo "         Delete it to mint a strong key; callers must re-pair afterwards." >&2 ;;
 esac
 
-# One build at a time: `pnpm agent restart all` starts every agent at once,
-# and two `codesign`s of the shared dylib race ("No such file or directory").
-# The lock is a directory holding its owner's pid; a dead owner's lock is
+# Build locks: a directory holding its owner's pid; a dead owner's lock is
 # taken over. Staleness is checked inside it, so later agents skip the build
 # an earlier one just did.
+take_lock() {
+  mkdir -p "$(dirname "$1")"
+  until mkdir "$1" 2>/dev/null; do
+    lock_pid=$(cat "$1/pid" 2>/dev/null || true)
+    if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
+      rm -rf "$1"
+      continue
+    fi
+    sleep 0.5
+  done
+  echo $$ > "$1/pid"
+}
+# One Rust build at a time: `pnpm agent restart all` starts every agent at
+# once, and two `codesign`s of the shared dylib race ("No such file or
+# directory").
 build_lock="$core_target/.serve-build.lock"
-mkdir -p "$core_target"
-until mkdir "$build_lock" 2>/dev/null; do
-  lock_pid=$(cat "$build_lock/pid" 2>/dev/null || true)
-  if [ -n "$lock_pid" ] && ! kill -0 "$lock_pid" 2>/dev/null; then
-    rm -rf "$build_lock"
-    continue
-  fi
-  sleep 0.5
-done
-echo $$ > "$build_lock/pid"
+take_lock "$build_lock"
 # Build when the holder is missing or any Rust source it is built from is
 # newer. Existence alone is not enough: a stale binary silently outlives a
 # source change (e.g. the voice-route gate), so check mtimes too.
@@ -214,6 +218,10 @@ rm -rf "$build_lock"
 # runtime (the agent's idfon extension reads `IDFON_BRIDGE_URL`), so one build
 # per agent backs every contact.
 agent_dir="$root/agents/$agent"
+# Instances of one agent (llm, voice and the agency roster runs) share its
+# build in agents/<agent>/.output, so it is built by one start at a time.
+eve_build_lock="$agent_dir/.eve/serve-build.lock"
+take_lock "$eve_build_lock"
 bridge_port=$(python3 - <<'PY'
 import socket
 with socket.socket() as s:
@@ -228,18 +236,12 @@ PY
 )
 # Model selection is compiled into Eve's agent manifest, so instances sharing
 # one agent source must rebuild when their configured model differs.
-compiled_model=""
-model_manifest="$agent_dir/.output/server/_chunks/node-server.mjs"
-if [ -f "$model_manifest" ]; then
-  compiled_model=$(python3 - "$model_manifest" "$agent" <<'PY'
-import re, sys
-text = open(sys.argv[1], encoding="utf-8").read()
-name = re.escape(f"idfon-eve-{sys.argv[2]}")
-match = re.search(r'"name"\s*:\s*"' + name + r'"[\s\S]*?"model"\s*:\s*\{\s*"id"\s*:\s*"([^"]+)"', text)
-print(match.group(1) if match else "")
-PY
-)
-fi
+compiled_model=$(python3 "$root/scripts/lib/eve-model.py" "$agent_dir")
+# An empty model keeps the agent's own default, whatever the build has.
+model_differs=0
+if [ -n "$model" ] && [ "$compiled_model" != "$model" ]; then model_differs=1; fi
+# Other instances serving from this build (their Nitro servers run it).
+build_in_use() { pgrep -f "$agent_dir/.output/server/index.mjs" >/dev/null 2>&1; }
 # An agent that sends a page bundles it first (agents/feedback/page/build.mjs).
 if [ -f "$agent_dir/page/build.mjs" ]; then
   (cd "$agent_dir" && node page/build.mjs >"$home/page-build.log" 2>&1) || {
@@ -248,13 +250,22 @@ if [ -f "$agent_dir/page/build.mjs" ]; then
   }
 fi
 # Build in place when missing or stale (`pnpm agent build` does the same).
-if [ ! -d "$agent_dir/.output" ] || [ "$compiled_model" != "$model" ] || \
+if [ ! -d "$agent_dir/.output" ] || [ "$model_differs" = 1 ] || \
    [ "${FORCE_BUILD:-}" = 1 ] || \
    [ "$agent_dir/package.json" -nt "$agent_dir/.output" ] || \
    [ -n "$(find "$agent_dir/agent" -newer "$agent_dir/.output" -print -quit 2>/dev/null)" ] || \
    [ -n "$(find "$integration/dist" -newer "$agent_dir/.output" -print -quit 2>/dev/null)" ]; then
+  if [ "$model_differs" = 1 ] && [ -d "$agent_dir/.output" ] && build_in_use; then
+    rm -rf "$eve_build_lock"
+    echo "agents/$agent is built for ${compiled_model:-another model} and other instances serve from that build;" >&2
+    echo "  $instance needs $model. Instances of one agent share one build (one model) until" >&2
+    echo "  agent hosting step 5; stop the other $agent instances first." >&2
+    exit 1
+  fi
+  build_in_use && echo "note: rebuilding agents/$agent while other instances serve from it; restart them too" >&2
   (cd "$agent_dir" && npx --offline eve build >"$home/eve-build.log" 2>&1)
 fi
+rm -rf "$eve_build_lock"
 export IDFON_BRIDGE_URL="http://127.0.0.1:$bridge_port"
 # Per-instance bridge secret: random, persisted, never the old shared test
 # value (any local process knowing it could drive the agent's bridge).
@@ -309,14 +320,34 @@ if [ -n "${AGENCY_URL:-}" ] && [ -z "$agency_secret" ]; then
   echo "AGENCY_URL is set but no provisioner secret was found; not registering with the agency" >&2
   AGENCY_URL=""
 fi
+# Secret headers reach curl through a file (`-H @file`), never its command
+# line, where `ps` shows them.
+agency_header() { printf 'x-idfon-provisioner-secret: %s\n' "$agency_secret"; }
+agency_up() {
+  curl -fsS -o /dev/null -H @<(agency_header) "$AGENCY_URL/catalog" 2>/dev/null
+}
+# `pnpm agent start all` starts the agency and its roster runs together: wait
+# for the provisioner while the agency is starting, not when it is down.
+if [ -n "${AGENCY_URL:-}" ] && ! agency_up; then
+  agency_serve=$(cat "$HOME/.idfon/agency/serve.pid" 2>/dev/null || true)
+  waited=0
+  while [ "$waited" -lt 60 ] && [ -n "$agency_serve" ] && kill -0 "$agency_serve" 2>/dev/null && ! agency_up; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  agency_up || echo "the agency provisioner is not up at $AGENCY_URL; restart $instance once the agency runs" >&2
+fi
 if [ -n "${AGENCY_URL:-}" ]; then
   self_id=$("$core_target/release/$holder_bin" --key-file "$key" id 2>/dev/null)
   if [ -n "$self_id" ] && [ "$self_id" != null ]; then
+    # The ticket is the holder's token (an older file may hold another key's
+    # ticket, so it is never reused).
     if reply_ticket=$(curl -fsS -X POST "$AGENCY_URL/reply-ticket" \
         -H 'content-type: application/json' \
-        -H "x-idfon-provisioner-secret: $agency_secret" \
-        -d "{\"peer_id\":\"$self_id\"}"); then
-      printf '%s' "$reply_ticket" > "$home/reply-ticket.json"
+        -H @<(agency_header) \
+        -d "{\"peer_id\":\"$self_id\"}" | jq -er .ticket); then
+      (umask 077 && printf '%s\n' "$reply_ticket" > "$home/reply-ticket.json.new") \
+        && mv "$home/reply-ticket.json.new" "$home/reply-ticket.json"
       reply_args=(--reply-ticket-file "$home/reply-ticket.json")
     else
       echo "reply ticket fetch failed; A2A replies to the agency will be denied" >&2
@@ -412,15 +443,16 @@ if [ -n "${AGENCY_URL:-}" ]; then
   if [ -n "$dir_peer" ]; then
     grep -qxF "$dir_peer" "$home/allowed-peers" 2>/dev/null || printf '%s\n' "$dir_peer" >> "$home/allowed-peers"
     card=$(curl -fsS -X POST "http://127.0.0.1:$bridge_port/card" \
-      -H 'content-type: application/json' -H "x-idfon-channel-secret: $IDFON_BRIDGE_SECRET" \
+      -H 'content-type: application/json' \
+      -H @<(printf 'x-idfon-channel-secret: %s\n' "$IDFON_BRIDGE_SECRET") \
       -d "{\"subject\":\"$dir_peer\",\"capabilities\":[\"agent.receive\"]}") || card=''
     if [ -n "$card" ]; then
       body=$(jq -nc --arg name "$contact_name" --arg model "$model" \
         --argjson addr "$(printf '%s' "$card" | jq -c '.endpoint_addr')" \
         --argjson ticket "$(printf '%s' "$card" | jq -c '.ticket')" \
         '{name:$name, model:$model, endpoint_addr:$addr, capability_ticket:$ticket}')
-      curl -fsS -X POST "$AGENCY_URL/register" -H 'content-type: application/json' \
-        -H "x-idfon-provisioner-secret: $agency_secret" -d "$body" \
+      curl -fsS -o /dev/null -X POST "$AGENCY_URL/register" -H 'content-type: application/json' \
+        -H @<(agency_header) -d "$body" \
         && echo "registered $model with agency ($AGENCY_URL)" \
         || echo "agency registration failed" >&2
     else
