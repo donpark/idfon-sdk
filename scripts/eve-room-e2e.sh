@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# The agent and its bridge share a fresh secret per run (no built-in default).
+# The agent and its holder share a fresh secret per run (no built-in default).
 export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # R1 acceptance: two idfon peers share one Eve room session and both receive
@@ -32,7 +32,14 @@ trap cleanup EXIT
 
 NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
-HOLDER_SOCK="$work/holder.sock"
+free_port() {
+  python3 - <<'PY'
+import socket
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+PY
+}
 mkdir -p "$work/a" "$work/b"
 printf '%064d' 17 > "$work/holder.key"
 
@@ -54,8 +61,12 @@ B_PID=$("$NUF" --socket "$(sock b)" status --json | jq -r .result.identity.publi
 A_TICKET=$("$HOLDER" --key-file "$work/holder.key" ticket --subject "$A_PID")
 B_TICKET=$("$HOLDER" --key-file "$work/holder.key" ticket --subject "$B_PID")
 
-"$HOLDER" --key-file "$work/holder.key" serve --socket "$HOLDER_SOCK" \
-  --allow "$A_PID" --allow "$B_PID" --blob-dir "$work/blobs" >"$work/holder.ticket" 2>"$work/holder.log" &
+# The holder posts turns to Eve and serves the bridge routes the agent calls.
+bridge_port=$(free_port)
+eve_port=$(free_port)
+IDFON_LOG_FILE="$work/holder.log" "$HOLDER" --key-file "$work/holder.key" serve --home "$work" \
+  --eve-url "http://127.0.0.1:$eve_port" --port "$bridge_port" \
+  --allow "$A_PID" --allow "$B_PID" --blob-dir "$work/blobs" >"$work/holder.ticket" 2>>"$work/holder.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do
   if [ -s "$work/holder.ticket" ]; then break; fi
@@ -79,20 +90,6 @@ cat > "$app/package.json" <<EOF
   }
 }
 EOF
-bridge_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
-eve_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
 sed -i '' "s/18766/$bridge_port/" "$app/agent/extensions/idfon.ts"
 (
   cd "$app"
@@ -106,10 +103,6 @@ for _ in $(seq 1 200); do
   sleep 0.1
 done
 
-node "$integration/bridge.mjs" --socket "$HOLDER_SOCK" \
-  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
-  >"$work/bridge.out" 2>"$work/bridge.log" &
-pids="$pids $!"
 for _ in $(seq 1 150); do
   if curl -fsS "http://127.0.0.1:$bridge_port/health" >/dev/null 2>&1; then break; fi
   sleep 0.1

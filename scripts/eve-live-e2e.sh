@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# The agent and its bridge share a fresh secret per run (no built-in default).
+# The agent and its holder share a fresh secret per run (no built-in default).
 export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # M3 acceptance: an Eve agent publishes a file-backed live stream ticket;
@@ -42,7 +42,6 @@ trap cleanup EXIT
 NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
 A="$work/a/idfond.sock"
-HOLDER_SOCK="$work/holder.sock"
 mkdir -p "$work/a"
 printf '%064d' 29 >"$work/holder.key"
 if [ "$video_mode" = 1 ]; then
@@ -148,11 +147,11 @@ for _ in $(seq 1 200); do
   if curl -sS -o /dev/null "http://127.0.0.1:$eve_port/idfon/turn" 2>/dev/null; then break; fi
   sleep 0.1
 done
-node "$integration/managed.mjs" \
+IDFON_LOG_FILE="$work/holder.log" node "$integration/managed.mjs" \
   --holder-command "$HOLDER" --key-file "$work/holder.key" \
-  --socket "$HOLDER_SOCK" --blob-dir "$work/holder-blobs" \
+  --home "$work" --blob-dir "$work/holder-blobs" \
   --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
-  --allow "$A_PID" >"$work/holder.ticket" 2>"$work/bridge.log" &
+  --allow "$A_PID" >"$work/holder.ticket" 2>>"$work/holder.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do
   if [ -s "$work/holder.ticket" ]; then break; fi
@@ -217,9 +216,9 @@ with wave.open(sys.argv[1], "rb") as audio:
     assert audio.getnframes() > 0
 PY
 fi
-if grep -q "live publish\|HTTP 5\|holder error" "$work/bridge.log"; then
+if grep -q "live publish\|HTTP 5\|holder error" "$work/holder.log"; then
   echo "FAIL: live publish failed" >&2
-  cat "$work/bridge.log" "$work/holder.log" >&2
+  cat "$work/holder.log" >&2
   exit 1
 fi
 if [ "$video_mode" = 1 ]; then

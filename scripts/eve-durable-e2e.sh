@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# The agent and its bridge share a fresh secret per run (no built-in default).
+# The agent and its holder share a fresh secret per run (no built-in default).
 export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # Durable turns (idfon-home docs/agent-hosting-plan.md, step 2): a turn sent
@@ -47,7 +47,6 @@ PY
 NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
 A="$work/a/idfond.sock"
-HOLDER_SOCK="$work/holder.sock"
 mkdir -p "$work/a"
 openssl rand -hex 32 > "$work/holder.key"
 bridge_port=$(free_port)
@@ -86,10 +85,10 @@ A_PID=$("$NUF" --socket "$A" status --json | jq -r .result.identity.public_key)
 HOLDER_TICKET=$("$HOLDER" --key-file "$work/holder.key" ticket --subject "$A_PID")
 
 holder_pid=""
-bridge_pid=""
 start_holder() {
   : >"$work/holder.ticket"
-  "$HOLDER" --key-file "$work/holder.key" serve --socket "$HOLDER_SOCK" \
+  IDFON_LOG_FILE="$work/holder.log" "$HOLDER" --key-file "$work/holder.key" serve --home "$work" \
+    --eve-url "http://127.0.0.1:$eve_port" --port "$bridge_port" \
     --allow "$A_PID" --blob-dir "$work/blobs" >"$work/holder.ticket" 2>>"$work/holder.log" &
   holder_pid=$!
   pids="$pids $holder_pid"
@@ -97,18 +96,13 @@ start_holder() {
     if [ -s "$work/holder.ticket" ]; then break; fi
     sleep 0.1
   done
-  node "$integration/bridge.mjs" --socket "$HOLDER_SOCK" \
-    --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
-    >>"$work/bridge.out" 2>>"$work/bridge.log" &
-  bridge_pid=$!
-  pids="$pids $bridge_pid"
   for _ in $(seq 1 150); do
     if curl -fsS "http://127.0.0.1:$bridge_port/health" >/dev/null 2>&1; then break; fi
     sleep 0.1
   done
 }
 
-# 1. Holder and bridge up, Eve down.
+# 1. Holder up (it serves the bridge itself), Eve down.
 start_holder
 HOLDER_ADDR=$(head -n 1 "$work/holder.ticket")
 HOLDER_PID=$(printf '%s' "$HOLDER_ADDR" | jq -r .id)
@@ -125,14 +119,16 @@ pids="$pids $!"
   --capability-ticket "$HOLDER_TICKET" --retries 2 >"$work/send.out" \
   || { echo "FAIL: send not acknowledged"; cat "$work/send.out"; exit 1; }
 for _ in $(seq 1 50); do
-  if grep -q 'delivery failed' "$work/bridge.log"; then break; fi
+  if grep -q 'delivery failed' "$work/holder.log"; then break; fi
   sleep 0.1
 done
-grep -q 'delivery failed' "$work/bridge.log" || { echo "FAIL: bridge never tried Eve"; exit 1; }
+grep -q 'delivery failed' "$work/holder.log" || { echo "FAIL: holder never tried Eve"; exit 1; }
+# An Eve outage does not stop the holder.
+kill -0 "$holder_pid" || { echo "FAIL: holder exited while Eve was down"; exit 1; }
 
-# 3. Restart the holder and bridge: the open turn is in the journal.
-kill "$bridge_pid" "$holder_pid" 2>/dev/null || true
-wait "$bridge_pid" "$holder_pid" 2>/dev/null || true
+# 3. Restart the holder: the open turn is in the journal.
+kill "$holder_pid" 2>/dev/null || true
+wait "$holder_pid" 2>/dev/null || true
 grep -q 'hello' "$work"/turns-open/*.json || { echo "FAIL: open turn not journaled"; ls -la "$work/turns-open"; exit 1; }
 start_holder
 
@@ -149,7 +145,7 @@ for _ in $(seq 1 600); do
   sleep 0.1
 done
 grep -q "reply from eve: hello" "$work/events.log" || {
-  echo "FAIL: no reply"; tail -20 "$work/holder.log" "$work/bridge.log" "$work/eve.log"; exit 1;
+  echo "FAIL: no reply"; tail -20 "$work/holder.log" "$work/eve.log"; exit 1;
 }
 
 # 5. Exactly once: no resend after Eve took it, one reply.

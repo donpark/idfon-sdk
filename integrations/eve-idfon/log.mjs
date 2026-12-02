@@ -1,4 +1,4 @@
-// Structured single-line JSON logs for the idfon node scripts (bridge, managed,
+// Structured single-line JSON logs for the idfon node scripts (managed,
 // live-relay). One event per line on stderr, tagged with `target` and whatever
 // correlation ids the caller has, so agent-side logs join the holder's telemetry
 // (see docs/observability.md). stdout is left untouched — it carries protocol
@@ -6,7 +6,7 @@
 //
 // Usage:
 //   import { logger } from "./log.mjs";
-//   const log = logger("idfon.bridge");
+//   const log = logger("idfon.managed");
 //   log.info("turn received", { message_id, trace });
 
 const SERVICE = process.env.IDFON_SERVICE_NAME ?? "eve-idfon";

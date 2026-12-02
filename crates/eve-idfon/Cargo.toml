@@ -26,8 +26,12 @@ idfon-telemetry = { path = "../../../idfon-core/crates/idfon-telemetry", feature
 idfon-voice = { path = "../../../idfon-core/crates/idfon-voice" }
 iroh = "1"
 iroh-blobs = "0.105"
+# The in-process bridge: turns to Eve, files to the edge.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+subtle = "2"
 tracing = "0.1"
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "io-util", "net", "sync", "time"] }
 # The generic holder still installs a rustls provider for iroh's TLS; the live

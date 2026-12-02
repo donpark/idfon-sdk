@@ -112,7 +112,11 @@ idfon peer ──message/stream (iroh)──▶ endpoint holder ──▶ idfon 
 
 - **Endpoint holder** (part of the agent's node): owns/borrows the agent's idfon
   endpoint key, accepts `idfon/message/1` (and side-channel ALPNs), verifies
-  peer identity + capability tickets, and forwards normalized turns.
+  peer identity + capability tickets, and forwards normalized turns. It talks
+  to the channel over loopback HTTP, both ways under one shared secret
+  (`x-idfon-channel-secret`): it posts turns to the channel's `/idfon/*`
+  routes and serves the **bridge** routes the channel and its tools call
+  back (`crates/eve-idfon/src/bridge.rs`).
 - **idfon channel** (authored in the Eve app / shipped as an extension):
   normalizes the turn, resolves the address → durable session, routes
   approvals, and delivers replies back through the holder.
@@ -159,18 +163,20 @@ HTTP channel's continuation token use.
 
 ## Delivery: durable turns
 
-A turn is never lost and never run twice, across restarts of the holder, the
-bridge or the Eve server (`scripts/eve-durable-e2e.sh`):
+A turn is never lost and never run twice, across restarts of the holder or
+the Eve server (`scripts/eve-durable-e2e.sh`):
 
-- The holder writes each turn to disk beside its socket
-  (`crates/eve-idfon/src/journal.rs`), synced, before it acknowledges the
+- The holder writes each turn to disk in its home (`serve --home`;
+  `crates/eve-idfon/src/journal.rs`), synced, before it acknowledges the
   sender. From then on the holder owns delivery. The text sits in
   `turns-open/`, one file per turn, deleted once Eve has the turn; reply
   targets (no text) go to `turns.jsonl`.
-- The bridge posts the turn to the channel and answers `turn.ack`: `accepted`
-  and `rejected` (a 400, 413 or 422: it can never succeed) close the turn;
-  `failed` leaves it open. The holder resends an open turn after 10, 20 and
-  40 s, then every 60 s, and replays open turns at its next start.
+- The holder's bridge (`crates/eve-idfon/src/bridge.rs`) posts the turn to
+  the channel and records `turn.ack`: `accepted` and `rejected` (a 400, 413
+  or 422: it can never succeed) close the turn; `failed` leaves it open. The
+  holder resends an open turn after 10, 20 and 40 s, then every 60 s, and
+  replays open turns at its next start. An Eve outage never stops the holder;
+  turns wait in the journal until Eve is back.
 - The channel sends it to Eve with a delivery `idempotencyKey` (a hash of the
   sender's peer id and idempotency key), so a resend is dropped.
 - Reply routing is saved with the session (`channel.state`: the members and
@@ -340,17 +346,26 @@ lifetime does. Three shapes, in order of preference:
    startup hook, so the managed runner below is the current lifecycle coupling.
    Requires future Eve extension support for a bundled binary
    (`eve.extension.externalDependencies` covers native assets/SDKs).
-2. **Managed sidecar runner.** `integrations/eve-idfon/managed.mjs`
-   owns the Rust holder and bridge as child processes, uses a stable socket/key,
-   removes stale locks, forwards termination, and cleans up live publishers.
-   Example:
+2. **Managed sidecar runner.** One holder process per agent:
+   `eve-idfon serve --home DIR --eve-url URL --port PORT` owns the endpoint,
+   posts turns to the agent's Eve server, and serves the channel's bridge
+   routes (`/reply`, `/send`, `/card`, `/blob`, `/live/*`, ...) on
+   `127.0.0.1:PORT`. The shared secret comes from `IDFON_BRIDGE_SECRET`; the
+   holder refuses to start without it. It runs until killed: it no longer
+   lives and dies with a Node bridge (`bridge.mjs`, folded in 2026-12-02,
+   idfon-home `docs/agent-hosting-plan.md` step 3). Its log, the bridge's
+   `idfon.bridge` lines included, goes to `IDFON_LOG_FILE` (else
+   `/tmp/idfon-holder-<pid>.log`). `integrations/eve-idfon/managed.mjs`
+   resolves the holder binary, takes a lock on the home, and forwards
+   termination. Example:
    ```sh
    IDFON_BRIDGE_SECRET=... node integrations/eve-idfon/managed.mjs \
      --holder-command ./eve-idfon \
-     --key-file ~/.config/idfon/eve.key --socket /run/user/$UID/idfon-eve.sock \
-     --blob-dir ~/.local/share/idfon/eve-blobs \
+     --key-file ~/.config/idfon/eve.key --home ~/.local/share/idfon/eve \
      --target http://127.0.0.1:52776 --port 18766
    ```
+   `serve --ipc-socket PATH` keeps the older shape for one external client
+   (`idfon-chat-responder`) until chat moves in-process (step 3b).
    **Stable address.** The iroh endpoint id (key) is stable, but the UDP port
    was ephemeral, so each restart changed the endpoint address and invalidated
    pairing. `IDFON_ENDPOINT_PORT` pins it: the serve script derives and persists
@@ -413,8 +428,8 @@ per-platform packages `eve-idfon-{darwin,linux}-{arm64,x64}` listed as
 `integrations/<pkg>` as a repo-layout fallback; `--holder-command` and
 `EVE_IDFON_HOLDER` override it. `scripts/build-eve.sh [TARGET]`
 populates a platform package (its `bin/` and generated `LICENSE-*` are
-gitignored, as with `cli/idfon-*`). No Windows package: the holder IPC is a
-Unix socket. Still open: the CI build/publish workflow, a publish script, and
+gitignored, as with `cli/idfon-*`). No Windows package: the holder still
+builds its Unix-socket IPC mode (`--ipc-socket`). Still open: the CI build/publish workflow, a publish script, and
 a version-sync guard across the Cargo workspace, `cli/idfon`, and this package.
 
 ## The endpoint holder reuses the MCP bridge pattern

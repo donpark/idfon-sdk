@@ -13,7 +13,8 @@ peer, and the turn lands in an Eve session with the peer as the principal.
 - Node.js >= 24 (Eve's requirement)
 - A holder binary for your platform. It ships as an optional platform package
   (`eve-idfon-{darwin,linux}-{arm64,x64}`) and is resolved
-automatically; there is no Windows package (the holder's IPC is a Unix socket).
+automatically; there is no Windows package (the holder still builds its
+  Unix-socket IPC mode).
   For an unsupported platform or a self-built holder, pass `--holder-command`
   (or set `EVE_IDFON_HOLDER`) pointing at
   `cargo build --release -p eve-idfon` output from the
@@ -43,7 +44,7 @@ export default idfon({
 });
 ```
 
-`bridgeUrl` must point at the local bridge (loopback only). The channel
+`bridgeUrl` must point at the holder's bridge routes (loopback only). The channel
 handler requires the same `secret` on every request.
 
 The `idfon__send`, `idfon__put`, `idfon__publish-live`, and
@@ -76,18 +77,24 @@ and `IDFON_CHANNEL_SECRET` still work). A non-2xx response throws
 
 ## Run the managed sidecar
 
-`managed.mjs` owns the holder and bridge as child processes, takes a lock on
-the socket, forwards termination, and cleans up on exit. Eve 0.55 has no
-custom-channel startup hook, so this is the deployment entrypoint.
+`managed.mjs` runs the holder as its one child process, takes a lock on the
+home, forwards termination, and cleans up on exit. The holder serves the bridge
+routes on `127.0.0.1:--port` itself and posts turns to Eve at `--target`; it
+refuses to start without `IDFON_BRIDGE_SECRET` in its environment (never on
+the command line). Eve 0.55 has no custom-channel startup hook, so this is the
+deployment entrypoint.
 
 ```sh
 IDFON_BRIDGE_SECRET=... npx eve-idfon \
   --key-file  ~/.config/idfon/eve.key \
-  --socket    /run/user/$UID/idfon-eve.sock \
-  --blob-dir  ~/.local/share/idfon/eve-blobs \
+  --home      ~/.local/share/idfon/eve \
   --target    http://127.0.0.1:52776 \
   --port      18766
 ```
+
+`--home` holds the turn journal (`turns-open/`, `turns.jsonl`), `stats.jsonl`
+and, unless `--blob-dir` moves it, `blobs/`. The holder keeps running while
+Eve is down; turns it could not deliver are resent from the journal.
 
 `--holder-command` defaults to the installed platform package's binary (with a
 repo-layout fallback for checkouts). Pass `--allow <PEER_ID>` (repeatable) to

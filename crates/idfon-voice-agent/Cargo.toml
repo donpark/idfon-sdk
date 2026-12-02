@@ -9,8 +9,9 @@ description = "Voice-agent kit and the eve-idfon-voice runner: one config, plugg
 name = "eve-idfon-voice"
 path = "src/main.rs"
 
-# Text turns through an OpenAI-compatible chat endpoint, in place of the Node
-# bridge + Eve (the App Review demo contact, idfon-edge deploy/reviewer).
+# Text turns through an OpenAI-compatible chat endpoint, in place of Eve, over
+# the holder's `--ipc-socket` (the App Review demo contact, idfon-edge
+# deploy/reviewer).
 [[bin]]
 name = "idfon-chat-responder"
 path = "src/chat_responder.rs"

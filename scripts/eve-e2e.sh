@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# The agent and its bridge share a fresh secret per run (no built-in default).
+# The agent and its holder share a fresh secret per run (no built-in default).
 export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # M2 acceptance: idfon peer -> endpoint holder -> Eve channel -> mock Eve
@@ -38,8 +38,15 @@ trap cleanup EXIT
 
 NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
+free_port() {
+  python3 - <<'PY'
+import socket
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+PY
+}
 A="$work/a/idfond.sock"
-HOLDER_SOCK="$work/holder.sock"
 mkdir -p "$work/a"
 printf '%064d' 17 > "$work/holder.key"
 
@@ -52,8 +59,12 @@ done
 A_PID=$("$NUF" --socket "$A" status --json | jq -r .result.identity.public_key)
 HOLDER_TICKET=$("$HOLDER" --key-file "$work/holder.key" ticket --subject "$A_PID")
 
-"$HOLDER" --key-file "$work/holder.key" serve --socket "$HOLDER_SOCK" \
-  --allow "$A_PID" --blob-dir "$work/blobs" >"$work/holder.ticket" 2>"$work/holder.log" &
+# The holder posts turns to Eve and serves the bridge routes the agent calls.
+bridge_port=$(free_port)
+eve_port=$(free_port)
+IDFON_LOG_FILE="$work/holder.log" "$HOLDER" --key-file "$work/holder.key" serve --home "$work" \
+  --eve-url "http://127.0.0.1:$eve_port" --port "$bridge_port" \
+  --allow "$A_PID" --blob-dir "$work/blobs" >"$work/holder.ticket" 2>>"$work/holder.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do
   if [ -s "$work/holder.ticket" ]; then break; fi
@@ -77,22 +88,6 @@ cat > "$app/package.json" <<EOF
   }
 }
 EOF
-# The fixture and bridge share IDFON_BRIDGE_SECRET (above); pick free ports.
-bridge_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
-# Use a second free port for Eve and patch the fixture's bridge URL.
-eve_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
 sed -i '' "s/18766/$bridge_port/" "$app/agent/extensions/idfon.ts"
 (
   cd "$app"
@@ -106,10 +101,6 @@ for _ in $(seq 1 200); do
   sleep 0.1
 done
 
-node "$integration/bridge.mjs" --socket "$HOLDER_SOCK" \
-  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
-  >"$work/bridge.out" 2>"$work/bridge.log" &
-pids="$pids $!"
 for _ in $(seq 1 150); do
   if curl -fsS "http://127.0.0.1:$bridge_port/health" >/dev/null 2>&1; then break; fi
   sleep 0.1
@@ -132,6 +123,6 @@ for _ in $(seq 1 200); do
 done
 
 grep -q "reply from eve: hello" "$work/events.log"
-# The holder's timing log (crates/eve-idfon/src/stats.rs), beside its socket.
+# The holder's timing log (crates/eve-idfon/src/stats.rs), in its --home.
 grep -q '"event":"first_reply"' "$work/stats.jsonl" || { echo "FAIL: no first_reply stat"; exit 1; }
 echo "PASS: idfon holder, Eve channel, mock session, and reply delivery"

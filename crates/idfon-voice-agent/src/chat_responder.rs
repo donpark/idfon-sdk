@@ -1,6 +1,5 @@
 //! Chat responder: answers a holder's text turns through an OpenAI-compatible
-//! chat endpoint (AI Gateway by default), in place of the Node bridge + Eve
-//! agent. For a holder whose only job is to talk, such as the App Review demo
+//! chat endpoint (AI Gateway by default), in place of an Eve agent. For a holder whose only job is to talk, such as the App Review demo
 //! contact (idfon-edge `deploy/reviewer/`); anything that needs tools stays on
 //! Eve.
 //!
@@ -9,8 +8,9 @@
 //!     [--instructions-file FILE] [--url URL] [--api-key-env NAME]
 //! ```
 //!
-//! It is the holder's IPC client (`turn.in` in, `reply.out` back; frames are a
-//! little-endian u32 length + JSON, as in `eve_idfon`). History is the last
+//! It is the holder's IPC client (the holder runs `serve --ipc-socket`;
+//! `turn.in` in, `reply.out` back; frames are a little-endian u32 length +
+//! JSON, as in `eve_idfon`). History is the last
 //! few turns per (peer, conversation), in memory only. Message text is never
 //! logged. Turns are answered one at a time, in arrival order.
 

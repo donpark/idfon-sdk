@@ -26,6 +26,7 @@ use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, BlobsProtocol, ALPN as 
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
+mod bridge;
 pub mod cascade;
 pub mod deltas;
 mod journal;
@@ -36,7 +37,7 @@ pub mod rooms;
 mod stats;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::UnixListener,
+    net::{TcpListener, UnixListener},
     sync::{mpsc, Mutex, RwLock},
 };
 
@@ -89,10 +90,32 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Mode {
-    /// Own an idfon endpoint and bridge message turns over a Unix socket.
+    /// Own an idfon endpoint and serve its Eve agent (`--eve-url`), or one
+    /// external IPC client over a Unix socket (`--ipc-socket`).
+    #[command(group(clap::ArgGroup::new("client").required(true).args(["eve_url", "ipc_socket"])))]
     Serve {
-        #[arg(long, value_name = "PATH")]
-        socket: PathBuf,
+        /// The instance's home: the turn journal (`turns-open/`,
+        /// `turns.jsonl`), `stats.jsonl`, and the default `blobs` directory.
+        /// Required with `--eve-url`; with `--ipc-socket` it defaults to the
+        /// socket's directory.
+        #[arg(long, value_name = "DIR")]
+        home: Option<PathBuf>,
+        /// The agent's Eve server. Turns go to its idfon channel routes, and
+        /// the holder serves the channel's bridge routes on `--port`. The
+        /// shared secret comes from `IDFON_BRIDGE_SECRET` (never argv); the
+        /// holder refuses to start without it.
+        #[arg(long, value_name = "URL", requires_all = ["port", "home"])]
+        eve_url: Option<String>,
+        /// 127.0.0.1 port for the bridge routes (the Eve extension's
+        /// `IDFON_BRIDGE_URL`).
+        #[arg(long, value_name = "PORT", requires = "eve_url")]
+        port: Option<u16>,
+        /// Serve one external IPC client on this Unix socket instead
+        /// (`idfon-chat-responder`); the holder stops when it disconnects.
+        /// `--socket` is the old name, still accepted by idfon-edge's
+        /// reviewer image.
+        #[arg(long, value_name = "PATH", alias = "socket")]
+        ipc_socket: Option<PathBuf>,
         /// Permit only these verified sender peer IDs. Repeat for multiple peers.
         #[arg(long = "allow", value_name = "PEER_ID")]
         allow: Vec<String>,
@@ -103,9 +126,10 @@ enum Mode {
         /// Permit an ephemeral identity when no key file or environment key exists.
         #[arg(long)]
         ephemeral: bool,
-        /// Local cache for blobs fetched from incoming blob tickets.
-        #[arg(long, default_value = "blobs")]
-        blob_dir: PathBuf,
+        /// Local cache for blobs fetched from incoming blob tickets
+        /// (default: `<home>/blobs`).
+        #[arg(long, value_name = "DIR")]
+        blob_dir: Option<PathBuf>,
         /// JSON capability ticket to attach to outbound replies.
         #[arg(long, value_name = "FILE")]
         reply_ticket_file: Option<PathBuf>,
@@ -443,21 +467,25 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
     // iroh needs an explicit process-default rustls provider when multiple
     // provider features are unified in the binary.
     let _ = rustls::crypto::ring::default_provider().install_default();
-    // Holder diagnostics go to /tmp/idfon-holder-<pid>.log via the shared
-    // subscriber; IDFON_LOG/RUST_LOG/IROH_C_LOG control the filter (default
-    // info). Essential for debugging silent subscription stalls on the
-    // live-call return leg.
-    idfon_telemetry::init_file(
-        "eve-idfon",
-        &PathBuf::from(format!("/tmp/idfon-holder-{}.log", std::process::id())),
-        "info",
-    );
+    // Holder diagnostics, the bridge's lines included, go to IDFON_LOG_FILE
+    // when set (the serve scripts point it at the instance's `holder.log`),
+    // else /tmp/idfon-holder-<pid>.log; IDFON_LOG/RUST_LOG/IROH_C_LOG control
+    // the filter (default info). Essential for debugging silent subscription
+    // stalls on the live-call return leg.
+    let log_file = std::env::var_os("IDFON_LOG_FILE")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/idfon-holder-{}.log", std::process::id())));
+    idfon_telemetry::init_file("eve-idfon", &log_file, "info");
     let cli = Cli::parse();
     let key_file = cli.key_file;
     let live_config = cli.live_config;
     match cli.mode {
         Mode::Serve {
-            socket,
+            home,
+            eve_url,
+            port,
+            ipc_socket,
             allow,
             allow_file,
             ephemeral,
@@ -465,13 +493,29 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
             reply_ticket_file,
             live_ttl_secs,
         } => {
+            // Before anything binds: a bridge without its secret fails closed.
+            let client = match (eve_url, port, ipc_socket) {
+                (Some(eve_url), Some(port), None) => Client::Eve {
+                    config: bridge::BridgeConfig::from_env(&eve_url)?,
+                    port,
+                },
+                (None, None, Some(socket)) => Client::Ipc(socket),
+                _ => anyhow::bail!("serve takes --eve-url URL --port PORT, or --ipc-socket PATH"),
+            };
+            let home = match (home, &client) {
+                (Some(home), _) => home,
+                (None, Client::Ipc(socket)) => socket.parent().map(Path::to_path_buf).unwrap_or_default(),
+                (None, Client::Eve { .. }) => anyhow::bail!("--eve-url needs --home"),
+            };
+            let blob_dir = blob_dir.unwrap_or_else(|| home.join("blobs"));
             let key = load_key(key_file.as_deref(), ephemeral)?;
             let reply_ticket = reply_ticket_file
                 .map(|path| load_ticket(&path))
                 .transpose()?;
             let live_params = load_live_params(live_config.as_deref())?;
             serve(ServeOptions {
-                socket,
+                client,
+                home,
                 allow,
                 allow_file,
                 key,
@@ -866,8 +910,26 @@ fn load_key(path: Option<&Path>, ephemeral: bool) -> Result<IdentityKey> {
     }
 }
 
+/// Who takes the holder's frames.
+enum Client {
+    /// The in-process bridge to the agent's Eve server.
+    Eve {
+        config: bridge::BridgeConfig,
+        port: u16,
+    },
+    /// One external client on a Unix socket (`idfon-chat-responder`).
+    Ipc(PathBuf),
+}
+
+/// A [`Client`] once its listener is bound.
+enum Listener {
+    Eve(bridge::BridgeConfig, TcpListener),
+    Ipc(PathBuf, UnixListener),
+}
+
 struct ServeOptions {
-    socket: PathBuf,
+    client: Client,
+    home: PathBuf,
     allow: Vec<String>,
     allow_file: Option<PathBuf>,
     key: IdentityKey,
@@ -880,7 +942,8 @@ struct ServeOptions {
 
 async fn serve(options: ServeOptions) -> Result<()> {
     let ServeOptions {
-        socket,
+        client,
+        home,
         allow,
         allow_file,
         key,
@@ -890,16 +953,29 @@ async fn serve(options: ServeOptions) -> Result<()> {
         live_registry,
         live_params,
     } = options;
-    if socket.exists() {
-        std::fs::remove_file(&socket)
-            .with_context(|| format!("remove stale socket {}", socket.display()))?;
-    }
-    if let Some(parent) = socket.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create socket directory {}", parent.display()))?;
-    }
-    let listener = UnixListener::bind(&socket)
-        .with_context(|| format!("bind Unix socket {}", socket.display()))?;
+    // Bind first, so a taken port or socket fails the start at once.
+    let listener = match client {
+        Client::Ipc(socket) => {
+            if socket.exists() {
+                std::fs::remove_file(&socket)
+                    .with_context(|| format!("remove stale socket {}", socket.display()))?;
+            }
+            if let Some(parent) = socket.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create socket directory {}", parent.display()))?;
+            }
+            let listener = UnixListener::bind(&socket)
+                .with_context(|| format!("bind Unix socket {}", socket.display()))?;
+            Listener::Ipc(socket, listener)
+        }
+        Client::Eve { config, port } => {
+            // Loopback only: the routes hand out cards and send as the agent.
+            let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .await
+                .with_context(|| format!("bind bridge port 127.0.0.1:{port}"))?;
+            Listener::Eve(config, listener)
+        }
+    };
     let transport = Arc::new(
         IrohTransport::builder().identity(&key).port_from_config().bind()
             .await
@@ -979,9 +1055,8 @@ async fn serve(options: ServeOptions) -> Result<()> {
     );
 
     // Turns and their reply targets survive a restart (journal.rs); timings
-    // feed each agent's idle timeout (stats.rs). Both live beside the socket,
-    // in the instance's home.
-    let home = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+    // feed each agent's idle timeout (stats.rs). Both live in the instance's
+    // home.
     let journal: SharedJournal = Arc::new(std::sync::Mutex::new(
         journal::Journal::open(&home)?,
     ));
@@ -995,12 +1070,24 @@ async fn serve(options: ServeOptions) -> Result<()> {
             .collect(),
     ));
 
-    let (stream, _) = listener.accept().await.context("accept IPC client")?;
-    let (reader, writer) = stream.into_split();
     let (out_tx, out_rx) = mpsc::channel(64);
-    tokio::spawn(write_frames(writer, out_rx));
     let (reply_tx, mut reply_rx) = mpsc::channel(64);
-    tokio::spawn(read_frames(reader, reply_tx));
+    let socket = match listener {
+        Listener::Ipc(socket, listener) => {
+            let (stream, _) = listener.accept().await.context("accept IPC client")?;
+            let (reader, writer) = stream.into_split();
+            tokio::spawn(write_frames(writer, out_rx));
+            tokio::spawn(read_frames(reader, reply_tx));
+            Some(socket)
+        }
+        // The bridge keeps its channel ends for good, so the frame loop below
+        // runs until the process is killed. An Eve outage is only failed
+        // deliveries, which the journal resends.
+        Listener::Eve(config, listener) => {
+            bridge::spawn(config, listener, out_rx, reply_tx)?;
+            None
+        }
+    };
     // Sends every open turn again until Eve takes it: at once for turns left
     // open by the last run, then with backoff (journal.rs).
     let resend = {
@@ -1439,7 +1526,9 @@ async fn serve(options: ServeOptions) -> Result<()> {
     stop_all_live_publishers(&live_publishers).await;
     let _ = blob_router.shutdown().await;
     blob_endpoint.close().await;
-    let _ = std::fs::remove_file(&socket);
+    if let Some(socket) = socket {
+        let _ = std::fs::remove_file(socket);
+    }
     // Flush buffered OTLP spans on a clean shutdown (no-op without the exporter).
     idfon_telemetry::shutdown();
     Ok(())

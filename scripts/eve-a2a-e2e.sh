@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# The agent and its bridge share a fresh secret per run (no built-in default).
+# The agents and their holders share a fresh secret per run (no built-in default).
 export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # M5 acceptance: an Eve agent uses the extension's outbound idfon tool to
@@ -39,8 +39,6 @@ NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
 A="$work/a/idfond.sock"
 C="$work/c/idfond.sock"
-A_SOCK="$work/a-holder.sock"
-B_SOCK="$work/b-holder.sock"
 mkdir -p "$work/a" "$work/c"
 printf '%064d' 17 >"$work/a-holder.key"
 printf '%064d' 19 >"$work/b-holder.key"
@@ -64,21 +62,6 @@ A_REPLY_TICKET=$($HOLDER --key-file "$work/a-holder.key" ticket --subject "$B_PI
 printf '%s' "$B_TICKET" >"$work/b-reply-ticket.json"
 printf '%s' "$A_REPLY_TICKET" >"$work/a-reply-ticket.json"
 
-"$HOLDER" --key-file "$work/a-holder.key" serve --socket "$A_SOCK" \
-  --blob-dir "$work/a-blobs" --reply-ticket-file "$work/b-reply-ticket.json" \
-  >"$work/a-holder.ticket" 2>"$work/a-holder.log" &
-pids="$pids $!"
-"$HOLDER" --key-file "$work/b-holder.key" serve --socket "$B_SOCK" \
-  --blob-dir "$work/b-blobs" --reply-ticket-file "$work/a-reply-ticket.json" \
-  >"$work/b-holder.ticket" 2>"$work/b-holder.log" &
-pids="$pids $!"
-for _ in $(seq 1 150); do
-  if [ -s "$work/a-holder.ticket" ] && [ -s "$work/b-holder.ticket" ]; then break; fi
-  sleep 0.1
-done
-A_ADDR=$(head -n 1 "$work/a-holder.ticket")
-B_ADDR=$(head -n 1 "$work/b-holder.ticket")
-
 port() {
   python3 - <<'PY'
 import socket
@@ -91,6 +74,25 @@ A_BRIDGE_PORT=$(port)
 A_EVE_PORT=$(port)
 B_BRIDGE_PORT=$(port)
 B_EVE_PORT=$(port)
+
+# Each holder posts turns to its Eve and serves that agent's bridge routes;
+# each has its own home (journal, stats).
+IDFON_LOG_FILE="$work/a-holder.log" "$HOLDER" --key-file "$work/a-holder.key" serve \
+  --home "$work/a-home" --eve-url "http://127.0.0.1:$A_EVE_PORT" --port "$A_BRIDGE_PORT" \
+  --blob-dir "$work/a-blobs" --reply-ticket-file "$work/b-reply-ticket.json" \
+  >"$work/a-holder.ticket" 2>>"$work/a-holder.log" &
+pids="$pids $!"
+IDFON_LOG_FILE="$work/b-holder.log" "$HOLDER" --key-file "$work/b-holder.key" serve \
+  --home "$work/b-home" --eve-url "http://127.0.0.1:$B_EVE_PORT" --port "$B_BRIDGE_PORT" \
+  --blob-dir "$work/b-blobs" --reply-ticket-file "$work/a-reply-ticket.json" \
+  >"$work/b-holder.ticket" 2>>"$work/b-holder.log" &
+pids="$pids $!"
+for _ in $(seq 1 150); do
+  if [ -s "$work/a-holder.ticket" ] && [ -s "$work/b-holder.ticket" ]; then break; fi
+  sleep 0.1
+done
+A_ADDR=$(head -n 1 "$work/a-holder.ticket")
+B_ADDR=$(head -n 1 "$work/b-holder.ticket")
 
 make_app() {
   app=$1
@@ -183,14 +185,6 @@ for _ in $(seq 1 250); do
   sleep 0.1
 done
 
-node "$integration/bridge.mjs" --socket "$A_SOCK" \
-  --target "http://127.0.0.1:$A_EVE_PORT" --port "$A_BRIDGE_PORT" \
-  >"$work/a-bridge.out" 2>"$work/a-bridge.log" &
-pids="$pids $!"
-node "$integration/bridge.mjs" --socket "$B_SOCK" \
-  --target "http://127.0.0.1:$B_EVE_PORT" --port "$B_BRIDGE_PORT" \
-  >"$work/b-bridge.out" 2>"$work/b-bridge.log" &
-pids="$pids $!"
 for _ in $(seq 1 150); do
   if curl -fsS "http://127.0.0.1:$A_BRIDGE_PORT/health" >/dev/null 2>&1 && \
      curl -fsS "http://127.0.0.1:$B_BRIDGE_PORT/health" >/dev/null 2>&1; then break; fi
@@ -221,9 +215,9 @@ for _ in $(seq 1 400); do
   sleep 0.1
 done
 grep -q "M5_A2A_REPLY_RECEIVED" "$work/a-eve.log"
-if grep -q "turn delivery failed\|holder error\|HTTP 5" "$work/a-bridge.log" "$work/b-bridge.log" "$work/a-holder.log" "$work/b-holder.log"; then
+if grep -q "turn delivery failed\|holder error\|HTTP 5" "$work/a-holder.log" "$work/b-holder.log"; then
   echo "FAIL: A2A transport error" >&2
-  cat "$work/a-bridge.log" "$work/b-bridge.log" "$work/a-holder.log" "$work/b-holder.log" >&2
+  cat "$work/a-holder.log" "$work/b-holder.log" >&2
   exit 1
 fi
 echo "PASS: Eve A -> idfon peer tool -> Eve B -> bounded A2A reply"

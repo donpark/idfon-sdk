@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# The agent and its bridge share a fresh secret per run (no built-in default).
+# The agent and its holder share a fresh secret per run (no built-in default).
 export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # live-voice E2E: a real voice memo round-trip through the idfon channel.
@@ -48,8 +48,15 @@ trap cleanup EXIT
 
 NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
+free_port() {
+  python3 - <<'PY'
+import socket
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+PY
+}
 A="$work/a/idfond.sock"
-HOLDER_SOCK="$work/holder.sock"
 mkdir -p "$work/a"
 printf '%064d' 17 > "$work/holder.key"
 
@@ -62,8 +69,12 @@ done
 A_PID=$("$NUF" --socket "$A" status --json | jq -r .result.identity.public_key)
 HOLDER_TICKET=$("$HOLDER" --key-file "$work/holder.key" ticket --subject "$A_PID")
 
-"$HOLDER" --key-file "$work/holder.key" serve --socket "$HOLDER_SOCK" \
-  --allow "$A_PID" --blob-dir "$work/holder-blobs" >"$work/holder.ticket" 2>"$work/holder.log" &
+# The holder posts turns to Eve and serves the bridge routes the agent calls.
+bridge_port=$(free_port)
+eve_port=$(free_port)
+IDFON_LOG_FILE="$work/holder.log" "$HOLDER" --key-file "$work/holder.key" serve --home "$work" \
+  --eve-url "http://127.0.0.1:$eve_port" --port "$bridge_port" \
+  --allow "$A_PID" --blob-dir "$work/holder-blobs" >"$work/holder.ticket" 2>>"$work/holder.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do
   if [ -s "$work/holder.ticket" ]; then break; fi
@@ -82,20 +93,6 @@ cp -R "$root/agents/gpt-live-1/node_modules" "$app/node_modules"
 # eve-idfon is installed as a relative symlink into the repo; repoint
 # it so the app builds outside the repo tree.
 ln -sfn "$integration" "$app/node_modules/eve-idfon"
-bridge_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
-eve_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
 sed -i '' "s/18766/$bridge_port/" "$app/agent/extensions/idfon.ts"
 (
   cd "$app"
@@ -108,10 +105,6 @@ for _ in $(seq 1 300); do
   sleep 0.1
 done
 
-node "$integration/bridge.mjs" --socket "$HOLDER_SOCK" \
-  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
-  >"$work/bridge.out" 2>"$work/bridge.log" &
-pids="$pids $!"
 for _ in $(seq 1 150); do
   if curl -fsS "http://127.0.0.1:$bridge_port/health" >/dev/null 2>&1; then break; fi
   sleep 0.1
@@ -165,7 +158,7 @@ done
 reply=$(grep "IDFON-DATA/1" "$work/events.log" | tail -n 1 || true)
 if [ -z "$reply" ]; then
   echo "FAIL: no reply with an audio envelope" >&2
-  tail -20 "$work/events.log" "$work/eve.log" "$work/bridge.log" >&2
+  tail -20 "$work/events.log" "$work/eve.log" "$work/holder.log" >&2
   exit 1
 fi
 

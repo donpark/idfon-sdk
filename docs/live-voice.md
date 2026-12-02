@@ -80,7 +80,7 @@ pnpm eve clean                    # remove dist/.output everywhere
 pnpm agent build llm      # eve build in agents/llm
 pnpm agent clean llm
 pnpm agent restart gpt-live-1     # stop then start
-pnpm agent kill gpt-live-1        # force-stop the manager + holder/bridge/eve
+pnpm agent kill gpt-live-1        # force-stop the manager + holder/eve
 pnpm agent list                   # agents, mode, pid/status, port, home
 ```
 
@@ -90,7 +90,7 @@ the agents with an `agents/<name>/agent/agent.ts` (served by their own
 `scripts/<name>-serve.sh` when there is one, else by `live-voice-serve.sh`).
 radio is not among them: its serve script needs an instance argument
 (`scripts/radio-serve.sh <instance>`). `stop` is graceful — the serve script's
-trap tears down its holder/bridge/eve children; `kill` is a forced SIGKILL that
+trap tears down its holder/eve children; `kill` is a forced SIGKILL that
 also reaps them.
 
 ### Serving agents: what must hold
@@ -122,6 +122,16 @@ an AI session's. Each item below broke it once (2026-11-26):
   pin is `58000 + cksum(instance) % 1000`, moved past ports another instance
   holds (monitor and radio-world collide at 58330). A saved collision prints a
   warning; delete the second agent's `endpoint-port` to re-pin it.
+- **One holder process per agent.** The holder (`serve --home $home
+  --eve-url ... --port ...`) posts turns to the agent's Nitro server and
+  serves the bridge routes the agent calls (`IDFON_BRIDGE_URL`); there is no
+  separate bridge process (`bridge.mjs` was folded in 2026-12-02). The secret
+  is `$home/bridge-secret`, passed as `IDFON_BRIDGE_SECRET`; the holder
+  refuses to start without it. The holder runs until killed: while Nitro is
+  down or restarting, turns wait in `$home/turns-open/` and are resent.
+  `$home/holder.log` holds the holder's log, the old bridge lines
+  (`idfon.bridge`: "forwarding to agent", "agent replied", "delivery
+  failed", "agent rejected turn") included.
 
 To check: `pnpm agent list`, then the last line of
 `~/.idfon/<agent>/serve-manager.log` (`serving; Ctrl-C to stop` when up).
@@ -146,7 +156,9 @@ The extension is also rebuilt by its
 ## Serving the agent
 
 `scripts/live-voice-serve.sh` runs the whole stack against the real daemon
-as a long-lived local service. The holder key persists at
+as a long-lived local service: the holder (which also serves the agent's
+bridge routes) and the agent's Nitro server, plus the voice relay for
+`backend=relay` configs. The holder key persists at
 `${EVE_VOICE_HOME:-$HOME/.idfon/live-voice}` so the agent keeps one
 identity across restarts — pair once.
 

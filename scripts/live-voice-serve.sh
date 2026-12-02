@@ -1,7 +1,7 @@
 #!/bin/bash
-# Serve the live-voice agent (Eve app + idfon channel holder + bridge) as a
-# long-lived local service against the real daemon, and print what the Apple
-# apps need to pair with it.
+# Serve the live-voice agent (Eve app + idfon channel holder, which also
+# serves the agent's bridge routes) as a long-lived local service against the
+# real daemon, and print what the Apple apps need to pair with it.
 #
 #   scripts/live-voice-serve.sh                  # foreground
 #   scripts/live-voice-serve.sh &                # background
@@ -209,9 +209,10 @@ fi
 rm -rf "$build_lock"
 
 # The agent runs where it lives (`agents/<name>`); it is never copied into the
-# instance home. The home holds only the holder's identity, key, tickets and
-# logs. The bridge URL is injected at runtime (the agent's idfon extension
-# reads `IDFON_BRIDGE_URL`), so one build per agent backs every contact.
+# instance home. The home holds only the holder's identity, key, tickets,
+# journal and logs. The bridge URL (the holder's HTTP side) is injected at
+# runtime (the agent's idfon extension reads `IDFON_BRIDGE_URL`), so one build
+# per agent backs every contact.
 agent_dir="$root/agents/$agent"
 bridge_port=$(python3 - <<'PY'
 import socket
@@ -286,7 +287,8 @@ while IFS= read -r endpoint; do
   [ -n "$endpoint" ] && [ "$endpoint" != "$daemon_id" ] && allow_args+=(--allow "$endpoint")
 done < <(extra_senders | awk '!seen[$0]++')
 
-# Stop anything from a previous run of THIS script.
+# Stop anything from a previous run of THIS script (bridge.pid: from before
+# the holder served the bridge itself).
 for pidfile in "$home"/holder.pid "$home"/bridge.pid "$home"/eve.pid; do
   if [ -f "$pidfile" ]; then kill "$(cat "$pidfile")" 2>/dev/null || true; rm -f "$pidfile"; fi
 done
@@ -321,12 +323,19 @@ if [ -n "${AGENCY_URL:-}" ]; then
     fi
   fi
 fi
-IDFON_ENDPOINT_PORT="$endpoint_port" RUST_LOG="${RUST_LOG:-info}" "$core_target/release/$holder_bin" --key-file "$key" serve \
-  --socket "$home/holder.sock" "${allow_args[@]}" --allow-file "$home/allowed-peers" \
-  --blob-dir "$home/blobs" \
+# One process: the holder posts turns to the agent's Eve server and serves
+# the bridge routes on $bridge_port (secret from IDFON_BRIDGE_SECRET, above).
+# It runs until killed; while Eve is down, turns wait in its journal
+# ($home/turns-open/). Its log, the bridge lines included, is holder.log.
+(umask 077 && : >"$home/holder.log") && chmod 600 "$home/holder.log"
+rm -f "$home/holder.sock" "$home/bridge.log" "$home/bridge.out"
+IDFON_ENDPOINT_PORT="$endpoint_port" IDFON_LOG_FILE="$home/holder.log" RUST_LOG="${RUST_LOG:-info}" \
+  "$core_target/release/$holder_bin" --key-file "$key" serve \
+  --home "$home" --eve-url "http://127.0.0.1:$eve_port" --port "$bridge_port" \
+  "${allow_args[@]}" --allow-file "$home/allowed-peers" \
   ${live_args[@]+"${live_args[@]}"} \
   ${reply_args[@]+"${reply_args[@]}"} \
-  >"$home/holder.ticket" 2>"$home/holder.log" &
+  >"$home/holder.ticket" 2>>"$home/holder.log" &
 echo $! > "$home/holder.pid"
 for _ in $(seq 1 150); do [ -s "$home/holder.ticket" ] && break; sleep 0.1; done
 if [ ! -s "$home/holder.ticket" ]; then
@@ -334,11 +343,6 @@ if [ ! -s "$home/holder.ticket" ]; then
   tail -5 "$home/holder.log" >&2
   exit 1
 fi
-
-node "$integration/bridge.mjs" --socket "$home/holder.sock" \
-  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
-  >"$home/bridge.out" 2>"$home/bridge.log" &
-echo $! > "$home/bridge.pid"
 for _ in $(seq 1 150); do
   curl -fsS "http://127.0.0.1:$bridge_port/health" >/dev/null 2>&1 && break
   sleep 0.1
@@ -350,8 +354,8 @@ printf '%s' "$IDFON_BRIDGE_URL" > "$home/bridge-url" 2>/dev/null || true
 
 # Companion: OUR voice engine (live-relay: the tyger endpointer + STT + TTS)
 # for backend=relay configs, wrapping THIS instance's eve agent as the brain.
-# It binds the bridge URL at ITS start, so it must restart with the agent (the
-# stale-relay outage class). ENGINE=harness runs the tyger-s2s reference stack
+# It binds the bridge URL at ITS start, so it must restart with the holder
+# (the stale-relay outage class). ENGINE=harness runs the tyger-s2s reference stack
 # instead (A/B oracle; needs its own run.sh + TYGER_URL).
 relay_pid=""
 if [ "$(jq -r '.backend // empty' "$live_config_path" 2>/dev/null)" = "relay" ]; then
@@ -372,7 +376,7 @@ if [ "$(jq -r '.backend // empty' "$live_config_path" 2>/dev/null)" = "relay" ];
       stt: {provider: "deepgram", api_key_env: "DEEPGRAM_API_KEY"},
       tts: {provider: "deepgram", voice: "aura-2-thalia-en", api_key_env: "DEEPGRAM_API_KEY"},
       wrap: {peer_id: $pid, endpoint_id: $pid, ticket: $ticket, local: true}}')
-    # The relay exits when the bridge's SSE stream terminates (a caller
+    # The relay exits when the holder's SSE stream terminates (a caller
     # hangup used to kill it: `TypeError: terminated`, 2026-11-07), and an
     # unsupervised exit leaves every later call silent. Restart it; the
     # subshell's trap takes the child with it when the serve script stops.
@@ -486,7 +490,7 @@ holder_pid=$(printf '%s' "$contact" | jq -r .id)
   echo "  (iOS: devicectl launch ... -- -pair-ticket $holder_pid \"\$(cat $home/capability-ticket-<ios-endpoint-id>.json)\")"
 } | tee "$home/pairing.txt"
 
-trap 'kill "$(cat "$home/holder.pid" 2>/dev/null)" "$(cat "$home/bridge.pid" 2>/dev/null)" "$(cat "$home/eve.pid" 2>/dev/null)" "$(cat "$home/tyger-relay.pid" 2>/dev/null)" "$(cat "$home/live-relay.pid" 2>/dev/null)" "$(cat "$home/agency-provisioner.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
+trap 'kill "$(cat "$home/holder.pid" 2>/dev/null)" "$(cat "$home/eve.pid" 2>/dev/null)" "$(cat "$home/tyger-relay.pid" 2>/dev/null)" "$(cat "$home/live-relay.pid" 2>/dev/null)" "$(cat "$home/agency-provisioner.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 echo
 echo "serving; Ctrl-C to stop"
 wait
