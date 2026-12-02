@@ -29,6 +29,8 @@ function resolveBin(envVar: string, repoPath: string, name: string): string {
 export const idfonBin = () => resolveBin("IDFON_CLI", "target/release/idfon", "idfon");
 /** `idfond` daemon: env IDFOND_BIN, repo build, or PATH. */
 export const idfondBin = () => resolveBin("IDFOND_BIN", "target/release/idfond", "idfond");
+/** `eve-idfon` holder: env EVE_IDFON_BIN, repo build, or PATH. */
+export const eveIdfonBin = () => resolveBin("EVE_IDFON_BIN", "target/release/eve-idfon", "eve-idfon");
 
 export interface RunResult {
   stdout: string;

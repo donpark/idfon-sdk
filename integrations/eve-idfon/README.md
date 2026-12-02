@@ -13,8 +13,8 @@ peer, and the turn lands in an Eve session with the peer as the principal.
 - Node.js >= 24 (Eve's requirement)
 - A holder binary for your platform. It ships as an optional platform package
   (`eve-idfon-{darwin,linux}-{arm64,x64}`) and is resolved
-automatically; there is no Windows package (the holder still builds its
-  Unix-socket IPC mode).
+automatically; there is no Windows package (a Windows build of the
+  holder is untested).
   For an unsupported platform or a self-built holder, pass `--holder-command`
   (or set `EVE_IDFON_HOLDER`) pointing at
   `cargo build --release -p eve-idfon` output from the

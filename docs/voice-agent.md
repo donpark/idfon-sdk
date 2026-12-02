@@ -318,9 +318,10 @@ Consequences for this codebase (the queued refactor):
 1. **The bridge moves in process** — done for the holder 2026-12-02
    (idfon-home `docs/agent-hosting-plan.md` step 3): turn correlation, reply
    fan-out and live-audio fan-out run in the holder
-   (`crates/eve-idfon/src/bridge.rs`), not a Node `bridge.mjs` beside it. The
-   unix-socket transport stays only for `idfon-chat-responder`
-   (`serve --ipc-socket`) until chat moves in-process too.
+   (`crates/eve-idfon/src/bridge.rs`), not a Node `bridge.mjs` beside it.
+   Chat moved in too (step 3b): `serve --chat-model` answers turns in the
+   holder (`crates/eve-idfon/src/chat.rs`), and the Unix-socket transport and
+   `idfon-chat-responder` are gone.
 2. **The engine stays a pipe consumer** — `/live/stream`'s role passes to the
    iroh voice pipe itself, so the engine can live on the phone (on-device
    ASR/TTS/tyger for an off-device agent), on a Mac, or not at all.

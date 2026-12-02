@@ -22,9 +22,9 @@ const holderPackages = {
   "darwin-x64": "eve-idfon-darwin-x64",
   "linux-arm64": "eve-idfon-linux-arm64",
   "linux-x64": "eve-idfon-linux-x64",
-  // ponytail: no win32 — the holder still builds its Unix-socket IPC mode
-  // (`--ipc-socket`); once that goes (hosting step 3b), an
-  // eve-idfon-win32-x64 pkg can follow.
+  // ponytail: no win32 yet. The holder's Unix-socket mode is gone (hosting
+  // step 3b); an eve-idfon-win32-x64 pkg can follow once a Windows build is
+  // tested.
 };
 
 function resolveHolder() {

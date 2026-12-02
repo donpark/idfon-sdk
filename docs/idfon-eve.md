@@ -172,7 +172,8 @@ the Eve server (`scripts/eve-durable-e2e.sh`):
   `turns-open/`, one file per turn, deleted once Eve has the turn; reply
   targets (no text) go to `turns.jsonl`.
 - The holder's bridge (`crates/eve-idfon/src/bridge.rs`) posts the turn to
-  the channel and records `turn.ack`: `accepted` and `rejected` (a 400, 413
+  the channel and records `turn.ack` (the chat backend acks from its own
+  history instead: "Turn backends" below): `accepted` and `rejected` (a 400, 413
   or 422: it can never succeed) close the turn; `failed` leaves it open. The
   holder resends an open turn after 10, 20 and 40 s, then every 60 s, and
   replays open turns at its next start. An Eve outage never stops the holder;
@@ -186,6 +187,66 @@ the Eve server (`scripts/eve-durable-e2e.sh`):
   script adds the Eve server's cold start): the input for each agent's idle
   timeout once agents start on demand (idfon-home
   `docs/agent-hosting-plan.md`).
+
+## Turn backends
+
+`eve-idfon serve --home DIR` takes exactly one backend for its turns
+(idfon-home `docs/agent-hosting-plan.md`, step 3):
+
+- **`eve`**: `--eve-url URL --port PORT`. Turns go to the agent's Eve server
+  through the in-process bridge, which serves the bridge routes on
+  `127.0.0.1:PORT`. For agents that use tools, a sandbox, approvals or
+  workflows, and for anything that calls the bridge routes.
+- **`chat`**: `--chat-model MODEL [--chat-instructions-file FILE]
+  [--chat-url URL] [--chat-api-key-env NAME]`. The holder answers each turn
+  itself with one OpenAI-compatible `/chat/completions` call
+  (`crates/eve-idfon/src/chat.rs`): no Eve, no Node, no tools. The defaults
+  are AI Gateway (`https://ai-gateway.vercel.sh/v1`), the key in
+  `AI_GATEWAY_API_KEY`, and a brief-assistant system prompt. The key comes
+  from the named environment variable, never argv, and the holder refuses to
+  start without it. Replies are capped at 500 tokens. A model failure gets a
+  fixed apology, and a turn with no text gets "I can only read text
+  messages." Message text is never logged.
+
+What `chat` does not do:
+
+- It serves no bridge port, so nothing can call `/reply`, `/send`, `/card`,
+  `/live/*`, `/voice/info` or `/stream/append`: no envelope tools (speak,
+  show, render, send), no cards, no streamed partials for a client-cascade
+  call.
+- It answers only turns from senders. It drops status and input events, and
+  the turns the holder injects itself (a server-cascade call's utterances, a
+  gpt-live delegation). So a voice engine that wraps the agent through the
+  bridge (the relay backend, `wrap ... local`) or a server cascade needs
+  `eve`. An in-holder live backend that talks on its own, such as gpt-live
+  with delegation off, works with `chat`.
+- The per-turn `context` (caller context, the live config's `instructions`)
+  does not reach the model.
+
+**History.** One file per (peer, conversation) in `<home>/chat/` (0700),
+named by a blake3 hash of the two, 0600, written to a temp file and renamed:
+
+```json
+{"peer_id":"<peer>","conversation":"<thread>","turns":[
+  {"state":"answered","id":"<peer>:<message>","text":"...","reply":"..."},
+  {"state":"closed","id":"<peer>:<message>"},
+  {"state":"open","id":"<peer>:<message>","text":"..."}]}
+```
+
+`open` is acknowledged but not answered yet. `answered` is the context later
+turns get. `closed` was answered without the model (it failed, or the turn
+had no text) and keeps only its id. A file keeps the last 12 finished turns,
+the model's window, plus the open ones; nothing else.
+
+**Durable turns.** The backend acks `turn.ack accepted` once a turn is in its
+file (`failed` if the write fails, so the holder's journal resends it). The
+journal then closes the turn, and the history file is the backend's own
+journal: at startup it answers every open turn, and a resent message id that
+is already in the file is acked again, never answered twice. A reply is saved
+before it goes out; if the holder dies in between, that reply is not sent
+again. Turns in one conversation are answered one at a time, in order;
+different conversations run in parallel. `scripts/eve-holder-e2e.sh` runs it
+end to end against a mock model, a holder restart included.
 
 ## Auth: peer identity as principal
 
@@ -364,8 +425,8 @@ lifetime does. Three shapes, in order of preference:
      --key-file ~/.config/idfon/eve.key --home ~/.local/share/idfon/eve \
      --target http://127.0.0.1:52776 --port 18766
    ```
-   `serve --ipc-socket PATH` keeps the older shape for one external client
-   (`idfon-chat-responder`) until chat moves in-process (step 3b).
+   `serve --home DIR --chat-model MODEL` answers turns in the holder
+   instead, with no Eve server at all ("Turn backends").
    **Stable address.** The iroh endpoint id (key) is stable, but the UDP port
    was ephemeral, so each restart changed the endpoint address and invalidated
    pairing. `IDFON_ENDPOINT_PORT` pins it: the serve script derives and persists
@@ -428,8 +489,8 @@ per-platform packages `eve-idfon-{darwin,linux}-{arm64,x64}` listed as
 `integrations/<pkg>` as a repo-layout fallback; `--holder-command` and
 `EVE_IDFON_HOLDER` override it. `scripts/build-eve.sh [TARGET]`
 populates a platform package (its `bin/` and generated `LICENSE-*` are
-gitignored, as with `cli/idfon-*`). No Windows package: the holder still
-builds its Unix-socket IPC mode (`--ipc-socket`). Still open: the CI build/publish workflow, a publish script, and
+gitignored, as with `cli/idfon-*`). No Windows package yet: a Windows
+build of the holder is untested. Still open: the CI build/publish workflow, a publish script, and
 a version-sync guard across the Cargo workspace, `cli/idfon`, and this package.
 
 ## The endpoint holder reuses the MCP bridge pattern

@@ -1,4 +1,4 @@
-//! Per-agent timing log (`stats.jsonl` next to the holder socket): the input
+//! Per-agent timing log (`stats.jsonl` in the holder's home): the input
 //! for each agent's idle timeout once agents start on demand (idfon-home
 //! `docs/agent-hosting-plan.md`, "Idle timeout per agent"). One JSON line per
 //! event:
