@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use eve_idfon::live::LiveCallRegistry;
-use idfon_voice_agent::{CascadeFactory, RelayFactory, StreamFactory, VoiceAgentHandler};
 #[cfg(feature = "gpt-live")]
 use idfon_voice_agent::GptLiveFactory;
+use idfon_voice_agent::{CascadeFactory, RelayFactory, StreamFactory, VoiceAgentHandler};
 
 #[tokio::main]
 async fn main() -> Result<()> {

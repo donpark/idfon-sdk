@@ -68,8 +68,7 @@ pub fn estimate_cost(provider: &str, caller_audio_ms: u64, tts_chars: usize) -> 
     // A split engine label is `stt|tts`; price the halves separately.
     if let Some((stt_part, tts_part)) = provider.split_once('|') {
         let stt = prices(stt_part).map(|(per_min, _)| per_min * caller_audio_ms as f64 / 60_000.0);
-        let tts = prices(tts_part)
-            .map(|(_, per_1k)| per_1k * tts_chars as f64 / 1_000.0);
+        let tts = prices(tts_part).map(|(_, per_1k)| per_1k * tts_chars as f64 / 1_000.0);
         return match (stt, tts) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),

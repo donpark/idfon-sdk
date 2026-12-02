@@ -191,7 +191,8 @@ impl GptLiveBackend {
             let source = config.source.clone();
             tokio::spawn(async move {
                 while let Some(delegation) = delegation_rx.recv().await {
-                    let reply_key = format!("{peer_id}:live-delegation-{}", delegation.delegation_id);
+                    let reply_key =
+                        format!("{peer_id}:live-delegation-{}", delegation.delegation_id);
                     targets.lock().await.insert(
                         reply_key.clone(),
                         ReplyTarget {
@@ -199,7 +200,10 @@ impl GptLiveBackend {
                             endpoint_id: endpoint_id.clone(),
                             conversation: None,
                             a2a_depth: None,
-                            live_commentary: Some((delegation.delegation_id.clone(), delegation.reply)),
+                            live_commentary: Some((
+                                delegation.delegation_id.clone(),
+                                delegation.reply,
+                            )),
                             // Delegated turn keeps its chat reply too.
                             live_only: false,
                             // A live-session delegation has no inbound message
@@ -428,11 +432,15 @@ impl GptLiveBackend {
             if !pacer_finalized.load(Ordering::Relaxed) {
                 let close = Message::text(json!({"type": "session.close"}).to_string());
                 match tokio::time::timeout(Duration::from_secs(2), ws_tx.send(close)).await {
-                    Ok(Ok(())) => tracing::info!(target: "idfon.voice", "GPT-Live session.close sent"),
+                    Ok(Ok(())) => {
+                        tracing::info!(target: "idfon.voice", "GPT-Live session.close sent")
+                    }
                     Ok(Err(error)) => {
                         tracing::warn!(target: "idfon.voice", error = %error, "GPT-Live session.close failed")
                     }
-                    Err(_) => tracing::warn!(target: "idfon.voice", "GPT-Live session.close timed out"),
+                    Err(_) => {
+                        tracing::warn!(target: "idfon.voice", "GPT-Live session.close timed out")
+                    }
                 }
             }
             pacer_stop.store(true, Ordering::Relaxed);
@@ -800,7 +808,8 @@ mod tests {
 
         // With a manifest: the persona plus the JSON, so the voice model can
         // answer which model/STT/TTS is running.
-        config.pipeline = serde_json::json!({ "mode": "native-duplex", "voice_model": "openai/gpt-live-1" });
+        config.pipeline =
+            serde_json::json!({ "mode": "native-duplex", "voice_model": "openai/gpt-live-1" });
         let instructions = session_instructions(&config);
         assert!(instructions.starts_with("Be brief."));
         assert!(instructions.contains("openai/gpt-live-1"));

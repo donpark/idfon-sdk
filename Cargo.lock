@@ -2452,6 +2452,10 @@ dependencies = [
  "moq-audio",
  "moq-net",
  "n0-future",
+ "n0-watcher",
+ "noq-proto",
+ "rand 0.10.3",
+ "rustls",
  "serde_json",
  "tokio",
 ]

@@ -89,7 +89,14 @@ async fn main() -> Result<()> {
         .timeout(Duration::from_secs(60))
         .build()
         .context("http client")?;
-    log("info", &format!("model {}; holder socket {}", args.model, args.socket.display()));
+    log(
+        "info",
+        &format!(
+            "model {}; holder socket {}",
+            args.model,
+            args.socket.display()
+        ),
+    );
     // The holder may start after us or restart under us: keep reconnecting.
     loop {
         match serve(&args, &client, &key).await {
@@ -108,11 +115,18 @@ async fn serve(args: &Args, client: &reqwest::Client, key: &str) -> Result<()> {
     log("info", "connected to the holder");
     let mut history = History::default();
     while let Some(frame) = read_frame(&mut reader).await? {
-        let Some(turn) = Turn::from_frame(&frame) else { continue };
+        let Some(turn) = Turn::from_frame(&frame) else {
+            continue;
+        };
         let reply = if turn.text.trim().is_empty() {
             NON_TEXT_REPLY.to_string()
         } else {
-            let body = request_body(&args.model, &args.instructions, history.get(&turn.key), &turn.text);
+            let body = request_body(
+                &args.model,
+                &args.instructions,
+                history.get(&turn.key),
+                &turn.text,
+            );
             match complete(client, &args.url, key, &body).await {
                 Ok(reply) => {
                     history.push(&turn.key, &turn.text, &reply);
@@ -161,7 +175,10 @@ struct History(HashMap<String, VecDeque<(String, String)>>);
 
 impl History {
     fn get(&self, key: &str) -> &[(String, String)] {
-        self.0.get(key).map(|turns| turns.as_slices().0).unwrap_or(&[])
+        self.0
+            .get(key)
+            .map(|turns| turns.as_slices().0)
+            .unwrap_or(&[])
     }
 
     fn push(&mut self, key: &str, said: &str, reply: &str) {
@@ -174,7 +191,12 @@ impl History {
     }
 }
 
-fn request_body(model: &str, instructions: &str, history: &[(String, String)], text: &str) -> Value {
+fn request_body(
+    model: &str,
+    instructions: &str,
+    history: &[(String, String)],
+    text: &str,
+) -> Value {
     let mut messages = vec![json!({ "role": "system", "content": instructions })];
     for (said, reply) in history {
         messages.push(json!({ "role": "user", "content": said }));
@@ -217,13 +239,20 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Value
         bail!("holder frame too large: {length} bytes");
     }
     let mut payload = vec![0u8; length];
-    reader.read_exact(&mut payload).await.context("read frame")?;
-    Ok(Some(serde_json::from_slice(&payload).context("decode frame")?))
+    reader
+        .read_exact(&mut payload)
+        .await
+        .context("read frame")?;
+    Ok(Some(
+        serde_json::from_slice(&payload).context("decode frame")?,
+    ))
 }
 
 async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, frame: &Value) -> Result<()> {
     let payload = serde_json::to_vec(frame)?;
-    writer.write_all(&(payload.len() as u32).to_le_bytes()).await?;
+    writer
+        .write_all(&(payload.len() as u32).to_le_bytes())
+        .await?;
     writer.write_all(&payload).await?;
     writer.flush().await?;
     Ok(())
@@ -248,8 +277,15 @@ mod tests {
     #[test]
     fn args_need_socket_and_model() {
         let args = parse_args(
-            ["--socket", "/tmp/h.sock", "--model", "openai/x", "--url", "https://g.test/v1/"]
-                .map(String::from),
+            [
+                "--socket",
+                "/tmp/h.sock",
+                "--model",
+                "openai/x",
+                "--url",
+                "https://g.test/v1/",
+            ]
+            .map(String::from),
         )
         .unwrap();
         assert_eq!(args.socket, PathBuf::from("/tmp/h.sock"));
@@ -267,12 +303,19 @@ mod tests {
         });
         assert_eq!(
             Turn::from_frame(&turn),
-            Some(Turn { message_id: "m1".into(), key: "p|c".into(), text: "hi".into() })
+            Some(Turn {
+                message_id: "m1".into(),
+                key: "p|c".into(),
+                text: "hi".into()
+            })
         );
         let mut injected = turn.clone();
         injected["source"] = json!("gpt-live-delegation");
         assert_eq!(Turn::from_frame(&injected), None);
-        assert_eq!(Turn::from_frame(&json!({ "type": "reply.ack", "in_reply_to": "m1" })), None);
+        assert_eq!(
+            Turn::from_frame(&json!({ "type": "reply.ack", "in_reply_to": "m1" })),
+            None
+        );
     }
 
     #[test]
