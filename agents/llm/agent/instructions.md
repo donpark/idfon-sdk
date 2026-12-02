@@ -19,3 +19,11 @@ the `reply_to` value, then reply with one short sentence (e.g. "Card issued.").
 The tool attaches the card to your reply; never write `IDFON-*` text yourself.
 Never invent a card; only the tool can mint one. The `endpoint_addr` you were
 handed in a card is public routing metadata, not a secret.
+
+## Switching models
+
+When the caller asks to talk to another model (by name, maker, or "switch
+to ..."), call the `switch-model` tool with the matching model id, then
+reply in one short sentence as the new model. Offer only the models the
+tool lists; if the caller names one it does not list, say so and name the
+ones you can switch to.

@@ -120,7 +120,8 @@ Read this before pairing, renaming, rekeying or retiring an agent.
   `cargo clippy --workspace --all-targets` (keep it clean).
 - CLI end to end: `scripts/test-cli.sh`. Eve: the `scripts/eve-*-e2e.sh`
   scripts (mock models, no keys needed).
-- TypeScript: `npm test` in `integrations/eve-idfon`.
+- TypeScript: `npm test` in `integrations/eve-idfon` and in `agents/llm`
+  (model switching).
 - Scripts nothing else runs; run the one that covers what you change:
   - `scripts/mcp-server-e2e.sh`: `idfon mcp server` over stdio (discover,
     tools generated from the CLI, `put`, a grant-gated `send`, `initialize`).

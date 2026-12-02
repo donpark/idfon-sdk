@@ -134,13 +134,14 @@ an AI session's. Each item below broke it once (2026-11-26):
   failed", "agent rejected turn") included.
 
 - **Instances of one agent share its build.** llm, the `voice` contact and
-  the agency's roster runs all serve `agents/llm/.output`, and Eve compiles
-  the model into it. A start builds under `agents/<agent>/.eve/serve-build.lock`
-  and only when the build is stale or its compiled model
-  (`scripts/lib/eve-model.py`) differs from the instance's. It refuses to
-  rebuild for another model while other instances serve from the build.
-  Their Eve sessions share `agents/<agent>/.eve/.workflow-data` too, until
-  agent hosting step 5.
+  the agency's roster runs all serve `agents/llm/.output`. A start builds
+  under `agents/<agent>/.eve/serve-build.lock`, and only when the build is
+  stale or its compiled model (`scripts/lib/eve-model.py`) differs from the
+  instance's. llm reads its model at runtime (`dynamic`), so any instance
+  fits its build. An agent with a static model refuses to rebuild for another
+  model while other instances serve from the build. Instances also share
+  `agents/<agent>/.eve/.workflow-data` (their Eve sessions) until agent
+  hosting step 5.
 - **The agency comes first.** `all` starts the agents, then the roster runs
   whose home has a key. A run waits for the agency's provisioner (while the
   agency is starting), fetches its reply ticket and registers. The
