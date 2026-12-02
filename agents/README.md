@@ -37,8 +37,9 @@ scripts read it from `idfon-sdk/.env` (gitignored) when it isn't already set.
 Eve keeps each session's run state in `agents/<name>/.eve/.workflow-data/`
 (the local Workflow world). Every agent sets
 `experimental.workflow.retention: 0`, so the world deletes a run's inputs,
-outputs and stream contents when the run ends. Under `eve start` this is
-already Eve's default for idfon sessions (private or unknown audience); the
+outputs and stream contents when the run ends. In a built server (what
+`eve start` runs, and what the serve script starts directly) this is already
+Eve's default for idfon sessions (private or unknown audience); the
 setting also covers `eve dev`. An active session keeps its payloads on disk
 until it ends, because Eve needs them to resume. Run records (ids, timestamps,
 statuses, step names, attributes such as `$eve.title`) stay for the world's

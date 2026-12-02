@@ -8,11 +8,12 @@ const args = new Map();
 for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i], process.argv[i + 1]);
 const socketPath = args.get("--socket");
 const targetUrl = args.get("--target");
-const secret = args.get("--secret");
+// From the environment, never argv: a command line shows in `ps`.
+const secret = process.env.IDFON_BRIDGE_SECRET;
 const port = Number(args.get("--port"));
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 if (!socketPath || !targetUrl || !secret || !Number.isInteger(port)) {
-  console.error("usage: bridge.mjs --socket PATH --target URL --secret VALUE --port PORT");
+  console.error("usage: IDFON_BRIDGE_SECRET=... bridge.mjs --socket PATH --target URL --port PORT");
   process.exit(2);
 }
 

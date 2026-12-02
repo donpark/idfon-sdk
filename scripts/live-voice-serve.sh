@@ -300,12 +300,19 @@ touch "$home/allowed-peers"
 # agency also admits us as a sender when it mints. Our endpoint id is derived
 # from the key, so this does not need the holder running.
 reply_args=()
+# The agency provisioner's secret: env, else the per-machine file
+# scripts/agency-serve.sh writes. Never a built-in default.
+agency_secret="${AGENCY_PROVISIONER_SECRET:-$(cat "${AGENCY_SECRET_FILE:-$HOME/.idfon/agency/provisioner-secret}" 2>/dev/null || true)}"
+if [ -n "${AGENCY_URL:-}" ] && [ -z "$agency_secret" ]; then
+  echo "AGENCY_URL is set but no provisioner secret was found; not registering with the agency" >&2
+  AGENCY_URL=""
+fi
 if [ -n "${AGENCY_URL:-}" ]; then
   self_id=$("$core_target/release/$holder_bin" --key-file "$key" id 2>/dev/null)
   if [ -n "$self_id" ] && [ "$self_id" != null ]; then
     if reply_ticket=$(curl -fsS -X POST "$AGENCY_URL/reply-ticket" \
         -H 'content-type: application/json' \
-        -H "x-idfon-provisioner-secret: ${AGENCY_PROVISIONER_SECRET:-m2-test-secret}" \
+        -H "x-idfon-provisioner-secret: $agency_secret" \
         -d "{\"peer_id\":\"$self_id\"}"); then
       printf '%s' "$reply_ticket" > "$home/reply-ticket.json"
       reply_args=(--reply-ticket-file "$home/reply-ticket.json")
@@ -329,7 +336,7 @@ if [ ! -s "$home/holder.ticket" ]; then
 fi
 
 node "$integration/bridge.mjs" --socket "$home/holder.sock" \
-  --target "http://127.0.0.1:$eve_port" --secret "$IDFON_BRIDGE_SECRET" --port "$bridge_port" \
+  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
   >"$home/bridge.out" 2>"$home/bridge.log" &
 echo $! > "$home/bridge.pid"
 for _ in $(seq 1 150); do
@@ -409,7 +416,7 @@ if [ -n "${AGENCY_URL:-}" ]; then
         --argjson ticket "$(printf '%s' "$card" | jq -c '.ticket')" \
         '{name:$name, model:$model, endpoint_addr:$addr, capability_ticket:$ticket}')
       curl -fsS -X POST "$AGENCY_URL/register" -H 'content-type: application/json' \
-        -H "x-idfon-provisioner-secret: ${AGENCY_PROVISIONER_SECRET:-m2-test-secret}" -d "$body" \
+        -H "x-idfon-provisioner-secret: $agency_secret" -d "$body" \
         && echo "registered $model with agency ($AGENCY_URL)" \
         || echo "agency registration failed" >&2
     else
@@ -417,7 +424,12 @@ if [ -n "${AGENCY_URL:-}" ]; then
     fi
   fi
 fi
-(cd "$agent_dir" && exec "$agent_dir/node_modules/.bin/eve" start --host 127.0.0.1 --port "$eve_port") \
+# The agent's Nitro server directly, not `eve start`: that wrapper only spawns
+# this server and relays its output (one more process, 40-85 MB per agent).
+# Same environment it sets; the agent folders have no .env files for it to load.
+(cd "$agent_dir" && exec env -u TEST -u CI -u SERVER_SHUTDOWN_TIMEOUT -u NITRO_UNIX_SOCKET \
+  HOST=127.0.0.1 NITRO_HOST=127.0.0.1 PORT="$eve_port" NITRO_PORT="$eve_port" \
+  node "$agent_dir/.output/server/index.mjs") \
   >"$home/eve.log" 2>&1 &
 echo $! > "$home/eve.pid"
 for _ in $(seq 1 200); do

@@ -28,10 +28,18 @@ test("the live stream sends a keepalive while no call audio flows", async () => 
   await new Promise<void>((resolve) => holder.listen(socket, resolve));
   const port = await freePort();
   const bridge = spawn(process.execPath, [
-    bridgePath, "--socket", socket, "--target", "http://127.0.0.1:9", "--secret", "s", "--port", String(port),
-  ], { env: { ...process.env, IDFON_BRIDGE_SSE_HEARTBEAT_MS: "200" }, stdio: ["ignore", "ignore", "pipe"] });
-  const listening = new Promise<void>((resolve) => {
-    bridge.stderr.on("data", (chunk) => { if (String(chunk).includes("bridge listening")) resolve(); });
+    bridgePath, "--socket", socket, "--target", "http://127.0.0.1:9", "--port", String(port),
+  ], {
+    env: { ...process.env, IDFON_BRIDGE_SECRET: "s", IDFON_BRIDGE_SSE_HEARTBEAT_MS: "200" },
+    stdio: ["ignore", "ignore", "pipe"],
+  });
+  let stderr = "";
+  const listening = new Promise<void>((resolve, reject) => {
+    bridge.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+      if (stderr.includes("bridge listening")) resolve();
+    });
+    bridge.on("exit", (code) => reject(new Error(`bridge exited (${code}): ${stderr}`)));
   });
   try {
     await listening;

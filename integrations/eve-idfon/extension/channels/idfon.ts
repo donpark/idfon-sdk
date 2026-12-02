@@ -145,6 +145,12 @@ function sessionAddress(source: { conversation?: string | null; peer_id: string 
   return source.conversation || source.peer_id;
 }
 
+/** The bridge's secret header matches this instance's. No secret, no access. */
+function authorized(request: Request): boolean {
+  const expected = extension.config.secret;
+  return !!expected && request.headers.get("x-idfon-channel-secret") === expected;
+}
+
 export default defineChannel({
   turnPolicy: "queue",
   audience({ caller }) {
@@ -152,8 +158,7 @@ export default defineChannel({
   },
   routes: [
     POST("/idfon/turn", async (request, { from, resolveSession, attachSession, waitUntil }) => {
-      const secret = request.headers.get("x-idfon-channel-secret");
-      if (secret !== extension.config.secret) {
+      if (!authorized(request)) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       const turn = (await request.json()) as Partial<TurnIn>;
@@ -251,8 +256,7 @@ export default defineChannel({
       return Response.json({ sessionId, address });
     }),
     POST("/idfon/status", async (request) => {
-      const secret = request.headers.get("x-idfon-channel-secret");
-      if (secret !== extension.config.secret) {
+      if (!authorized(request)) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       const status = (await request.json()) as {
@@ -267,8 +271,7 @@ export default defineChannel({
       return Response.json({ event: status.event });
     }),
     POST("/idfon/input", async (request, { from }) => {
-      const secret = request.headers.get("x-idfon-channel-secret");
-      if (secret !== extension.config.secret) {
+      if (!authorized(request)) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
       const input = (await request.json()) as {

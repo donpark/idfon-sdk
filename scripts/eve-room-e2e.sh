@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# The agent and its bridge share a fresh secret per run (no built-in default).
+export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # R1 acceptance: two idfon peers share one Eve room session and both receive
 # the agent reply under the same conversation.
@@ -105,7 +107,7 @@ for _ in $(seq 1 200); do
 done
 
 node "$integration/bridge.mjs" --socket "$HOLDER_SOCK" \
-  --target "http://127.0.0.1:$eve_port" --secret m2-test-secret --port "$bridge_port" \
+  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
   >"$work/bridge.out" 2>"$work/bridge.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do

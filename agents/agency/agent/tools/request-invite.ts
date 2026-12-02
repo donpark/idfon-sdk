@@ -8,11 +8,11 @@ import { emitEnvelope } from "eve-idfon/outbox";
 // idfon, A2A) to issue one, and relays the result back in this same turn so the
 // caller — who only has the Agency contact — receives it.
 const provisionerUrl = process.env.AGENCY_PROVISIONER_URL ?? "http://127.0.0.1:18777";
-const provisionerSecret = process.env.AGENCY_PROVISIONER_SECRET ?? "m2-test-secret";
+const provisionerSecret = process.env.AGENCY_PROVISIONER_SECRET ?? "";
 const bridgeUrl = process.env.IDFON_BRIDGE_URL ?? "";
 const bridge = createBridge({
   url: bridgeUrl,
-  secret: process.env.IDFON_BRIDGE_SECRET ?? "m2-test-secret",
+  secret: process.env.IDFON_BRIDGE_SECRET,
 });
 
 const provisionerHeaders = {

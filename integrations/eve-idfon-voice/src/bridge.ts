@@ -7,8 +7,8 @@ import { createBridge } from "eve-idfon/bridge";
 export const bridgeUrl = (): string =>
   process.env.EVE_IDFON_BRIDGE_URL || idfonExtension.config?.bridgeUrl || "http://127.0.0.1:18766";
 
-export const bridgeSecret = (): string =>
-  process.env.EVE_IDFON_SECRET || idfonExtension.config?.secret || "m2-test-secret";
+export const bridgeSecret = (): string | undefined =>
+  process.env.EVE_IDFON_SECRET || idfonExtension.config?.secret;
 
 const client = () => createBridge({ url: bridgeUrl(), secret: bridgeSecret() });
 

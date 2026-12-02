@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# The agent and its bridge share a fresh secret per run (no built-in default).
+export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # M3 acceptance: an Eve tool stores output bytes through the holder, the
 # agent returns an IDFON-DATA/1 ticket, and the peer fetches the blob.
@@ -126,7 +128,7 @@ for _ in $(seq 1 200); do
   sleep 0.1
 done
 node "$integration/bridge.mjs" --socket "$HOLDER_SOCK" \
-  --target "http://127.0.0.1:$eve_port" --secret m2-test-secret --port "$bridge_port" \
+  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
   >"$work/bridge.out" 2>"$work/bridge.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do

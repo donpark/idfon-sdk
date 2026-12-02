@@ -11,7 +11,7 @@ import { createBridge } from "eve-idfon/bridge";
 const bridgeUrl = () =>
   process.env.EVE_IDFON_BRIDGE_URL || idfonExtension.config?.bridgeUrl || "http://127.0.0.1:18766";
 const bridgeSecret = () =>
-  process.env.EVE_IDFON_SECRET || idfonExtension.config?.secret || "m2-test-secret";
+  process.env.EVE_IDFON_SECRET || idfonExtension.config?.secret;
 
 const MAX_PREVIEW = 4000;
 

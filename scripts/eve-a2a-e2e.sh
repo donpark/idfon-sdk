@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# The agent and its bridge share a fresh secret per run (no built-in default).
+export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # M5 acceptance: an Eve agent uses the extension's outbound idfon tool to
 # message a second Eve agent; the reply returns without creating a loop.
@@ -182,11 +184,11 @@ for _ in $(seq 1 250); do
 done
 
 node "$integration/bridge.mjs" --socket "$A_SOCK" \
-  --target "http://127.0.0.1:$A_EVE_PORT" --secret m2-test-secret --port "$A_BRIDGE_PORT" \
+  --target "http://127.0.0.1:$A_EVE_PORT" --port "$A_BRIDGE_PORT" \
   >"$work/a-bridge.out" 2>"$work/a-bridge.log" &
 pids="$pids $!"
 node "$integration/bridge.mjs" --socket "$B_SOCK" \
-  --target "http://127.0.0.1:$B_EVE_PORT" --secret m2-test-secret --port "$B_BRIDGE_PORT" \
+  --target "http://127.0.0.1:$B_EVE_PORT" --port "$B_BRIDGE_PORT" \
   >"$work/b-bridge.out" 2>"$work/b-bridge.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do
@@ -195,7 +197,7 @@ for _ in $(seq 1 150); do
   sleep 0.1
 done
 guard=$(curl -fsS -X POST "http://127.0.0.1:$A_EVE_PORT/idfon/turn" \
-  -H 'content-type: application/json' -H 'x-idfon-channel-secret: m2-test-secret' \
+  -H 'content-type: application/json' -H "x-idfon-channel-secret: $IDFON_BRIDGE_SECRET" \
   -d '{"message_id":"m5-guard","peer_id":"guard-peer","endpoint_id":"guard-peer","text":"loop","a2a_depth":2}')
 printf '%s' "$guard" | grep -q 'a2a_loop_guard'
 

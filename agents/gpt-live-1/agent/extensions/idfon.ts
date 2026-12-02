@@ -2,7 +2,10 @@ import idfon from "eve-idfon";
 
 export default idfon({
   bridgeUrl: process.env.IDFON_BRIDGE_URL ?? "http://127.0.0.1:18766",
-  secret: process.env.IDFON_BRIDGE_SECRET ?? "m2-test-secret",
+  // Per instance, from the serve script. No default: a known value would let
+  // any local process drive the bridge. Unset (as during `eve build`), every
+  // channel route refuses.
+  secret: process.env.IDFON_BRIDGE_SECRET || undefined,
   // Agent-specific live-call metadata. Mirrors agents/gpt-live-1/live.json,
   // which the serve script forwards to the holder's live-call handler
   // (`serve --live-config`); the platform never reads these values.

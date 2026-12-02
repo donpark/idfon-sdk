@@ -15,7 +15,18 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 port="${AGENCY_PORT:-18777}"
-secret="${AGENCY_SECRET:-m2-test-secret}"
+# The provisioner's shared secret: random per machine and persisted, so the
+# roster instances can read it to register (scripts/live-voice-serve.sh).
+secret_file="${AGENCY_SECRET_FILE:-$HOME/.idfon/agency/provisioner-secret}"
+if [ -z "${AGENCY_SECRET:-}" ]; then
+  if [ ! -s "$secret_file" ]; then
+    mkdir -p "$(dirname "$secret_file")"
+    (umask 077 && openssl rand -hex 16 > "$secret_file")
+  fi
+  AGENCY_SECRET=$(cat "$secret_file")
+fi
+export AGENCY_SECRET
+secret="$AGENCY_SECRET"
 
 export EVE_AGENT="${EVE_AGENT:-agency}"
 
