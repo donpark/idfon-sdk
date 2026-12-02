@@ -21,18 +21,23 @@ fn sinks() -> &'static Mutex<HashMap<String, Sink>> {
     SINKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Register the sink for a peer (one active call per holder).
+/// Register the sink for a peer's call (one call per peer; a newer call from
+/// the same peer replaces it).
 pub fn register(peer_id: &str, sink: Sink) {
     if let Ok(mut sinks) = sinks().lock() {
         sinks.insert(peer_id.to_string(), sink);
     }
 }
 
-/// Drop a peer's sink. The receiver going away is also enough for `route` to
-/// fail; this is just cleanup.
-pub fn unregister(peer_id: &str) {
+/// Drop a peer's sink when it is still `sink`: a call that a newer call from
+/// the same peer replaced must not remove the newer call's sink on its way
+/// out. The receiver going away is also enough for `route` to fail; this is
+/// just cleanup.
+pub fn unregister(peer_id: &str, sink: &Sink) {
     if let Ok(mut sinks) = sinks().lock() {
-        sinks.remove(peer_id);
+        if sinks.get(peer_id).is_some_and(|current| current.same_channel(sink)) {
+            sinks.remove(peer_id);
+        }
     }
 }
 
@@ -57,7 +62,21 @@ mod tests {
         assert!(route("peer-a", ("t".into(), 0, 0, "hi".into())));
         assert_eq!(rx.try_recv().unwrap().3, "hi");
         assert!(!route("peer-b", ("t".into(), 0, 1, "yo".into())));
-        unregister("peer-a");
-        assert!(!route("peer-a", ("t".into(), 0, 2, "gone".into())));
+        unregister("peer-a", &tokio::sync::mpsc::unbounded_channel().0);
+        assert!(route("peer-a", ("t".into(), 0, 2, "kept".into())), "another sink's unregister keeps it");
+        assert_eq!(rx.try_recv().unwrap().3, "kept");
+    }
+
+    #[test]
+    fn a_replaced_call_leaves_the_newer_sink() {
+        let (old, _old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (new, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
+        register("peer-r", old.clone());
+        register("peer-r", new.clone());
+        unregister("peer-r", &old);
+        assert!(route("peer-r", ("t".into(), 0, 0, "hi".into())));
+        assert_eq!(new_rx.try_recv().unwrap().3, "hi");
+        unregister("peer-r", &new);
+        assert!(!route("peer-r", ("t".into(), 0, 1, "gone".into())));
     }
 }

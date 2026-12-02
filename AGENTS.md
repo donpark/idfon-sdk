@@ -52,13 +52,16 @@ model-chosen value as attacker-chosen.
   Map model choices onto operator-owned values (an id from a list, a file
   under the instance's content dir); a model-chosen path or URL is a file read
   or SSRF for whoever messages the agent.
-- **A voice agent's call belongs to its caller.** Every contact who may call
-  an agent can send `IDFON-LIVE/1` controls; only the active call's caller
-  (by the signed sender peer id, never a field in the text) may stop it or
-  send caller text into it, and a stop naming an older ticket is ignored
-  (`CallHandle` in `crates/idfon-voice-agent/src/lib.rs`). Before, any
-  contact could hang up someone else's agent call or put words into it.
-  Tests: `another_contact_cannot_stop_or_speak_into_the_call`,
+- **A voice agent's call belongs to its caller.** The agent runs one call
+  per caller, side by side, keyed by the signed sender peer id (never a field
+  in the text). Every contact who may call an agent can send `IDFON-LIVE/1`
+  controls; a stop or caller text only reaches the sender's own call, and a
+  stop naming a ticket that call never had is ignored (`CallHandle`,
+  `stop_call` in `crates/idfon-voice-agent/src/lib.rs`). Before, the agent
+  had one call slot: any contact could hang up someone else's call, put words
+  into it, or end it by calling. Tests:
+  `another_contact_cannot_stop_or_speak_into_the_call`,
+  `calls_from_different_contacts_run_side_by_side`,
   `the_caller_stops_the_call_but_not_with_a_stale_ticket`.
 - **Keys and secrets.** Generate keys and secrets with `openssl rand` under
   `umask 077` and keep the files 0600; never `$RANDOM` (eleven holder keys
