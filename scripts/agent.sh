@@ -158,7 +158,7 @@ if [[ "$action" == restart ]]; then
 fi
 
 if [[ "$action" == kill ]]; then
-  # Force-stop the manager *and* the holder/bridge/eve children a SIGKILL on
+  # Force-stop the manager *and* the holder/eve children a SIGKILL on
   # the manager would otherwise orphan.
   pids=()
   if [[ -r "$pidfile" ]]; then

@@ -35,7 +35,7 @@ agency issues for the target so the target's reply is accepted (below).
    `replyTo`; its **holder mints a fresh ticket bound to the caller**, and the
    tool attaches `IDFON-CARD/1` (with `reply_to`) to the target's reply.
 4. The target's reply (a short sentence plus the card) reaches the agency's
-   bridge, which matches the pending `reply_to` and hands the reply back to
+   holder, whose bridge matches the pending `reply_to` and hands the reply back to
    the tool, in the *same turn* the caller is waiting on. The tool finds the
    card by its header.
 5. The agency's tool wraps it as `IDFON-INVITE/1` and attaches it to the
@@ -81,7 +81,7 @@ A target registers itself so the agency can introduce it. Starting it with
    agency also admits the target on its allow-file at the same time, and
 2. add the agency to the target's own `allowed-peers` (so it accepts the
    agency's A2A request), and
-3. ask its own bridge for a card bound to the agency (`POST /card`), then
+3. ask its own holder's bridge for a card bound to the agency (`POST /card`), then
    `POST` it to the provisioner's `/register`.
 
 The provisioner never reads another agent's key; the reply credential is
@@ -104,9 +104,9 @@ agents/agency/
 scripts/agency-provisioner.mjs   # registry + policy; mints agency reply credentials
 scripts/agency-serve.sh          # starts the provisioner + agency agent
 integrations/eve-idfon/
-  bridge.mjs                  # POST /card, POST /send (await_reply)
   extension/tools/issue-card.ts   # agent-facing card issuance
-crates/eve-idfon              # ticket.issue IPC frame -> holder mints a card
+crates/eve-idfon              # bridge: POST /card, POST /send (await_reply);
+                              # ticket.issue frame -> holder mints a card
 ```
 
 Provisioner endpoints: `GET /catalog`, `POST /register {name,model,endpoint_addr,capability_ticket}`,
@@ -116,7 +116,7 @@ loopback), `AGENCY_SECRET`, `AGENCY_ALLOW_CALLERS`, `IDFON_HOME`,
 
 Target env: `AGENCY_URL` (enables registration + reply credential), `AGENCY_PEER`
 (defaults to the agency's holder id). The holder exposes `ticket.issue` and
-`--reply-ticket-file`; the bridge exposes `/card`; the registry is in-memory
+`--reply-ticket-file`; its bridge exposes `/card`; the registry is in-memory
 (re-registration on restart).
 
 ## Enrollment (caller side)

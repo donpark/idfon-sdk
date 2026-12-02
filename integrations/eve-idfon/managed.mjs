@@ -2,12 +2,15 @@
 import { spawn } from "node:child_process";
 import { existsSync, promises as fs } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "./log.mjs";
 
+// Runs the holder for one Eve agent: the holder owns the idfon endpoint,
+// posts turns to the agent's Eve server (--target) and serves the bridge
+// routes the extension calls on 127.0.0.1:--port. One child process; this
+// runner adds the binary lookup, a lock on the home, and signal forwarding.
 const here = dirname(fileURLToPath(import.meta.url));
-const bridge = resolve(here, "bridge.mjs");
 const log = logger("idfon.managed");
 const require = createRequire(import.meta.url);
 
@@ -19,8 +22,9 @@ const holderPackages = {
   "darwin-x64": "eve-idfon-darwin-x64",
   "linux-arm64": "eve-idfon-linux-arm64",
   "linux-x64": "eve-idfon-linux-x64",
-  // ponytail: no win32 — the holder IPC is a Unix socket; add a named-pipe
-  // transport to idfon-client first, then an eve-idfon-win32-x64 pkg.
+  // ponytail: no win32 — the holder still builds its Unix-socket IPC mode
+  // (`--ipc-socket`); once that goes (hosting step 3b), an
+  // eve-idfon-win32-x64 pkg can follow.
 };
 
 function resolveHolder() {
@@ -50,16 +54,18 @@ const holderCommand =
   values.get("--holder-command") || process.env.EVE_IDFON_HOLDER || resolveHolder();
 const target = values.get("--target");
 // From the environment, never argv: a command line shows in `ps`.
+// The holder reads it from the environment it inherits (it refuses to start
+// without one); checked here for a clear usage error.
 const secret = process.env.IDFON_BRIDGE_SECRET;
-const socket = values.get("--socket");
+const home = values.get("--home");
 const keyFile = values.get("--key-file");
-const blobDir = values.get("--blob-dir") || resolve(dirname(socket || "."), "blobs");
+const blobDir = values.get("--blob-dir");
 const port = Number(values.get("--port"));
 const liveTtlSecs = Number(values.get("--live-ttl-secs") || 3600);
 const liveConfig = values.get("--live-config");
-if (!holderCommand || !target || !secret || !socket || !keyFile || !Number.isInteger(port) || port < 1 || port > 65535) {
+if (!holderCommand || !target || !secret || !home || !keyFile || !Number.isInteger(port) || port < 1 || port > 65535) {
   usage(
-    `IDFON_BRIDGE_SECRET, --target, --socket, --key-file, and --port are required, and a` +
+    `IDFON_BRIDGE_SECRET, --target, --home, --key-file, and --port are required, and a` +
       ` holder binary must be available for ${process.platform}-${process.arch}` +
       " (via --holder-command, EVE_IDFON_HOLDER, or a platform package)"
   );
@@ -76,18 +82,18 @@ if (!["localhost", "127.0.0.1", "[::1]", "::1"].includes(targetUrl.hostname)) {
 
 function usage(error) {
   if (error) log.error("usage", { error: String(error) });
-  console.error("usage: IDFON_BRIDGE_SECRET=... managed.mjs [--holder-command PATH] [--live-config FILE] --target URL --socket PATH --key-file FILE --port PORT [--blob-dir PATH] [--allow PEER_ID]...");
+  console.error("usage: IDFON_BRIDGE_SECRET=... managed.mjs [--holder-command PATH] [--live-config FILE] --target URL --home DIR --key-file FILE --port PORT [--blob-dir PATH] [--allow PEER_ID]...");
   process.exit(2);
 }
 
-const lockPath = `${socket}.lock`;
+// One holder per home: the turn journal lives there.
+const lockPath = join(home, "holder.lock");
 let lockHeld = false;
 let holder;
-let bridgeProcess;
 let stopping = false;
 
 async function acquireLock() {
-  await fs.mkdir(dirname(socket), { recursive: true });
+  await fs.mkdir(home, { recursive: true });
   for (;;) {
     try {
       await fs.writeFile(lockPath, `${process.pid}\n`, { flag: "wx" });
@@ -150,7 +156,6 @@ function stop(child) {
 async function cleanup(code = 0) {
   if (stopping) return;
   stopping = true;
-  await stop(bridgeProcess);
   await stop(holder);
   if (lockHeld) await fs.rm(lockPath, { force: true });
   process.exitCode = code;
@@ -162,17 +167,17 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 
 try {
   await acquireLock();
-  const holderArgs = ["--key-file", keyFile, "serve", "--socket", socket, "--blob-dir", blobDir, "--live-ttl-secs", String(liveTtlSecs)];
+  const holderArgs = [
+    "--key-file", keyFile, "serve", "--home", home, "--eve-url", target, "--port", String(port),
+    "--live-ttl-secs", String(liveTtlSecs),
+  ];
+  if (blobDir) holderArgs.push("--blob-dir", blobDir);
   for (const peer of allows) holderArgs.push("--allow", peer);
   // Opaque agent/channel metadata for a registered live-call handler.
   if (liveConfig) holderArgs.push("--live-config", liveConfig);
   holder = spawn(holderCommand, holderArgs, { stdio: ["ignore", "pipe", "inherit"] });
   const ticket = await waitForEndpoint(holder);
   process.stdout.write(`${JSON.stringify(ticket)}\n`);
-  bridgeProcess = spawn(process.execPath, [bridge, "--socket", socket, "--target", target, "--port", String(port)], { stdio: "inherit" });
-  bridgeProcess.once("exit", (code) => {
-    if (!stopping && code !== 0) void cleanup(code || 1);
-  });
   holder.once("exit", (code) => {
     if (!stopping) {
       log.info("holder exited", { code: code ?? "signal" });

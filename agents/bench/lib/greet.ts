@@ -183,7 +183,7 @@ export async function runGreet(count: number): Promise<GreetResult> {
     const holderSock = socket("holder");
     const holder = spawn(
       eveIdfonBin(),
-      ["--key-file", keyFile, "serve", "--socket", holderSock, "--allow", aPid, "--blob-dir", join(work, "blobs")],
+      ["--key-file", keyFile, "serve", "--ipc-socket", holderSock, "--allow", aPid, "--blob-dir", join(work, "blobs")],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
     children.push(holder);

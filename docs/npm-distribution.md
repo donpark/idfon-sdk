@@ -102,11 +102,14 @@ same model for the Rust **endpoint holder** binary: platform packages
 `eve-idfon-{darwin,linux}-{arm64,x64}` as `optionalDependencies`,
 populated by `scripts/build-eve.sh [TARGET]` and resolved by
 `managed.mjs` (the package's `bin`) with `--holder-command` as the override.
+`managed.mjs` runs that one binary (`serve --home --eve-url --port`), which
+also serves the bridge routes; the package ships no bridge script.
 The Eve extension is plain JS built by `eve extension build` in `prepare`
 (also run explicitly as `pnpm eve build` / `pnpm eve clean` from the repo
 root, which then builds or cleans the agents under `agents/`), and the package
 version tracks the Cargo workspace until 1.0. No Windows package —
-the holder IPC is a Unix socket. CI build/publish is not wired yet.
+the holder still builds its Unix-socket IPC mode (`--ipc-socket`). CI
+build/publish is not wired yet.
 
 ## Eve integration packages
 

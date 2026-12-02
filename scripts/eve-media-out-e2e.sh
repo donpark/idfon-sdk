@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# The agent and its bridge share a fresh secret per run (no built-in default).
+# The agent and its holder share a fresh secret per run (no built-in default).
 export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # M3 acceptance: an Eve tool stores output bytes through the holder, the
@@ -36,8 +36,15 @@ trap cleanup EXIT
 
 NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
+free_port() {
+  python3 - <<'PY'
+import socket
+with socket.socket() as s:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+PY
+}
 A="$work/a/idfond.sock"
-HOLDER_SOCK="$work/holder.sock"
 mkdir -p "$work/a"
 printf '%064d' 23 >"$work/holder.key"
 
@@ -49,9 +56,13 @@ for _ in $(seq 1 150); do
 done
 A_PID=$("$NUF" --socket "$A" status --json | jq -r .result.identity.public_key)
 HOLDER_TICKET=$($HOLDER --key-file "$work/holder.key" ticket --subject "$A_PID")
-"$HOLDER" --key-file "$work/holder.key" serve --socket "$HOLDER_SOCK" \
+# The holder posts turns to Eve and serves the bridge routes the agent calls.
+bridge_port=$(free_port)
+eve_port=$(free_port)
+IDFON_LOG_FILE="$work/holder.log" "$HOLDER" --key-file "$work/holder.key" serve --home "$work" \
+  --eve-url "http://127.0.0.1:$eve_port" --port "$bridge_port" \
   --allow "$A_PID" --blob-dir "$work/holder-blobs" \
-  >"$work/holder.ticket" 2>"$work/holder.log" &
+  >"$work/holder.ticket" 2>>"$work/holder.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do
   if [ -s "$work/holder.ticket" ]; then break; fi
@@ -101,20 +112,6 @@ cat >"$app/package.json" <<EOF
   }
 }
 EOF
-bridge_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
-eve_port=$(python3 - <<'PY'
-import socket
-with socket.socket() as s:
-    s.bind(("127.0.0.1", 0))
-    print(s.getsockname()[1])
-PY
-)
 sed -i '' "s/18766/$bridge_port/" "$app/agent/extensions/idfon.ts"
 (
   cd "$app"
@@ -127,10 +124,6 @@ for _ in $(seq 1 200); do
   if curl -sS -o /dev/null "http://127.0.0.1:$eve_port/idfon/turn" 2>/dev/null; then break; fi
   sleep 0.1
 done
-node "$integration/bridge.mjs" --socket "$HOLDER_SOCK" \
-  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
-  >"$work/bridge.out" 2>"$work/bridge.log" &
-pids="$pids $!"
 for _ in $(seq 1 150); do
   if curl -fsS "http://127.0.0.1:$bridge_port/health" >/dev/null 2>&1; then break; fi
   sleep 0.1
@@ -172,9 +165,9 @@ PY
 "$NUF" --socket "$A" get "$(cat "$work/blob.ticket")" --out "$work/out.bin" >/dev/null
 printf 'eve-file-out\n' >"$work/expected.bin"
 cmp "$work/expected.bin" "$work/out.bin"
-if grep -q "blob put\|HTTP 5\|holder error" "$work/bridge.log" "$work/holder.log"; then
+if grep -q "blob put\|HTTP 5\|holder error" "$work/holder.log"; then
   echo "FAIL: blob put failed" >&2
-  cat "$work/bridge.log" "$work/holder.log" >&2
+  cat "$work/holder.log" >&2
   exit 1
 fi
 echo "PASS: Eve idfon__put -> IDFON-DATA/1 -> peer blob fetch"

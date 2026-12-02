@@ -315,10 +315,12 @@ What is architectural — the seams:
 
 Consequences for this codebase (the queued refactor):
 
-1. **`bridge.mjs` becomes a library** — turn correlation, reply fan-out and
-   live-audio fan-out as in-process code in the agent; the unix-socket
-   transport becomes one implementation behind a transport interface, with
-   in-process delivery the default.
+1. **The bridge moves in process** — done for the holder 2026-12-02
+   (idfon-home `docs/agent-hosting-plan.md` step 3): turn correlation, reply
+   fan-out and live-audio fan-out run in the holder
+   (`crates/eve-idfon/src/bridge.rs`), not a Node `bridge.mjs` beside it. The
+   unix-socket transport stays only for `idfon-chat-responder`
+   (`serve --ipc-socket`) until chat moves in-process too.
 2. **The engine stays a pipe consumer** — `/live/stream`'s role passes to the
    iroh voice pipe itself, so the engine can live on the phone (on-device
    ASR/TTS/tyger for an off-device agent), on a Mac, or not at all.
@@ -330,8 +332,8 @@ Until that refactor lands, the process split is justified only where the
 platform gives nothing better: key isolation and engine-swappability (the
 2026-10-21 engine swap needed zero holder changes — the seam working as
 intended). The 2026-10-21 bridge crash (an orphaned rejection in the
-transport layer) is the cost of the current blur; the refactor retires that
-class.
+Node bridge) was the cost of the blur; folding the bridge into the holder
+retired that class.
 
 ## Engine
 
@@ -523,11 +525,12 @@ A live call can be terminated in TypeScript without the agent being an Eve
 agent. The holder runs `backend = "relay"` (`agents/voice/relay.json`),
 which:
 
-- forwards each caller PCM frame to the bridge as `audio.frame`;
+- hands each caller PCM frame to its bridge as `audio.frame`;
 - the bridge fans those out over SSE at `GET /live/stream` (requires the
   `x-idfon-channel-secret` header, like the POST routes). Between calls it
-  sends a `: keepalive` comment every 25 s: Node's fetch drops a body idle
-  for 300 s, so a reader must skip events without a `data:` line;
+  sends a `: keepalive` comment every 25 s (`IDFON_BRIDGE_SSE_HEARTBEAT_MS`
+  on the holder): Node's fetch drops a body idle for 300 s, so a reader must
+  skip events without a `data:` line;
 - plays whatever the relay posts back to `POST /live/audio` (the
   `audio.append` IPC path) on the call's return leg.
 
