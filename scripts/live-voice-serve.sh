@@ -427,15 +427,24 @@ fi
 # The agent's Nitro server directly, not `eve start`: that wrapper only spawns
 # this server and relays its output (one more process, 40-85 MB per agent).
 # Same environment it sets; the agent folders have no .env files for it to load.
+ms_now() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
+eve_t0=$(ms_now)
 (cd "$agent_dir" && exec env -u TEST -u CI -u SERVER_SHUTDOWN_TIMEOUT -u NITRO_UNIX_SOCKET \
   HOST=127.0.0.1 NITRO_HOST=127.0.0.1 PORT="$eve_port" NITRO_PORT="$eve_port" \
   node "$agent_dir/.output/server/index.mjs") \
   >"$home/eve.log" 2>&1 &
 echo $! > "$home/eve.pid"
+eve_up=0
 for _ in $(seq 1 200); do
-  curl -sS -o /dev/null "http://127.0.0.1:$eve_port/idfon/turn" 2>/dev/null && break
+  curl -sS -o /dev/null "http://127.0.0.1:$eve_port/idfon/turn" 2>/dev/null && { eve_up=1; break; }
   sleep 0.1
 done
+# Spawn to listening: one input to the agent's idle timeout once agents start
+# on demand (crates/eve-idfon/src/stats.rs).
+if [ "$eve_up" = 1 ]; then
+  eve_t1=$(ms_now)
+  printf '{"ts_ms":%s,"event":"cold_start","ms":%s}\n' "$eve_t1" "$((eve_t1 - eve_t0))" >> "$home/stats.jsonl"
+fi
 
 # Capability tickets: holder-signed, subject-bound to each sender (the holder
 # rejects a ticket whose subject != the message's sender id), covering the

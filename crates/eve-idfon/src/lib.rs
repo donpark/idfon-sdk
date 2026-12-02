@@ -28,10 +28,12 @@ use tracing::Instrument;
 
 pub mod cascade;
 pub mod deltas;
+mod journal;
 pub mod live;
 pub mod live_audio;
 pub mod records;
 pub mod rooms;
+mod stats;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::UnixListener,
@@ -167,6 +169,11 @@ pub enum IpcFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
     },
+    /// Bridge → holder: what Eve did with a `turn.in`. `accepted` (Eve has
+    /// it) and `rejected` (it never will) close the turn in the journal;
+    /// `failed` leaves it to be sent again.
+    #[serde(rename = "turn.ack")]
+    TurnAck { message_id: String, status: String },
     #[serde(rename = "reply.out")]
     ReplyOut {
         in_reply_to: String,
@@ -398,6 +405,14 @@ pub struct ReplyTarget {
 }
 
 pub type Targets = Arc<Mutex<HashMap<String, ReplyTarget>>>;
+type SharedJournal = Arc<std::sync::Mutex<journal::Journal>>;
+type SharedStats = Arc<std::sync::Mutex<stats::Stats>>;
+
+/// Locks a std mutex, recovering it after a panic elsewhere: the journal and
+/// stats stay consistent entry by entry.
+fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 type Seen = Arc<Mutex<HashMap<(String, String), String>>>;
 type RateLimits = Arc<Mutex<HashMap<String, VecDeque<Instant>>>>;
 type LivePublishers = Arc<Mutex<HashMap<String, LivePublisherEntry>>>;
@@ -963,14 +978,47 @@ async fn serve(options: ServeOptions) -> Result<()> {
         "serving"
     );
 
+    // Turns and their reply targets survive a restart (journal.rs); timings
+    // feed each agent's idle timeout (stats.rs). Both live beside the socket,
+    // in the instance's home.
+    let home = socket.parent().map(Path::to_path_buf).unwrap_or_default();
+    let journal: SharedJournal = Arc::new(std::sync::Mutex::new(
+        journal::Journal::open(&home)?,
+    ));
+    let stats: SharedStats = Arc::new(std::sync::Mutex::new(stats::Stats::new(
+        home.join("stats.jsonl"),
+    )));
+    let targets: Targets = Arc::new(Mutex::new(
+        locked(&journal)
+            .targets()
+            .map(|(key, saved)| (key.clone(), saved.to_target()))
+            .collect(),
+    ));
+
     let (stream, _) = listener.accept().await.context("accept IPC client")?;
     let (reader, writer) = stream.into_split();
     let (out_tx, out_rx) = mpsc::channel(64);
     tokio::spawn(write_frames(writer, out_rx));
     let (reply_tx, mut reply_rx) = mpsc::channel(64);
     tokio::spawn(read_frames(reader, reply_tx));
-
-    let targets = Targets::default();
+    // Sends every open turn again until Eve takes it: at once for turns left
+    // open by the last run, then with backoff (journal.rs).
+    let resend = {
+        let journal = Arc::clone(&journal);
+        let out_tx = out_tx.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                interval.tick().await;
+                let frames = locked(&journal).due(Instant::now());
+                for frame in frames {
+                    if out_tx.send(frame).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+    };
     let seen = Seen::default();
     let rate_limits = RateLimits::default();
     let live_publishers: LivePublishers = Arc::new(Mutex::new(HashMap::new()));
@@ -1038,6 +1086,8 @@ async fn serve(options: ServeOptions) -> Result<()> {
             key: key.clone(),
             live_registry: Arc::clone(&live_registry),
             live_params: live_params.clone(),
+            journal: Arc::clone(&journal),
+            stats: Arc::clone(&stats),
         };
         tokio::spawn(async move {
             transport
@@ -1063,7 +1113,25 @@ async fn serve(options: ServeOptions) -> Result<()> {
 
     while let Some(frame) = reply_rx.recv().await {
         let result = match frame {
-            IpcFrame::ReplyOut { .. } => {
+            IpcFrame::TurnAck { message_id, status } => {
+                match status.as_str() {
+                    "accepted" | "rejected" => {
+                        if status == "rejected" {
+                            tracing::warn!(target: "idfon.holder", message_id = %message_id, "Eve refused the turn");
+                        }
+                        locked(&journal)
+                            .delivered(&message_id)
+                            .context("journal delivered turn")
+                    }
+                    _ => {
+                        tracing::warn!(target: "idfon.holder", message_id = %message_id, status = %status, "turn not delivered; will resend");
+                        Ok(())
+                    }
+                }
+            }
+            IpcFrame::ReplyOut { ref in_reply_to, .. } => {
+                let turn = in_reply_to.split_once('|').map_or(in_reply_to.as_str(), |(key, _)| key);
+                locked(&stats).reply(turn, Instant::now());
                 handle_reply(
                     frame,
                     &key,
@@ -1102,6 +1170,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                     &key,
                     &transport,
                     &targets,
+                    &journal,
                     reply_ticket.as_ref(),
                     out_tx.clone(),
                 )
@@ -1362,6 +1431,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
         }
     }
 
+    resend.abort();
     transport_task.abort();
     let _ = transport_task.await;
     live_cleanup.abort();
@@ -1414,6 +1484,8 @@ struct Inbound {
     key: IdentityKey,
     live_registry: Arc<live::LiveCallRegistry>,
     live_params: serde_json::Value,
+    journal: SharedJournal,
+    stats: SharedStats,
 }
 
 async fn handle_message(
@@ -1432,6 +1504,8 @@ async fn handle_message(
         key: key_for_calls,
         live_registry,
         live_params,
+        journal,
+        stats,
     } = inbound;
     let decoded = message
         .capability_ticket
@@ -1691,67 +1765,89 @@ async fn handle_message(
     // Message ids are daemon-local, so two peers can legitimately both send
     // `msg_1`. The reply route must be globally unique within this holder.
     let reply_key = format!("{}:{}", message.sender.peer_id, message.message_id);
+    let saved = journal::SavedTarget {
+        peer_id: message.sender.peer_id.clone(),
+        endpoint_id: remote_endpoint_id.clone(),
+        conversation: message.conversation.clone(),
+        a2a_depth,
+        trace: message.trace.clone(),
+    };
+    let frame = IpcFrame::TurnIn {
+        message_id: reply_key.clone(),
+        peer_id: message.sender.peer_id.clone(),
+        endpoint_id: remote_endpoint_id.clone(),
+        idempotency_key: message.idempotency_key.clone(),
+        conversation: message.conversation.clone(),
+        // Keep the original envelope text when the attachment type has no
+        // byte size (e.g. recordings carry duration_ms instead) so the
+        // agent sees the full metadata rather than "0 bytes".
+        text: match &attachment {
+            Some((_, Some(size))) => format!("Attached file ({} bytes)", size),
+            _ => text,
+        },
+        blob_ticket: attachment.as_ref().map(|(ticket, _)| ticket.clone()),
+        size_bytes: attachment.as_ref().and_then(|(_, size)| *size),
+        a2a_depth,
+        capabilities: Some(
+            ticket
+                .capabilities()
+                .iter()
+                .map(|capability| capability.0.to_string())
+                .collect(),
+        ),
+        source: None,
+        trace: message.trace.clone(),
+        context: holder_turn_context(message.context.as_deref(), &live_params),
+    };
+    // No await while the journal is locked: its guard is not `Send`.
     let mut targets_guard = targets.lock().await;
-    if targets_guard.len() >= MAX_TARGETS {
-        let error = HolderError::ResourceLimit;
+    let recorded = {
+        let mut journal = locked(&journal);
+        // Full: drop the oldest targets whose turns Eve already took. A live
+        // call's targets are not journaled and are never evicted here.
+        while targets_guard.len() >= MAX_TARGETS {
+            let Some(old) = journal.evict_oldest() else { break };
+            targets_guard.remove(&old);
+        }
+        if targets_guard.len() >= MAX_TARGETS {
+            let error = HolderError::ResourceLimit;
+            Err((error.code(), error.to_string()))
+        } else {
+            // Synced before the sender's ack: from here the holder owns delivery.
+            journal
+                .record_turn(&reply_key, saved.clone(), frame.clone())
+                .map_err(|error| {
+                    tracing::error!(target: "idfon.holder", message_id = %message.message_id, error = %error, "journal write failed");
+                    ("journal_unavailable", "turn journal unavailable".to_string())
+                })
+        }
+    };
+    if recorded.is_ok() {
+        targets_guard.insert(reply_key.clone(), saved.to_target());
+    }
+    drop(targets_guard);
+    if let Err((code, reason)) = recorded {
         let _ = out_tx
             .send(IpcFrame::Error {
-                code: error.code().into(),
-                message: error.to_string(),
+                code: code.into(),
+                message: reason.clone(),
             })
             .await;
-        return Err(TransportError::Failed(error.to_string()));
+        return Err(TransportError::Failed(reason));
     }
-    targets_guard.insert(
-        reply_key.clone(),
-        ReplyTarget {
-            peer_id: message.sender.peer_id.clone(),
-            endpoint_id: remote_endpoint_id.clone(),
-            conversation: message.conversation.clone(),
-            a2a_depth,
-            live_commentary: None,
-            live_only: false,
-            trace: message.trace.clone(),
-        },
-    );
-    drop(targets_guard);
+    locked(&stats).turn(&reply_key, Instant::now());
     cascade::remember_peer(
         &message.sender.peer_id,
         cascade::PeerRoute {
-            endpoint_id: remote_endpoint_id.clone(),
+            endpoint_id: remote_endpoint_id,
             conversation: message.conversation.clone(),
         },
     );
-    out_tx
-        .send(IpcFrame::TurnIn {
-            message_id: reply_key,
-            peer_id: message.sender.peer_id.clone(),
-            endpoint_id: remote_endpoint_id,
-            idempotency_key: message.idempotency_key.clone(),
-            conversation: message.conversation.clone(),
-            // Keep the original envelope text when the attachment type has no
-            // byte size (e.g. recordings carry duration_ms instead) so the
-            // agent sees the full metadata rather than "0 bytes".
-            text: match &attachment {
-                Some((_, Some(size))) => format!("Attached file ({} bytes)", size),
-                _ => text,
-            },
-            blob_ticket: attachment.as_ref().map(|(ticket, _)| ticket.clone()),
-            size_bytes: attachment.as_ref().and_then(|(_, size)| *size),
-            a2a_depth,
-            capabilities: Some(
-                ticket
-                    .capabilities()
-                    .iter()
-                    .map(|capability| capability.0.to_string())
-                    .collect(),
-            ),
-            source: None,
-            trace: message.trace.clone(),
-            context: holder_turn_context(message.context.as_deref(), &live_params),
-        })
-        .await
-        .map_err(|_| TransportError::Failed("IPC client disconnected".into()))?;
+    // A closed bridge loses nothing: the journal replays the turn at the next
+    // start.
+    if out_tx.send(frame).await.is_err() {
+        tracing::warn!(target: "idfon.holder", message_id = %message.message_id, "IPC client gone; turn kept in the journal");
+    }
     Ok(MessageAck {
         message_id: message.message_id,
         status: AckStatus::Accepted,
@@ -1943,6 +2039,7 @@ async fn handle_status(
     key: &IdentityKey,
     transport: &IrohTransport,
     targets: &Targets,
+    journal: &SharedJournal,
     reply_ticket: Option<&CapabilityTicket>,
     out_tx: mpsc::Sender<IpcFrame>,
 ) -> Result<()> {
@@ -1990,6 +2087,9 @@ async fn handle_status(
         "boundary"
     );
     targets.lock().await.remove(&in_reply_to);
+    if let Err(error) = locked(journal).forget(&in_reply_to) {
+        tracing::warn!(target: "idfon.holder", error = %error, "journal forget failed");
+    }
     out_tx
         .send(IpcFrame::StatusAck {
             request_id,

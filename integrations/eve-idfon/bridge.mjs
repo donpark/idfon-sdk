@@ -49,7 +49,6 @@ function withSpeakCorrelation(text, correlationId) {
     }
   });
 }
-const roomMembers = new Map();
 // Live-call caller-audio SSE subscribers (standalone TS voice agents).
 const sseClients = new Set();
 // Between calls the stream carries nothing, and Node's fetch drops a body
@@ -84,6 +83,20 @@ function write(value) {
   return writeTail;
 }
 
+// What Eve did with a turn, for the holder's journal (`turn.ack`): accepted
+// closes it, rejected closes it for good (it can never succeed), failed leaves
+// it to be resent. Eve drops a resent turn by its delivery idempotency key.
+function turnStatus(httpStatus) {
+  if (httpStatus >= 200 && httpStatus < 300) return "accepted";
+  if (httpStatus === 400 || httpStatus === 413 || httpStatus === 422) return "rejected";
+  return "failed";
+}
+
+function ackTurn(messageId, status) {
+  write({ type: "turn.ack", message_id: messageId, status })
+    .catch((error) => log.error("turn ack failed", { message_id: messageId, error: String(error) }));
+}
+
 function processFrames() {
   while (input.length >= 4) {
     const size = input.readUInt32LE(0);
@@ -106,6 +119,7 @@ function processFrames() {
         if (waiter) {
           pendingReplies.delete(match[1]);
           waiter.resolve(value);
+          ackTurn(value.message_id, "accepted");
           continue;
         }
       }
@@ -130,7 +144,11 @@ function processFrames() {
             body: (await response.text()).slice(0, 500),
           });
         }
-      }).catch((error) => log.error("delivery failed", { type: value.type, message_id: value.message_id, peer_id: value.peer_id, trace: value.trace, error: String(error) }));
+        if (value.type === "turn.in") ackTurn(value.message_id, turnStatus(response.status));
+      }).catch((error) => {
+        log.error("delivery failed", { type: value.type, message_id: value.message_id, peer_id: value.peer_id, trace: value.trace, error: String(error) });
+        if (value.type === "turn.in") ackTurn(value.message_id, "failed");
+      });
     } else if (value.type === "audio.frame") {
       const line = `data: ${JSON.stringify(value)}\n\n`;
       for (const client of sseClients) {
@@ -180,7 +198,7 @@ const server = createServer(async (request, response) => {
     request.on("close", () => sseClients.delete(response));
     return;
   }
-  if (request.method !== "POST" || !["/reply", "/room/member", "/room/members", "/blob", "/blob/put", "/records/drain", "/voice/info", "/stream/append", "/live/audio", "/input", "/send", "/card", "/status", "/live/publish", "/files/publish", "/live/stop"].includes(request.url)) {
+  if (request.method !== "POST" || !["/reply", "/blob", "/blob/put", "/records/drain", "/voice/info", "/stream/append", "/live/audio", "/input", "/send", "/card", "/status", "/live/publish", "/files/publish", "/live/stop"].includes(request.url)) {
     response.writeHead(request.url === "/health" ? 200 : 404);
     response.end(request.url === "/health" ? "ok\n" : "not found\n");
     return;
@@ -202,32 +220,6 @@ const server = createServer(async (request, response) => {
     body = JSON.parse(Buffer.concat(chunks));
   } catch {
     response.writeHead(400); response.end("invalid JSON\n"); return;
-  }
-  if (request.url === "/room/member") {
-    if (typeof body.conversation !== "string" || !body.conversation ||
-        typeof body.peer_id !== "string" || typeof body.endpoint_id !== "string" ||
-        typeof body.message_id !== "string") {
-      response.writeHead(400); response.end("invalid room member\n"); return;
-    }
-    const members = roomMembers.get(body.conversation) ?? new Map();
-    members.set(body.peer_id, {
-      peer_id: body.peer_id,
-      endpoint_id: body.endpoint_id,
-      message_id: body.message_id,
-    });
-    roomMembers.set(body.conversation, members);
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ members: [...members.values()] }));
-    return;
-  }
-  if (request.url === "/room/members") {
-    if (typeof body.conversation !== "string" || !body.conversation) {
-      response.writeHead(400); response.end("invalid room members request\n"); return;
-    }
-    const members = [...(roomMembers.get(body.conversation)?.values() ?? [])];
-    response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ members }));
-    return;
   }
   if (request.url === "/send") {
     // The capability ticket is optional: holders attach only grants whose

@@ -132,4 +132,6 @@ for _ in $(seq 1 200); do
 done
 
 grep -q "reply from eve: hello" "$work/events.log"
+# The holder's timing log (crates/eve-idfon/src/stats.rs), beside its socket.
+grep -q '"event":"first_reply"' "$work/stats.jsonl" || { echo "FAIL: no first_reply stat"; exit 1; }
 echo "PASS: idfon holder, Eve channel, mock session, and reply delivery"
