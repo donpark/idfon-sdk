@@ -81,12 +81,11 @@ the socket, forwards termination, and cleans up on exit. Eve 0.55 has no
 custom-channel startup hook, so this is the deployment entrypoint.
 
 ```sh
-npx eve-idfon \
+IDFON_BRIDGE_SECRET=... npx eve-idfon \
   --key-file  ~/.config/idfon/eve.key \
   --socket    /run/user/$UID/idfon-eve.sock \
   --blob-dir  ~/.local/share/idfon/eve-blobs \
   --target    http://127.0.0.1:52776 \
-  --secret    "$IDFON_BRIDGE_SECRET" \
   --port      18766
 ```
 

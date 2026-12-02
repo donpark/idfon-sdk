@@ -285,8 +285,11 @@ Honest caveats:
   discovery (`presets::N0`). That is reachability plumbing, not a public
   website, but it is not zero external dependency. Relay and discovery can be
   self-hosted if that matters.
-- **Self-hosted, long-lived process.** `eve start` / Node, not a serverless
-  function: the endpoint must stay open. (`eve dev` hot-reload also needs the
+- **Self-hosted, long-lived process.** The agent's built Nitro server
+  (`.output/server/index.mjs`; the serve script runs it directly, without the
+  `eve start` wrapper), not a serverless function: the endpoint must stay open.
+  idfon-home `docs/agent-hosting-plan.md` moves the endpoint into one
+  always-on host so the Eve server can run on demand. (`eve dev` hot-reload also needs the
   endpoint to rebind cleanly — see the plan.)
 - **Disable or loopback-bind Eve's default HTTP channel** (`channels/eve.ts`)
   so it does not reintroduce a public route.
@@ -318,11 +321,11 @@ lifetime does. Three shapes, in order of preference:
    removes stale locks, forwards termination, and cleans up live publishers.
    Example:
    ```sh
-   node integrations/eve-idfon/managed.mjs \
+   IDFON_BRIDGE_SECRET=... node integrations/eve-idfon/managed.mjs \
      --holder-command ./eve-idfon \
      --key-file ~/.config/idfon/eve.key --socket /run/user/$UID/idfon-eve.sock \
      --blob-dir ~/.local/share/idfon/eve-blobs \
-     --target http://127.0.0.1:52776 --secret "$IDFON_BRIDGE_SECRET" --port 18766
+     --target http://127.0.0.1:52776 --port 18766
    ```
    **Stable address.** The iroh endpoint id (key) is stable, but the UDP port
    was ephemeral, so each restart changed the endpoint address and invalidated

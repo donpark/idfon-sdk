@@ -49,7 +49,8 @@ for (let i = 0; i < args.length; i += 1) {
 const holderCommand =
   values.get("--holder-command") || process.env.EVE_IDFON_HOLDER || resolveHolder();
 const target = values.get("--target");
-const secret = values.get("--secret");
+// From the environment, never argv: a command line shows in `ps`.
+const secret = process.env.IDFON_BRIDGE_SECRET;
 const socket = values.get("--socket");
 const keyFile = values.get("--key-file");
 const blobDir = values.get("--blob-dir") || resolve(dirname(socket || "."), "blobs");
@@ -58,7 +59,7 @@ const liveTtlSecs = Number(values.get("--live-ttl-secs") || 3600);
 const liveConfig = values.get("--live-config");
 if (!holderCommand || !target || !secret || !socket || !keyFile || !Number.isInteger(port) || port < 1 || port > 65535) {
   usage(
-    `--target, --secret, --socket, --key-file, and --port are required, and a` +
+    `IDFON_BRIDGE_SECRET, --target, --socket, --key-file, and --port are required, and a` +
       ` holder binary must be available for ${process.platform}-${process.arch}` +
       " (via --holder-command, EVE_IDFON_HOLDER, or a platform package)"
   );
@@ -75,7 +76,7 @@ if (!["localhost", "127.0.0.1", "[::1]", "::1"].includes(targetUrl.hostname)) {
 
 function usage(error) {
   if (error) log.error("usage", { error: String(error) });
-  console.error("usage: managed.mjs [--holder-command PATH] [--live-config FILE] --target URL --secret VALUE --socket PATH --key-file FILE --port PORT [--blob-dir PATH] [--allow PEER_ID]...");
+  console.error("usage: IDFON_BRIDGE_SECRET=... managed.mjs [--holder-command PATH] [--live-config FILE] --target URL --socket PATH --key-file FILE --port PORT [--blob-dir PATH] [--allow PEER_ID]...");
   process.exit(2);
 }
 
@@ -168,7 +169,7 @@ try {
   holder = spawn(holderCommand, holderArgs, { stdio: ["ignore", "pipe", "inherit"] });
   const ticket = await waitForEndpoint(holder);
   process.stdout.write(`${JSON.stringify(ticket)}\n`);
-  bridgeProcess = spawn(process.execPath, [bridge, "--socket", socket, "--target", target, "--secret", secret, "--port", String(port)], { stdio: "inherit" });
+  bridgeProcess = spawn(process.execPath, [bridge, "--socket", socket, "--target", target, "--port", String(port)], { stdio: "inherit" });
   bridgeProcess.once("exit", (code) => {
     if (!stopping && code !== 0) void cleanup(code || 1);
   });

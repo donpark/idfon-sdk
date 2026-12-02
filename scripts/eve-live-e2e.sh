@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+# The agent and its bridge share a fresh secret per run (no built-in default).
+export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 # M3 acceptance: an Eve agent publishes a file-backed live stream ticket;
 # the peer subscribes through the existing idfon live-media plane.
@@ -149,7 +151,7 @@ done
 node "$integration/managed.mjs" \
   --holder-command "$HOLDER" --key-file "$work/holder.key" \
   --socket "$HOLDER_SOCK" --blob-dir "$work/holder-blobs" \
-  --target "http://127.0.0.1:$eve_port" --secret m2-test-secret --port "$bridge_port" \
+  --target "http://127.0.0.1:$eve_port" --port "$bridge_port" \
   --allow "$A_PID" >"$work/holder.ticket" 2>"$work/bridge.log" &
 pids="$pids $!"
 for _ in $(seq 1 150); do

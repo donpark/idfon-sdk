@@ -15,7 +15,13 @@ import { appendCallRecord, callRecordPath } from "./src/observe/emitter.ts";
 import { forwardToWrap } from "./wrap-forward.mjs";
 
 const bridge = process.env.IDFON_BRIDGE_URL || "http://127.0.0.1:18766";
-const secret = process.env.IDFON_BRIDGE_SECRET || "m2-test-secret";
+const secret = process.env.IDFON_BRIDGE_SECRET;
+if (!secret) {
+  // Per instance, from the serve script; a known default would let any local
+  // process drive the bridge.
+  console.error("IDFON_BRIDGE_SECRET is not set");
+  process.exit(2);
+}
 const engine = process.env.IDFON_VOICE_ENGINE ? JSON.parse(process.env.IDFON_VOICE_ENGINE) : {};
 const RATE = 24_000;
 

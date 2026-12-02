@@ -12,7 +12,7 @@
 // Env:
 //   AGENCY_ROSTER        roster JSON (default agents/agency/roster.json)
 //   AGENCY_PORT          listen port (default 18777)
-//   AGENCY_SECRET        shared secret (default m2-test-secret)
+//   AGENCY_SECRET        shared secret (required; scripts/agency-serve.sh sets it)
 //   AGENCY_ALLOW_CALLERS comma-separated caller endpoint ids (empty = any)
 //   EVE_IDFON_VOICE         holder binary (default target/release/eve-idfon-voice)
 //   IDFON_HOME              holder home root (default ~/.idfon)
@@ -116,7 +116,11 @@ export function mintReplyTicket(peerId, options = {}) {
 function serve() {
   const rosterPath = resolve(repoRoot, process.env.AGENCY_ROSTER ?? "agents/agency/roster.json");
   const port = Number(process.env.AGENCY_PORT ?? 18777);
-  const secret = process.env.AGENCY_SECRET ?? "m2-test-secret";
+  const secret = process.env.AGENCY_SECRET;
+  if (!secret) {
+    console.error("AGENCY_SECRET is not set (scripts/agency-serve.sh sets it)");
+    process.exit(2);
+  }
   const bin = process.env.EVE_IDFON_VOICE ?? resolve(repoRoot, "target/release/eve-idfon-voice");
   const auditPath = resolve(repoRoot, process.env.AGENCY_AUDIT ?? "agents/agency/invites.ndjson");
   const allowed = new Set(

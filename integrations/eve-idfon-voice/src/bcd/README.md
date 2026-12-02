@@ -59,7 +59,7 @@ Reference values from the model card ("Results"):
 ## Running the shadow logger
 
 ```sh
-IDFON_BRIDGE_SECRET=<bridge --secret> node src/bcd/shadow.ts [bridge-url] [decision-log.jsonl]
+IDFON_BRIDGE_SECRET=<the bridge's secret> node src/bcd/shadow.ts [bridge-url] [decision-log.jsonl]
 # defaults: http://127.0.0.1:59861  ->  /tmp/bcd-shadow.jsonl
 ```
 
