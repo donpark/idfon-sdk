@@ -56,13 +56,13 @@ model-chosen value as attacker-chosen.
   per caller, side by side, keyed by the signed sender peer id (never a field
   in the text). Every contact who may call an agent can send `IDFON-LIVE/1`
   controls; a stop or caller text only reaches the sender's own call, and a
-  stop naming a ticket that call never had is ignored (`CallHandle`,
+  stop naming another call id is ignored (`CallHandle`,
   `stop_call` in `crates/idfon-voice-agent/src/lib.rs`). Before, the agent
   had one call slot: any contact could hang up someone else's call, put words
   into it, or end it by calling. Tests:
   `another_contact_cannot_stop_or_speak_into_the_call`,
   `calls_from_different_contacts_run_side_by_side`,
-  `the_caller_stops_the_call_but_not_with_a_stale_ticket`.
+  `the_caller_stops_the_call_but_not_with_a_stale_id`.
 - **Agent call media follows idfon-core's call invariants.** Every iroh
   endpoint an agent binds comes from `idfon_core::relay::endpoint_builder()`
   (hybrid post-quantum key exchange plus idfon's relay config): in

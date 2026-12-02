@@ -219,21 +219,66 @@ pub struct CallSession {
     publisher: tokio::task::JoinHandle<()>,
 }
 
-/// The return leg's start control: the holder's answer (`return=1`) naming
-/// its leg and audio profile, on top of what the backend reports in `answer`
-/// (the stream backend's on-demand `position`/`duration`, see
-/// `docs/live-radio.md`).
+/// The return leg's start control: the holder's answer (`return=1`) to call
+/// `call_id`, naming its leg and audio profile, on top of what the backend
+/// reports in `answer` (the stream backend's on-demand `position`/`duration`,
+/// see `docs/live-radio.md`).
 pub fn return_start(
+    call_id: &str,
     own_ticket: &str,
     profile: AudioProfile,
     mut answer: LiveControl,
 ) -> LiveControl {
     answer.action = LiveAction::Start;
+    answer.call_id = Some(call_id.to_owned());
     answer.ticket = Some(own_ticket.to_owned());
     answer.is_return = true;
     answer.audio_codec = Some(profile.codec.to_string());
     answer.audio_sample_rate = Some(profile.sample_rate);
     answer
+}
+
+/// Signs `control` as the holder and sends it to the caller, trying up to
+/// `tries` times a second apart.
+pub async fn send_control(
+    transport: &IrohTransport,
+    key: &IdentityKey,
+    holder_endpoint_id: &str,
+    caller_addr: &EndpointAddr,
+    caller_peer_id: &str,
+    control: &LiveControl,
+    tries: u32,
+) -> Result<()> {
+    let label = if control.is_return {
+        "return"
+    } else {
+        control.action.as_str()
+    };
+    let nonce = rand_suffix();
+    let envelope = idfon_core::sign_message(
+        key,
+        holder_endpoint_id.to_string(),
+        format!("eve_call_{label}_{nonce}"),
+        MessageContent::Text {
+            text: control.encode(),
+        },
+        format!("eve-call-{caller_peer_id}-{label}-{nonce}"),
+        None,
+    )
+    .with_context(|| format!("sign {label} control"))?;
+    for attempt in 1..=tries {
+        match transport.send(caller_addr, &envelope).await {
+            Ok(_) => return Ok(()),
+            Err(error) if attempt < tries => {
+                eprintln!("[live-media] {label} control send retry {attempt}: {error}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => {
+                return Err(anyhow!("{label} control never acknowledged: {error}"));
+            }
+        }
+    }
+    anyhow::bail!("{label} control not sent")
 }
 
 /// A call endpoint: idfon's relay selection (docs/relay-config.md, so a
@@ -271,14 +316,15 @@ fn publish_call(
 }
 
 impl CallSession {
-    /// Publish the return leg, sign the return-leg invite, and send it to the
-    /// caller. The `Live` handle is kept alive for the whole call (dropping it
+    /// Publish the return leg of call `call_id`, sign the return-leg invite,
+    /// and send it to the caller. The `Live` handle is kept alive for the whole call (dropping it
     /// early kills subscriber sessions). `answer` is the backend's part of the
     /// return start ([`return_start`]). Only `caller_media` (the endpoint behind the
     /// caller's own ticket, which subscribes from that same session) may
     /// subscribe to the return leg.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
+        call_id: &str,
         caller_addr: &EndpointAddr,
         caller_media: EndpointId,
         caller_peer_id: &str,
@@ -311,36 +357,22 @@ impl CallSession {
             .ticket(node.id(), &broadcast_name)
             .context("call ticket")?
             .to_string();
-        let call_id = rand_suffix();
-        let envelope = idfon_core::sign_message(
+        let answer = return_start(call_id, &own_ticket, profile, answer);
+        if let Err(error) = send_control(
+            transport,
             key,
-            holder_endpoint_id.to_string(),
-            format!("eve_call_return_{call_id}"),
-            MessageContent::Text {
-                text: return_start(&own_ticket, profile, answer).encode(),
-            },
-            format!("eve-call-{caller_peer_id}-return-{call_id}"),
-            None,
+            holder_endpoint_id,
+            caller_addr,
+            caller_peer_id,
+            &answer,
+            4,
         )
-        .context("sign return-leg invite")?;
-        let mut sent = false;
-        for attempt in 0..4 {
-            match transport.send(caller_addr, &envelope).await {
-                Ok(_) => {
-                    sent = true;
-                    break;
-                }
-                Err(error) => {
-                    eprintln!("[live-media] return-leg send retry {attempt}: {error}");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-        if !sent {
+        .await
+        {
             stop.store(true, Ordering::Relaxed);
             let _ = publisher.await;
             let _ = router.shutdown().await;
-            anyhow::bail!("return-leg invite never acknowledged");
+            return Err(error);
         }
         Ok(Self {
             stop,
@@ -809,17 +841,17 @@ mod tests {
             codec: AudioCodec::Pcm,
             sample_rate: 24_000,
         };
-        let plain = return_start("ilv1:t", profile, LiveControl::default()).encode();
+        let plain = return_start("c1", "ilv1:t", profile, LiveControl::default()).encode();
         assert_eq!(
             plain,
-            "IDFON-LIVE/1\naction=start\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\naudio_sample_rate=24000"
+            "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\naudio_sample_rate=24000"
         );
         let on_demand = LiveControl {
             position: Some(754.24),
             duration: Some(1800.0),
             ..LiveControl::default()
         };
-        let resumed = return_start("ilv1:t", profile, on_demand).encode();
+        let resumed = return_start("c1", "ilv1:t", profile, on_demand).encode();
         assert_eq!(resumed, format!("{plain}\nposition=754.2\nduration=1800.0"));
     }
 
