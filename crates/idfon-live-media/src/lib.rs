@@ -9,7 +9,7 @@
 //! the voice engines. It is the media plane only.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeSet, VecDeque},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
@@ -19,18 +19,18 @@ use std::{
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
-use idfon_core::IdentityKey;
 use idfon_core::transport::{IrohTransport, MessageTransport};
+use idfon_core::IdentityKey;
 use idfon_protocol::MessageContent;
 use iroh::protocol::Router;
-use iroh::EndpointAddr;
+use iroh::{EndpointAddr, EndpointId};
 use iroh_live::layout::LiveLayout;
 use iroh_live::media::{AudioFormat, AudioSource, LocalBroadcast, SubscriptionExt as _};
-use iroh_live::{EndpointConfig, Node, NodeConfig};
-use moq_audio::{encode::Codec as AudioCodec, Format, Frame as AudioFrame};
 /// The broadcast ticket an `IDFON-LIVE/1` invite carries (`ilv1:...`, a peer
 /// plus its broadcast path). Kept under the old name for callers.
 pub use iroh_live::BroadcastTicket as LiveTicket;
+use iroh_live::{Node, NodeConfig};
+use moq_audio::{encode::Codec as AudioCodec, Format, Frame as AudioFrame};
 use tokio::sync::mpsc;
 
 /// 20 ms of 24 kHz mono PCM — the call plane's frame.
@@ -195,7 +195,11 @@ impl AudioQueue {
         let Ok(mut samples) = self.samples.lock() else {
             return;
         };
-        let mut trailing = self.trailing_byte.lock().map(|mut t| t.take()).unwrap_or(None);
+        let mut trailing = self
+            .trailing_byte
+            .lock()
+            .map(|mut t| t.take())
+            .unwrap_or(None);
         let mut offset = 0;
         if let Some(previous) = trailing.take() {
             if let Some(&first) = bytes.first() {
@@ -243,13 +247,19 @@ impl AudioQueue {
 
     /// Whether the return-leg queue has drained (playback finished).
     pub fn is_empty(&self) -> bool {
-        self.samples.lock().map(|samples| samples.is_empty()).unwrap_or(true)
+        self.samples
+            .lock()
+            .map(|samples| samples.is_empty())
+            .unwrap_or(true)
     }
 
     /// Samples waiting for the encoder; a source tops up against this rather
     /// than a wall clock, so it cannot drift from the publisher's cadence.
     pub fn queued_samples(&self) -> usize {
-        self.samples.lock().map(|samples| samples.len()).unwrap_or(0)
+        self.samples
+            .lock()
+            .map(|samples| samples.len())
+            .unwrap_or(0)
     }
 
     /// Take the next `output.len()` samples, zero-padding a shortfall (the
@@ -285,7 +295,11 @@ pub struct CallSession {
 /// The return leg's start control: the holder's answer, flagged `return=1`.
 /// `extra` appends backend-specific `key=value` lines (the stream backend's
 /// on-demand `position=`/`duration=`, see `docs/live-radio.md`).
-pub fn return_start_text(own_ticket: &str, profile: AudioProfile, extra: &[(&str, String)]) -> String {
+pub fn return_start_text(
+    own_ticket: &str,
+    profile: AudioProfile,
+    extra: &[(&str, String)],
+) -> String {
     let mut text = format!(
         "IDFON-LIVE/1\naction=start\nticket={own_ticket}\nreturn=1\naudio_codec={}\naudio_sample_rate={}",
         profile.codec, profile.sample_rate
@@ -296,14 +310,51 @@ pub fn return_start_text(own_ticket: &str, profile: AudioProfile, extra: &[(&str
     text
 }
 
+/// A call endpoint: idfon's relay selection (docs/relay-config.md, so a
+/// relay-only or self-hosted setup holds) and hybrid post-quantum key
+/// exchange, both from `idfon_core::relay::endpoint_builder` (an idfon-core
+/// security invariant), with iroh-live's media congestion control. Never
+/// iroh-live's `EndpointConfig`: its preset picks `ring`, which is X25519 only.
+pub async fn bind_call_endpoint() -> Result<iroh::Endpoint> {
+    idfon_core::relay::endpoint_builder()
+        .transport_config(iroh_live::Congestion::default().transport_config())
+        .bind()
+        .await
+        .context("call endpoint")
+}
+
+/// Publishes a call broadcast that only `members` may subscribe to, under
+/// `prefix` plus a random suffix; returns the name. `LiveLayout::publish`
+/// would offer it to every peer the layout admits (idfon-core security
+/// invariant: call media is visible to call members only).
+fn publish_call(
+    node: &Node,
+    layout: &LiveLayout,
+    prefix: &str,
+    members: BTreeSet<EndpointId>,
+) -> Result<(String, LocalBroadcast)> {
+    let name = format!("{prefix}-{:016x}", rand::random::<u64>());
+    let (_publication, broadcast) = node
+        .publish_with(
+            layout.path(node.id(), &name)?,
+            iroh_live::Audience::Peers(n0_watcher::Watchable::new(members)),
+            |producer| LocalBroadcast::try_from(producer.clone()),
+        )
+        .context("publish call broadcast")?;
+    Ok((name, broadcast))
+}
+
 impl CallSession {
     /// Publish the return leg, sign the return-leg invite, and send it to the
     /// caller. The `Live` handle is kept alive for the whole call (dropping it
     /// early kills subscriber sessions). `extra` lines ride the return start
-    /// ([`return_start_text`]).
+    /// ([`return_start_text`]). Only `caller_media` (the endpoint behind the
+    /// caller's own ticket, which subscribes from that same session) may
+    /// subscribe to the return leg.
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
         caller_addr: &EndpointAddr,
+        caller_media: EndpointId,
         caller_peer_id: &str,
         holder_endpoint_id: &str,
         transport: &IrohTransport,
@@ -312,17 +363,16 @@ impl CallSession {
         broadcast_name: &str,
         extra: &[(&str, String)],
     ) -> Result<Self> {
-        let endpoint = EndpointConfig::from_env()
-            .context("live endpoint config")?
-            .bind()
-            .await
-            .context("live endpoint")?;
+        let endpoint = bind_call_endpoint().await?;
         let layout = LiveLayout::default();
         let node = Node::new(endpoint.clone(), layout.config());
         let router = node.mount(Router::builder(endpoint)).spawn();
-        let broadcast: LocalBroadcast = layout
-            .publish(&node, broadcast_name)
-            .context("publish call broadcast")?;
+        let (broadcast_name, broadcast) = publish_call(
+            &node,
+            &layout,
+            broadcast_name,
+            BTreeSet::from([caller_media]),
+        )?;
         let audio = AudioQueue::new();
         let stop = Arc::new(AtomicBool::new(false));
         let publisher = tokio::spawn(publish_audio(
@@ -332,7 +382,7 @@ impl CallSession {
             profile,
         ));
         let own_ticket = layout
-            .ticket(node.id(), broadcast_name)
+            .ticket(node.id(), &broadcast_name)
             .context("call ticket")?
             .to_string();
         let call_id = rand_suffix();
@@ -400,9 +450,7 @@ pub async fn subscribe_caller(
         }
         // Relay selection at bind time (docs/relay-config.md), like every
         // other endpoint — the caller may be relay-only behind enterprise NAT.
-        let endpoint = idfon_core::relay::endpoint_builder()
-            .transport_config(iroh_live::Congestion::default().transport_config())
-            .bind()
+        let endpoint = bind_call_endpoint()
             .await
             .context("caller subscribe endpoint")?;
         // A viewer only dials: no router, no layout.
@@ -443,7 +491,8 @@ pub async fn subscribe_caller(
         .or_else(|| catalog.audio.ranked().next())
         .ok_or_else(|| anyhow!("caller broadcast has no audio track"))?;
     let (name, config) = (name.clone(), config.clone());
-    let actual_profile = parse_audio_profile(Some(&config.codec.to_string()), Some(config.sample_rate))?;
+    let actual_profile =
+        parse_audio_profile(Some(&config.codec.to_string()), Some(config.sample_rate))?;
     anyhow::ensure!(
         actual_profile == expected_profile,
         "caller invite requested {expected_profile:?}, but media catalog advertises {actual_profile:?}"
@@ -571,15 +620,17 @@ impl CallerPacer {
             if media_silence > MAX_INPUT_BUFFER as u64 {
                 self.dropped_samples += media_silence - MAX_INPUT_BUFFER as u64;
             }
-            self.input.extend(
-                std::iter::repeat_n(0i16, media_silence.min(MAX_INPUT_BUFFER as u64) as usize),
-            );
+            self.input.extend(std::iter::repeat_n(
+                0i16,
+                media_silence.min(MAX_INPUT_BUFFER as u64) as usize,
+            ));
         }
         let cursor_after_gap = self.sent_samples + self.dropped_samples + self.input.len() as u64;
         let late_samples = cursor_after_gap
             .saturating_sub(target)
             .min(data.len() as u64);
-        self.input.extend(data.iter().skip(late_samples as usize).copied());
+        self.input
+            .extend(data.iter().skip(late_samples as usize).copied());
         while self.input.len() > MAX_INPUT_BUFFER {
             self.input.pop_front();
             self.dropped_samples += 1;
@@ -680,11 +731,115 @@ pub fn rand_suffix() -> String {
 mod tests {
     use super::*;
 
+    /// A peer's address over loopback, so the tests need no relay or network.
+    fn loopback(endpoint: &iroh::Endpoint) -> EndpointAddr {
+        let port = endpoint.bound_sockets()[0].port();
+        EndpointAddr::new(endpoint.id()).with_ip_addr((std::net::Ipv4Addr::LOCALHOST, port).into())
+    }
+
+    /// idfon-core security invariant: every endpoint negotiates hybrid
+    /// post-quantum key exchange. iroh-live's `EndpointConfig` (the agent's
+    /// call endpoint until 2026-12-01) picks `ring`, which is X25519 only.
+    #[tokio::test]
+    async fn call_endpoints_negotiate_hybrid_post_quantum() {
+        const ALPN: &[u8] = b"idfon-test/pq/0";
+        let server = bind_call_endpoint().await.expect("server");
+        server.set_alpns(vec![ALPN.to_vec()]);
+        let client = bind_call_endpoint().await.expect("client");
+        let accept = async {
+            server
+                .accept()
+                .await
+                .expect("incoming")
+                .await
+                .expect("accepted")
+        };
+        let (dialed, accepted) = tokio::join!(client.connect(loopback(&server), ALPN), accept);
+        let group = |conn: &iroh::endpoint::Connection| {
+            conn.handshake_data()?
+                .downcast::<noq_proto::crypto::rustls::HandshakeData>()
+                .ok()?
+                .negotiated_key_exchange_group
+        };
+        let hybrid = Some(rustls::NamedGroup::X25519MLKEM768);
+        assert_eq!(
+            group(&dialed.expect("connected")),
+            hybrid,
+            "the caller side is hybrid"
+        );
+        assert_eq!(group(&accepted), hybrid, "the agent side is hybrid");
+    }
+
+    /// idfon-core security invariant: call media is visible to call members
+    /// only. The layout grants every peer, so the agent's return leg must name
+    /// its audience: the caller's media endpoint, and nobody else.
+    #[tokio::test]
+    async fn only_the_caller_can_subscribe_to_the_agent_call() {
+        let agent = bind_call_endpoint().await.expect("agent");
+        let layout = LiveLayout::default();
+        let node = Node::new(agent.clone(), layout.config());
+        let _router = node.mount(Router::builder(agent.clone())).spawn();
+        let listener = || async {
+            let endpoint = bind_call_endpoint().await.expect("listener");
+            Node::new(endpoint.clone(), LiveLayout::default().config())
+        };
+        let (caller, stranger) = (listener().await, listener().await);
+        let (name, broadcast) =
+            publish_call(&node, &layout, "voice", BTreeSet::from([caller.id()])).expect("publish");
+        assert!(
+            name.starts_with("voice-") && name.len() == "voice-".len() + 16,
+            "random name: {name}"
+        );
+        let other = publish_call(&node, &layout, "voice", BTreeSet::new())
+            .expect("publish")
+            .0;
+        assert_ne!(name, other, "every call gets its own name");
+        let audio = AudioQueue::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let publisher = tokio::spawn(publish_audio(
+            broadcast,
+            audio,
+            Arc::clone(&stop),
+            AudioProfile::default(),
+        ));
+        let path = layout.path(node.id(), &name).expect("path");
+        let addr = loopback(&agent);
+        let subscribe = |listener: Node, wait: u64| {
+            let (path, addr) = (path.clone(), addr.clone());
+            async move {
+                let _session = listener
+                    .connect(addr.clone())
+                    .await
+                    .expect("dial the agent");
+                tokio::time::timeout(
+                    Duration::from_secs(wait),
+                    listener.subscribe(path, iroh_live::Reach::Direct(addr.id)),
+                )
+                .await
+            }
+        };
+        assert!(
+            subscribe(stranger, 3).await.is_err(),
+            "a peer outside the call must not see the return leg"
+        );
+        subscribe(caller, 15)
+            .await
+            .expect("the caller sees the return leg")
+            .expect("subscribe");
+        stop.store(true, Ordering::Relaxed);
+        let _ = publisher.await;
+    }
+
     #[test]
     fn profile_parsing_legacy_and_pcm() {
-        assert_eq!(parse_audio_profile(None, None).unwrap(), AudioProfile::default());
         assert_eq!(
-            parse_audio_profile(Some("pcm"), Some(24_000)).unwrap().codec,
+            parse_audio_profile(None, None).unwrap(),
+            AudioProfile::default()
+        );
+        assert_eq!(
+            parse_audio_profile(Some("pcm"), Some(24_000))
+                .unwrap()
+                .codec,
             AudioCodec::Pcm
         );
         assert!(parse_audio_profile(Some("pcm"), Some(48_000)).is_err());
@@ -692,8 +847,10 @@ mod tests {
 
     #[test]
     fn invite_parses_fields() {
-        let opus = parse_invite("IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=opus\naudio_sample_rate=24000")
-            .expect("opus 24k invite");
+        let opus = parse_invite(
+            "IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=opus\naudio_sample_rate=24000",
+        )
+        .expect("opus 24k invite");
         assert_eq!(opus.audio_codec.as_deref(), Some("opus"));
         assert_eq!(opus.audio_sample_rate, Some(24_000));
         assert_eq!(
@@ -703,7 +860,8 @@ mod tests {
                 sample_rate: 24_000,
             }
         );
-        let text = "IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=pcm\naudio_sample_rate=24000";
+        let text =
+            "IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=pcm\naudio_sample_rate=24000";
         let invite = parse_invite(text).unwrap();
         assert!(invite.is_start);
         assert_eq!(invite.audio_codec.as_deref(), Some("pcm"));
@@ -735,7 +893,8 @@ mod tests {
 
     #[test]
     fn invite_parses_voice_selection() {
-        let text = "IDFON-LIVE/1\naction=start\nticket=abc\nstt=deepgram:nova-3\ntts=elevenlabs:turbo";
+        let text =
+            "IDFON-LIVE/1\naction=start\nticket=abc\nstt=deepgram:nova-3\ntts=elevenlabs:turbo";
         let invite = parse_invite(text).unwrap();
         assert_eq!(invite.stt.as_deref(), Some("deepgram:nova-3"));
         assert_eq!(invite.tts.as_deref(), Some("elevenlabs:turbo"));
@@ -751,10 +910,23 @@ mod tests {
         let encoded = BASE64.encode("Client cascade: STT=Apple Built-in");
         let text = format!("IDFON-LIVE/1\naction=start\nticket=abc\ncontext_b64={encoded}");
         let invite = parse_invite(&text).unwrap();
-        assert_eq!(invite.context.as_deref(), Some("Client cascade: STT=Apple Built-in"));
+        assert_eq!(
+            invite.context.as_deref(),
+            Some("Client cascade: STT=Apple Built-in")
+        );
         // Absent and non-UTF8/empty values leave it unset rather than failing.
-        assert_eq!(parse_invite("IDFON-LIVE/1\naction=start\nticket=abc").unwrap().context, None);
-        assert_eq!(parse_invite("IDFON-LIVE/1\naction=start\nticket=abc\ncontext_b64=").unwrap().context, None);
+        assert_eq!(
+            parse_invite("IDFON-LIVE/1\naction=start\nticket=abc")
+                .unwrap()
+                .context,
+            None
+        );
+        assert_eq!(
+            parse_invite("IDFON-LIVE/1\naction=start\nticket=abc\ncontext_b64=")
+                .unwrap()
+                .context,
+            None
+        );
     }
 
     #[test]

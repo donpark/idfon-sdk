@@ -20,17 +20,17 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use idfon_core::IdentityKey;
 use eve_idfon::{
     live::{LiveCallContext, LiveCallFuture, LiveCallHandler, AUDIO_PUBLISH},
     records, IpcFrame, ReplyTarget, Targets,
 };
 use idfon_core::transport::{IrohTransport, MessageTransport};
-use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent};
+use idfon_core::IdentityKey;
 use idfon_live_media::{
     parse_audio_profile, parse_invite, rand_suffix, subscribe_caller, AudioProfile, AudioQueue,
     CallSession, LiveTicket,
 };
+use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent};
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -148,7 +148,11 @@ pub async fn send_call_transcript(
             return;
         }
     };
-    if let Err(error) = platform.transport.send(&platform.caller_addr, &envelope).await {
+    if let Err(error) = platform
+        .transport
+        .send(&platform.caller_addr, &envelope)
+        .await
+    {
         tracing::warn!(target: "idfon.voice", error = %error, "call transcript send failed");
     }
 }
@@ -295,9 +299,9 @@ impl VoiceAgentConfig {
     pub fn from_params(params: &Value) -> Self {
         // Hybrid ownership comes from the signed `voice_route` block; absent,
         // the holder does both halves (the original server-cascade).
-        let route = params
-            .get("voice_route")
-            .and_then(|value| serde_json::from_value::<idfon_protocol::VoiceRoute>(value.clone()).ok());
+        let route = params.get("voice_route").and_then(|value| {
+            serde_json::from_value::<idfon_protocol::VoiceRoute>(value.clone()).ok()
+        });
         let (stt_server, tts_server) = match route {
             Some(route) => (
                 route.stt_side() == idfon_protocol::VoiceHalf::Server,
@@ -458,7 +462,10 @@ fn apply_voice_selection(
     for (kind, id) in [("stt", stt), ("tts", tts)] {
         let Some(id) = id else { continue };
         let Some(option) = option(id) else { continue };
-        let side = option.get("side").and_then(Value::as_str).unwrap_or("server");
+        let side = option
+            .get("side")
+            .and_then(Value::as_str)
+            .unwrap_or("server");
         route.insert(kind.into(), Value::from(side));
         if side == "server" {
             let engine = option_engine(params, kind, id);
@@ -657,6 +664,7 @@ async fn handle_call(
     let mut tickets = replace_call(calls(), &ctx.sender_peer_id);
     let session = CallSession::start(
         &caller_addr,
+        ticket.peer(),
         &ctx.sender_peer_id,
         &ctx.holder_endpoint_id,
         &ctx.transport,
@@ -676,7 +684,10 @@ async fn handle_call(
     // caller runs it on-device and sends text over a live control, so we keep
     // an idle channel (with its sender alive) instead of subscribing.
     let (caller, caller_keepalive) = if config.stt_server {
-        (subscribe_caller(ticket, profile, Arc::clone(&stop)).await?, None)
+        (
+            subscribe_caller(ticket, profile, Arc::clone(&stop)).await?,
+            None,
+        )
     } else {
         let (tx, rx) = mpsc::channel(1);
         (rx, Some(tx))
@@ -819,7 +830,10 @@ fn caller_text_sender(calls: &Calls, peer: &str) -> Option<mpsc::UnboundedSender
 /// unless a newer call from the same caller already took it.
 fn clear_if_current(calls: &Calls, peer: &str, stop: &Arc<AtomicBool>) {
     let mut calls = calls.lock().expect("calls mutex poisoned");
-    if calls.get(peer).is_some_and(|call| Arc::ptr_eq(&call.stop, stop)) {
+    if calls
+        .get(peer)
+        .is_some_and(|call| Arc::ptr_eq(&call.stop, stop))
+    {
         calls.remove(peer);
     }
 }
@@ -901,13 +915,18 @@ mod tests {
             "IDFON-SPEAK/1\n{\"text\": \"Hi there.\", \"voice\": \"Aiden\"}",
             "Preamble.\nIDFON-SPEAK/1\n{\"text\": \"Spoken form.\"}\nIDFON-ARTIFACT/1\n{}",
         ] {
-            assert_eq!(speak_text_partial(reply), speak_text(reply), "partial == full on {reply:?}");
+            assert_eq!(
+                speak_text_partial(reply),
+                speak_text(reply),
+                "partial == full on {reply:?}"
+            );
         }
     }
 
     #[test]
     fn speak_text_prefers_the_speak_envelope() {
-        let reply = "Here you go.\nIDFON-SPEAK/1\n{\"text\":\"All set.\"}\nIDFON-ARTIFACT/1\n{\"a\":1}";
+        let reply =
+            "Here you go.\nIDFON-SPEAK/1\n{\"text\":\"All set.\"}\nIDFON-ARTIFACT/1\n{\"a\":1}";
         assert_eq!(speak_text(reply), "All set.");
         // No speak envelope: fall back to the stripped reply.
         assert_eq!(speak_text("Just text."), "Just text.");
@@ -928,11 +947,15 @@ mod tests {
             bits += 8;
             while bits >= 5 {
                 bits -= 5;
-                base32.push(b"abcdefghijklmnopqrstuvwxyz234567"[((acc >> bits) & 31) as usize] as char);
+                base32.push(
+                    b"abcdefghijklmnopqrstuvwxyz234567"[((acc >> bits) & 31) as usize] as char,
+                );
             }
         }
         if bits > 0 {
-            base32.push(b"abcdefghijklmnopqrstuvwxyz234567"[((acc << (5 - bits)) & 31) as usize] as char);
+            base32.push(
+                b"abcdefghijklmnopqrstuvwxyz234567"[((acc << (5 - bits)) & 31) as usize] as char,
+            );
         }
         format!("ilv1:{base32}/{name}").parse().expect("ticket")
     }
@@ -955,7 +978,11 @@ mod tests {
         let (alice, alice_stop, _alice_rx) = handle(&["a1"]);
         let (bob, bob_stop, _bob_rx) = handle(&["b1"]);
         assert_eq!(insert_call(&calls, "alice", alice), 1);
-        assert_eq!(insert_call(&calls, "bob", bob), 2, "Bob's call does not end Alice's");
+        assert_eq!(
+            insert_call(&calls, "bob", bob),
+            2,
+            "Bob's call does not end Alice's"
+        );
         assert!(!alice_stop.load(Ordering::Relaxed));
         // Bob's newer start replaces only his own call.
         assert_eq!(replace_call(&calls, "bob"), vec![ticket("b1")]);
@@ -976,7 +1003,10 @@ mod tests {
         // Bob's caller text never reaches it.
         assert!(caller_text_sender(&calls, "bob").is_none());
         // Alice's does.
-        caller_text_sender(&calls, "alice").expect("caller sink").send("hi".into()).unwrap();
+        caller_text_sender(&calls, "alice")
+            .expect("caller sink")
+            .send("hi".into())
+            .unwrap();
         assert_eq!(text_rx.try_recv().ok().as_deref(), Some("hi"));
     }
 
@@ -1007,7 +1037,14 @@ mod tests {
         let mut tickets = replace_call(&calls, "alice");
         tickets.push(ticket("a1-republished"));
         let (republished, stop, _rx) = handle(&[]);
-        insert_call(&calls, "alice", CallHandle { tickets, ..republished });
+        insert_call(
+            &calls,
+            "alice",
+            CallHandle {
+                tickets,
+                ..republished
+            },
+        );
         // The app's stop keeps naming the call's first ticket.
         assert!(stop_call(&calls, "alice", Some(&ticket("a1"))));
         assert!(stop.load(Ordering::Relaxed));
@@ -1019,7 +1056,10 @@ mod tests {
         let (alice, stop, _rx) = handle(&["a1"]);
         insert_call(&calls, "alice", alice);
         clear_if_current(&calls, "alice", &Arc::new(AtomicBool::new(false)));
-        assert!(calls.lock().unwrap().contains_key("alice"), "a replaced call's end leaves the newer entry");
+        assert!(
+            calls.lock().unwrap().contains_key("alice"),
+            "a replaced call's end leaves the newer entry"
+        );
         clear_if_current(&calls, "bob", &stop);
         assert!(calls.lock().unwrap().contains_key("alice"));
         clear_if_current(&calls, "alice", &stop);
@@ -1066,7 +1106,10 @@ mod tests {
             ]
         });
         // No selection: unchanged.
-        assert_eq!(apply_voice_selection(&params, None, None, None, None), params);
+        assert_eq!(
+            apply_voice_selection(&params, None, None, None, None),
+            params
+        );
         // The explicit STT option overrides that half; the other keeps default.
         let chosen = apply_voice_selection(&params, Some("groq:whisper"), None, None, None);
         assert_eq!(chosen["engine"]["stt"]["provider"], "openai-compatible");
@@ -1079,11 +1122,15 @@ mod tests {
         assert_eq!(duplex["voice_route"]["mode"], "native-duplex");
         // A per-call client-side override makes that half caller-owned (hybrid),
         // even though the selected catalog option is a server one.
-        let hybrid = apply_voice_selection(&params, Some("groq:whisper"), None, Some("client"), None);
+        let hybrid =
+            apply_voice_selection(&params, Some("groq:whisper"), None, Some("client"), None);
         assert_eq!(hybrid["voice_route"]["stt"], "client");
         // The unselected TTS half is absent, so it keeps the mode's server default.
         assert!(hybrid["voice_route"].get("tts").is_none());
         // An unknown id falls back to the config defaults.
-        assert_eq!(apply_voice_selection(&params, Some("nope"), None, None, None), params);
+        assert_eq!(
+            apply_voice_selection(&params, Some("nope"), None, None, None),
+            params
+        );
     }
 }

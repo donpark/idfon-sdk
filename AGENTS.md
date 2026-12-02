@@ -63,6 +63,15 @@ model-chosen value as attacker-chosen.
   `another_contact_cannot_stop_or_speak_into_the_call`,
   `calls_from_different_contacts_run_side_by_side`,
   `the_caller_stops_the_call_but_not_with_a_stale_ticket`.
+- **Agent call media follows idfon-core's call invariants.** Every iroh
+  endpoint an agent binds comes from `idfon_core::relay::endpoint_builder()`
+  (hybrid post-quantum key exchange plus idfon's relay config): in
+  idfon-live-media that is `bind_call_endpoint()`, never iroh-live's
+  `EndpointConfig`, whose preset picks `ring` (X25519 only). The return leg is
+  published with `publish_call()`: `Audience::Peers` holding the caller's media
+  endpoint, under a random name; never `LiveLayout::publish`, which offers it
+  to every peer. Tests: `call_endpoints_negotiate_hybrid_post_quantum`,
+  `only_the_caller_can_subscribe_to_the_agent_call`.
 - **Keys and secrets.** Generate keys and secrets with `openssl rand` under
   `umask 077` and keep the files 0600; never `$RANDOM` (eleven holder keys
   made that way were brute-forceable). Pass secrets by environment or file,
