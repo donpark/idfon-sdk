@@ -36,9 +36,9 @@ mod ux;
 use idfon_client::{Client, ClientError};
 use idfon_protocol::{
     encode_json,
-    vcf::{contact_ticket_vcard, vcard_contact_tickets},
+    vcf::vcard_contact_tickets,
     rpc::{self, Method},
-    ApiError, ContactTicket, DeliveryMode, DeliveryPolicy, ErrorCode, Request, Response,
+    ApiError, DeliveryMode, DeliveryPolicy, ErrorCode, Request, Response,
     ResponseBody,
 };
 use serde_json::{json, Value};
@@ -480,6 +480,11 @@ enum ContactCmd {
         /// Export the saved peer REF's card instead of this identity's own
         #[arg(long)]
         peer: Option<String>,
+        /// Keep this device's IP addresses in its own card (for someone in
+        /// front of you, or LAN tests); otherwise cards may carry the relay
+        /// URL only
+        #[arg(long)]
+        direct: bool,
         /// Write to FILE instead of stdout
         #[arg(long)]
         out: Option<String>,
@@ -1208,8 +1213,8 @@ fn run(cli: Cli) -> io::Result<()> {
             println!("daemon stopped");
             Ok(())
         }
-        Command::Contact(ContactCmd::Export { peer, out }) => {
-            cmd_contact_export(socket, identity, peer.as_deref(), out.as_deref(), json)
+        Command::Contact(ContactCmd::Export { peer, direct, out }) => {
+            cmd_contact_export(socket, identity, peer.as_deref(), direct, out.as_deref(), json)
         }
         Command::Contact(ContactCmd::Import { file }) => {
             cmd_contact_import(socket, identity, file.as_deref(), json)
@@ -2152,41 +2157,23 @@ fn run(cli: Cli) -> io::Result<()> {
     }
 }
 
-/// Exports a vCard 3.0 card: this identity's own ticket (`contact.ticket`),
-/// or the saved peer REF's primary pair from `peers`, wrapped in `X-IDFON-TICKET`.
+/// Exports a vCard 3.0 card (`contact.export`): this identity's own, or the
+/// saved peer REF's. The daemon decides what the card's address carries
+/// (relay URL only in `relay-gate` builds; `direct` keeps our IPs).
 fn cmd_contact_export(
     socket: &str,
     identity: Option<&str>,
     peer_ref: Option<&str>,
+    direct: bool,
     out: Option<&str>,
     json: bool,
 ) -> io::Result<()> {
-    let ticket = match peer_ref {
-        None => {
-            let result = ux::ok_result(call(socket, &rpc::ContactTicket {}, identity, false)?)?;
-            serde_json::from_value(result).map_err(io::Error::other)?
-        }
-        Some(reference) => {
-            let peer = ux::resolve_peer(socket, identity, reference)?;
-            let (Some(endpoint_id), Some(endpoint_addr)) =
-                (peer.endpoint_id.clone(), peer.endpoint_addr.clone())
-            else {
-                return Err(io::Error::other("peer has no endpoint address"));
-            };
-            ContactTicket {
-                version: 1,
-                account_id: peer.id,
-                endpoint_id,
-                endpoint_addr,
-                label: Some(peer.name),
-                device_class: None,
-                capabilities: vec![],
-                // Their "Ask Before Sharing" preference travels with the card.
-                share: peer.share.clone(),
-            }
-        }
-    };
-    let vcard = contact_ticket_vcard(&ticket);
+    let method = rpc::ContactExport { peer: peer_ref.map(str::to_owned), direct };
+    let result = ux::ok_result(call(socket, &method, identity, false)?)?;
+    let vcard = result["vcard"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("contact.export returned no vcard"))?
+        .to_owned();
     if let Some(path) = out {
         std::fs::write(path, &vcard).map_err(|error| cannot("write", path, error))?;
     }
