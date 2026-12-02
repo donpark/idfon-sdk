@@ -10,8 +10,9 @@
 //!   replies, blobs, sends, cards, live publishing, the caller-audio SSE
 //!   stream. Every route but `/health` needs `x-idfon-channel-secret`.
 //!
-//! Frames stay [`IpcFrame`] values on the holder's two channels, as they were
-//! on the Unix socket; nothing is serialized in between. Log lines keep the
+//! Frames stay [`IpcFrame`] values on the holder's two channels; nothing is
+//! serialized in between. The chat backend (`chat.rs`) takes the same two
+//! channels in its place. Log lines keep the
 //! old bridge's messages under target `idfon.bridge` (scripts grep them).
 
 use std::{

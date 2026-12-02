@@ -141,10 +141,15 @@ agent). `label=call` is the app; the greet bench below emits its own labels.
 ### Greet floor — `node agents/bench/lib/bench.ts greet`
 
 The model-free floor of `greet_ms`: N greet-style text round trips through a
-real `eve-idfon` holder with an instant-reply fixture agent (the
-`scripts/eve-holder-e2e.sh` shape, driven from TS). Measures two message
-transports (invite + reply), holder ingest, and the agent-IPC hop — never
-model time. The first exchange is its own `greet-floor-cold` sample: a send
+real `eve-idfon` holder whose chat backend (`serve --chat-model`) calls an
+instant-reply mock model (the `scripts/eve-holder-e2e.sh` shape, driven from
+TS). Measures two message transports (invite + reply), holder ingest and its
+turn journal, and the backend hop (a synced history write and one loopback
+HTTP call) — never model time. The committed baseline (warm p50 13 ms,
+2026-11-03) predates the turn journal (hosting step 2) and the chat backend
+(step 3b); a run on 2026-12-02 measured a warm p50 of 29 ms, so re-seed the
+baseline before comparing against it. The first exchange is its own
+`greet-floor-cold` sample: a send
 racing the endpoint's first pkarr publish fails and DNS-negative-caches the
 peer's endpoints, poisoning fast retries (see §1's `first` column: 110 ms–1.6 s
 cold vs 10–230 ms warm on one host, and relay-only can exceed the 30 s

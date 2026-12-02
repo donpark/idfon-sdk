@@ -13,11 +13,14 @@
 //!   conversation; no text), so a reply Eve sends after a restart (a recovered
 //!   run) still reaches its peer. JSON lines, `turn` and `forget`; rewritten
 //!   at open and when it has grown well past what it holds.
+//!
+//! Both are the holder's alone: `turns-open/` is 0700 and every file 0600.
 
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{File, OpenOptions},
+    fs::{File, OpenOptions, Permissions},
     io::{BufRead, BufReader, Write},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -98,7 +101,13 @@ impl Journal {
             .with_context(|| format!("create holder home {}", home.display()))?;
         let log_path = home.join("turns.jsonl");
         let open_dir = home.join("turns-open");
-        std::fs::create_dir_all(&open_dir)
+        // Open turns hold message text: owner only, also for a directory an
+        // older holder made with default modes.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&open_dir)
+            .and_then(|()| std::fs::set_permissions(&open_dir, Permissions::from_mode(0o700)))
             .with_context(|| format!("create {}", open_dir.display()))?;
 
         let mut order = VecDeque::new();
@@ -160,8 +169,23 @@ impl Journal {
         OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(path)
             .with_context(|| format!("open turn journal {}", path.display()))
+    }
+
+    /// A fresh owner-only file at `path` (a temp file left by a crash is
+    /// truncated and its mode reset).
+    fn create_private(path: &Path) -> Result<File> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("create {}", path.display()))?;
+        file.set_permissions(Permissions::from_mode(0o600))?;
+        Ok(file)
     }
 
     /// The open-turn file for `key`: named by hash, since the key carries a
@@ -175,8 +199,7 @@ impl Journal {
     fn rewrite(&mut self) -> Result<()> {
         let temp = self.log_path.with_extension("jsonl.tmp");
         {
-            let mut out =
-                File::create(&temp).with_context(|| format!("create {}", temp.display()))?;
+            let mut out = Self::create_private(&temp)?;
             for key in &self.order {
                 let entry = Entry::Turn {
                     key: key.clone(),
@@ -211,8 +234,7 @@ impl Journal {
         let path = self.open_file(key);
         let temp = path.with_extension("tmp");
         {
-            let mut out =
-                File::create(&temp).with_context(|| format!("create {}", temp.display()))?;
+            let mut out = Self::create_private(&temp)?;
             out.write_all(&serde_json::to_vec(&OpenTurn {
                 key: key.to_owned(),
                 frame: frame.clone(),
@@ -421,6 +443,24 @@ mod tests {
         let targets: Vec<_> = journal.targets().map(|(key, _)| key.clone()).collect();
         assert_eq!(targets, vec!["old-open".to_string()]);
         assert_eq!(keys(&journal.due(Instant::now())), vec!["old-open".to_string()]);
+    }
+
+    #[test]
+    fn journal_files_are_owner_only() {
+        let home = temp_home("modes");
+        std::fs::create_dir_all(home.join("turns-open")).unwrap();
+        std::fs::set_permissions(home.join("turns-open"), Permissions::from_mode(0o755)).unwrap();
+        let mut journal = Journal::open(&home).unwrap();
+        journal.record_turn("a", target("p"), turn("a")).unwrap();
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&home.join("turns-open")), 0o700);
+        assert_eq!(mode(&home.join("turns.jsonl")), 0o600);
+        let open: Vec<PathBuf> = std::fs::read_dir(home.join("turns-open"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(open.len(), 1);
+        assert_eq!(mode(&open[0]), 0o600);
     }
 
     #[test]

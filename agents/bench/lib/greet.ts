@@ -1,24 +1,24 @@
 // Greet-floor bench (docs/benchmarks.md §2): the model-free floor of a voice
 // call's "time to answer" — N text round trips through a real eve-idfon holder
-// with a deterministic instant-reply fixture agent. Measures exactly what the
-// greeting turn pays before the model: two message transports (invite + reply),
-// holder ingest, and the agent-IPC hop. The cold first exchange is its own
-// sample: it races the endpoint's initial pkarr publish, the suspected source
-// of intermittent multi-second (worst case ~30 s) answer tails.
+// whose chat backend (serve --chat-model) calls an instant-reply mock model.
+// Measures exactly what the greeting turn pays before the model: two message
+// transports (invite + reply), holder ingest and journal, and the turn
+// backend's hop (history write + one loopback HTTP call). The cold first
+// exchange is its own sample: it races the endpoint's initial pkarr publish,
+// the suspected source of intermittent multi-second (worst case ~30 s) answer
+// tails.
 //
 // Emit one `voice-agent: answer` marker line per sample so the same
 // report/baseline machinery (report.ts) checks it for regressions.
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, appendFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, appendFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import * as http from "node:http";
 import * as net from "node:net";
-import { idfon, idfondBin, stats, waitReady, repoRoot } from "./idfon.ts";
+import { idfon, idfondBin, eveIdfonBin, stats, waitReady, repoRoot } from "./idfon.ts";
 
-const eveIdfonBin = () =>
-  process.env.EVE_IDFON_BIN ?? join(repoRoot, "target/release/eve-idfon");
-
-// ---- frame codecs ----------------------------------------------------------
+// ---- daemon RPC and the mock model --------------------------------------------
 
 /** Daemon IPC: 4-byte big-endian length-prefixed JSON (crates/idfon-client). */
 class Rpc {
@@ -71,70 +71,36 @@ class Rpc {
   }
 }
 
-/** Holder agent IPC: 4-byte little-endian length-prefixed JSON (the fixture). */
-class AgentIpc {
-  private conn!: net.Socket;
-  private buf = Buffer.alloc(0);
-  private waiters: ((frame: Record<string, unknown>) => void)[] = [];
-  private frames: Record<string, unknown>[] = [];
+/**
+ * Instant-reply model for the holder's chat backend: every
+ * `/chat/completions` request gets `GREET-REPLY <last user message>`.
+ */
+class MockModel {
   readonly turns: string[] = [];
+  private server!: http.Server;
+  url = "";
 
-  static async connect(path: string): Promise<AgentIpc> {
-    const ipc = new AgentIpc();
-    ipc.conn = net.createConnection(path);
-    await new Promise((resolve, reject) => {
-      ipc.conn.once("connect", resolve);
-      ipc.conn.once("error", reject);
+  static async start(): Promise<MockModel> {
+    const model = new MockModel();
+    model.server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const messages = (JSON.parse(body).messages ?? []) as { content?: string }[];
+        const last = String(messages.at(-1)?.content ?? "");
+        model.turns.push(last);
+        const reply = JSON.stringify({ choices: [{ message: { content: `GREET-REPLY ${last}` } }] });
+        res.writeHead(200, { "content-type": "application/json", "content-length": Buffer.byteLength(reply) });
+        res.end(reply);
+      });
     });
-    ipc.conn.on("data", (chunk) => {
-      ipc.buf = Buffer.concat([ipc.buf, chunk]);
-      for (;;) {
-        if (ipc.buf.length < 4) return;
-        const size = ipc.buf.readUInt32LE(0);
-        if (ipc.buf.length < 4 + size) return;
-        const frame = JSON.parse(ipc.buf.subarray(4, 4 + size).toString("utf8"));
-        ipc.buf = ipc.buf.subarray(4 + size);
-        const waiter = ipc.waiters.shift();
-        if (waiter) waiter(frame);
-        else ipc.frames.push(frame);
-      }
-    });
-    void ipc.serve();
-    return ipc;
-  }
-
-  /** Instant-reply fixture agent: every turn.in gets a reply.out echo. */
-  private async serve(): Promise<void> {
-    try {
-      for (;;) {
-        const frame = await this.next();
-        if (frame.type === "voice.info") continue;
-        if (frame.type !== "turn.in") continue;
-        this.turns.push(String(frame.text ?? ""));
-        this.write({ type: "reply.out", in_reply_to: frame.message_id, text: `GREET-REPLY ${frame.text}` });
-      }
-    } catch (error) {
-      this.error = String(error);
-    }
-  }
-
-  error = "";
-
-  private next(): Promise<Record<string, unknown>> {
-    const queued = this.frames.shift();
-    if (queued !== undefined) return Promise.resolve(queued);
-    return new Promise((resolve) => this.waiters.push(resolve));
-  }
-
-  private write(frame: Record<string, unknown>): void {
-    const body = Buffer.from(JSON.stringify(frame), "utf8");
-    const header = Buffer.alloc(4);
-    header.writeUInt32LE(body.length, 0);
-    this.conn.write(Buffer.concat([header, body]));
+    await new Promise<void>((resolve) => model.server.listen(0, "127.0.0.1", resolve));
+    model.url = `http://127.0.0.1:${(model.server.address() as net.AddressInfo).port}/v1`;
+    return model;
   }
 
   close(): void {
-    this.conn.destroy();
+    this.server.close();
   }
 }
 
@@ -148,7 +114,7 @@ export interface GreetResult {
 }
 
 /**
- * Spawn a caller daemon + eve-idfon holder + fixture agent and time N
+ * Spawn a caller daemon + eve-idfon holder (chat backend) + mock model and time N
  * greet-style round trips (send -> reply event on the caller). The first
  * exchange is labeled `greet-floor-cold`, the rest `greet-floor`.
  */
@@ -156,7 +122,7 @@ export async function runGreet(count: number): Promise<GreetResult> {
   const work = mkdtempSync(join(tmpdir(), "idfon-greet-"));
   const children: ChildProcess[] = [];
   const socket = (name: string) => join(work, `${name}.sock`);
-  let agent: AgentIpc | null = null;
+  let model: MockModel | null = null;
   let holderStderrAll = "";
   let daemonStderrAll = "";
   try {
@@ -172,27 +138,31 @@ export async function runGreet(count: number): Promise<GreetResult> {
     const status = JSON.parse(statusOut);
     const aPid = (status.result ?? status).identity.public_key;
 
-    // Holder with a deterministic fixture agent (scripts/eve-holder-e2e.sh).
+    // Holder answering through its chat backend and a deterministic mock
+    // model (the scripts/eve-holder-e2e.sh shape).
+    model = await MockModel.start();
     const keyFile = join(work, "holder.key");
     writeFileSync(keyFile, "11".padStart(64, "0"));
     const { stdout: ticketOut } = await run(eveIdfonBin(), ["--key-file", keyFile, "ticket", "--subject", aPid]);
-    // The ticket is a JSON object on the wire (the CLI parses --capability-ticket
-    // as JSON); passing the raw string silently drops it — the holder then
-    // rejects with "message.receive capability denied".
-    const holderTicket = JSON.parse(ticketOut.trim()) as Record<string, unknown>;
-    const holderSock = socket("holder");
+    // The ticket is the holder's token string, as `idfon send --capability-ticket` takes it.
+    const holderTicket = ticketOut.trim();
     const holder = spawn(
       eveIdfonBin(),
-      ["--key-file", keyFile, "serve", "--ipc-socket", holderSock, "--allow", aPid, "--blob-dir", join(work, "blobs")],
-      { stdio: ["ignore", "pipe", "pipe"] },
+      [
+        "--key-file", keyFile, "serve", "--home", join(work, "holder"),
+        "--chat-model", "greet/mock", "--chat-url", model.url, "--chat-api-key-env", "GREET_CHAT_KEY",
+        "--allow", aPid, "--blob-dir", join(work, "blobs"),
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: { ...process.env, GREET_CHAT_KEY: "greet-mock", IDFON_LOG_FILE: join(work, "holder.log") },
+      },
     );
     children.push(holder);
     holder.stderr?.on("data", (c) => (holderStderrAll += String(c)));
     const holderAddr = await firstLine(holder.stdout!);
     const holderPid = JSON.parse(holderAddr).id as string;
     if (process.env.GREET_DEBUG) console.error("holder", holderPid, holderAddr.slice(0, 120));
-
-    agent = await AgentIpc.connect(holderSock);
 
     // Pair the caller with the holder, exactly like the e2e.
     await idfon(["peer", "add", holderPid, "--name", "greet-holder", "--endpoint-id", holderPid, "--endpoint-addr", holderAddr], { socket: socket("a") });
@@ -255,14 +225,17 @@ export async function runGreet(count: number): Promise<GreetResult> {
       if (coldMs === null) coldMs = round;
       else warmMs.push(round);
     }
-    return { coldMs, warmMs, stalls, turns: agent.turns.length };
+    return { coldMs, warmMs, stalls, turns: model.turns.length };
   } finally {
     if (process.env.GREET_DEBUG) {
-      console.error("fixture turns=", agent?.turns.length, "fixture error=", agent?.error ?? "none");
+      console.error("model turns=", model?.turns.length);
       console.error("holder stderr:", holderStderrAll);
+      try {
+        console.error("holder log:", readFileSync(join(work, "holder.log"), "utf8").split("\n").slice(-30).join("\n"));
+      } catch {}
       console.error("daemon stderr:", daemonStderrAll.split("\n").slice(-30).join("\n"));
     }
-    agent?.close();
+    model?.close();
     for (const child of children) child.kill("SIGTERM");
     if (process.env.GREET_KEEP) console.error(`greet: kept work dir ${work}`);
     else rmSync(work, { recursive: true, force: true });

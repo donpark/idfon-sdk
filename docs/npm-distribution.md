@@ -107,8 +107,8 @@ also serves the bridge routes; the package ships no bridge script.
 The Eve extension is plain JS built by `eve extension build` in `prepare`
 (also run explicitly as `pnpm eve build` / `pnpm eve clean` from the repo
 root, which then builds or cleans the agents under `agents/`), and the package
-version tracks the Cargo workspace until 1.0. No Windows package —
-the holder still builds its Unix-socket IPC mode (`--ipc-socket`). CI
+version tracks the Cargo workspace until 1.0. No Windows package yet:
+the holder's Unix-socket mode is gone, but a Windows build is untested. CI
 build/publish is not wired yet.
 
 ## Eve integration packages

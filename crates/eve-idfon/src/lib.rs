@@ -1,6 +1,5 @@
 use std::{
     collections::{HashMap, VecDeque},
-    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -19,7 +18,7 @@ use idfon_core::{
 };
 use idfon_protocol::{
     AckStatus, Capability, MessageAck, MessageContent, MessageEnvelope,
-    VoiceMode, VoiceRoute, MAX_FRAME_BYTES,
+    VoiceMode, VoiceRoute,
 };
 use iroh::{protocol::Router, Endpoint, EndpointAddr, EndpointId};
 use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, BlobsProtocol, ALPN as BLOBS_ALPN};
@@ -28,6 +27,7 @@ use tracing::Instrument;
 
 mod bridge;
 pub mod cascade;
+mod chat;
 pub mod deltas;
 mod journal;
 pub mod live;
@@ -36,12 +36,10 @@ pub mod records;
 pub mod rooms;
 mod stats;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, UnixListener},
+    net::TcpListener,
     sync::{mpsc, Mutex, RwLock},
 };
 
-const IPC_MAX_FRAME_BYTES: usize = MAX_FRAME_BYTES;
 const MAX_MESSAGES_PER_PEER_PER_MINUTE: usize = 120;
 const MAX_TARGETS: usize = 4096;
 const MAX_SEEN_MESSAGES: usize = 10_000;
@@ -90,32 +88,44 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Mode {
-    /// Own an idfon endpoint and serve its Eve agent (`--eve-url`), or one
-    /// external IPC client over a Unix socket (`--ipc-socket`).
-    #[command(group(clap::ArgGroup::new("client").required(true).args(["eve_url", "ipc_socket"])))]
+    /// Own an idfon endpoint and answer its turns with one backend: the
+    /// agent's Eve server (`--eve-url`) or the holder's own chat backend
+    /// (`--chat-model`).
+    #[command(group(clap::ArgGroup::new("backend").required(true).args(["eve_url", "chat_model"])))]
     Serve {
         /// The instance's home: the turn journal (`turns-open/`,
-        /// `turns.jsonl`), `stats.jsonl`, and the default `blobs` directory.
-        /// Required with `--eve-url`; with `--ipc-socket` it defaults to the
-        /// socket's directory.
+        /// `turns.jsonl`), `stats.jsonl`, the chat backend's `chat/`, and the
+        /// default `blobs` directory.
         #[arg(long, value_name = "DIR")]
-        home: Option<PathBuf>,
+        home: PathBuf,
         /// The agent's Eve server. Turns go to its idfon channel routes, and
         /// the holder serves the channel's bridge routes on `--port`. The
         /// shared secret comes from `IDFON_BRIDGE_SECRET` (never argv); the
         /// holder refuses to start without it.
-        #[arg(long, value_name = "URL", requires_all = ["port", "home"])]
+        #[arg(long, value_name = "URL", requires = "port")]
         eve_url: Option<String>,
         /// 127.0.0.1 port for the bridge routes (the Eve extension's
         /// `IDFON_BRIDGE_URL`).
-        #[arg(long, value_name = "PORT", requires = "eve_url")]
+        #[arg(long, value_name = "PORT", requires = "eve_url", conflicts_with = "chat_model")]
         port: Option<u16>,
-        /// Serve one external IPC client on this Unix socket instead
-        /// (`idfon-chat-responder`); the holder stops when it disconnects.
-        /// `--socket` is the old name, still accepted by idfon-edge's
-        /// reviewer image.
-        #[arg(long, value_name = "PATH", alias = "socket")]
-        ipc_socket: Option<PathBuf>,
+        /// Answer turns in the holder through an OpenAI-compatible chat
+        /// endpoint with this model (e.g. `openai/gpt-6-luna`): no Eve, no
+        /// tools, no bridge port. History is kept per peer and conversation
+        /// in `<home>/chat/`.
+        #[arg(long, value_name = "MODEL")]
+        chat_model: Option<String>,
+        /// System prompt for the chat backend (default: a brief, friendly
+        /// assistant).
+        #[arg(long, value_name = "FILE", requires = "chat_model", conflicts_with = "eve_url")]
+        chat_instructions_file: Option<PathBuf>,
+        /// Chat endpoint base URL; `/chat/completions` is appended
+        /// [default: https://ai-gateway.vercel.sh/v1].
+        #[arg(long, value_name = "URL", requires = "chat_model", conflicts_with = "eve_url")]
+        chat_url: Option<String>,
+        /// Environment variable that holds the chat endpoint's API key (never
+        /// argv) [default: AI_GATEWAY_API_KEY].
+        #[arg(long, value_name = "NAME", requires = "chat_model", conflicts_with = "eve_url")]
+        chat_api_key_env: Option<String>,
         /// Permit only these verified sender peer IDs. Repeat for multiple peers.
         #[arg(long = "allow", value_name = "PEER_ID")]
         allow: Vec<String>,
@@ -402,9 +412,9 @@ pub enum IpcFrame {
     #[serde(rename = "error")]
     Error { code: String, message: String },
     /// Catch-all for frame types this build does not know
-    /// (`#[serde(other)]`): a version-skewed peer's frame decodes here instead
-    /// of failing, so one unknown frame cannot kill the IPC stream
-    /// (`read_frames` stops on parse errors). The dispatcher skips it.
+    /// (`#[serde(other)]`): a frame from another build (a journaled turn, a
+    /// version-skewed peer) decodes here instead of failing. The dispatcher
+    /// skips it.
     #[serde(other)]
     Unknown,
 }
@@ -485,7 +495,10 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
             home,
             eve_url,
             port,
-            ipc_socket,
+            chat_model,
+            chat_instructions_file,
+            chat_url,
+            chat_api_key_env,
             allow,
             allow_file,
             ephemeral,
@@ -493,19 +506,20 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
             reply_ticket_file,
             live_ttl_secs,
         } => {
-            // Before anything binds: a bridge without its secret fails closed.
-            let client = match (eve_url, port, ipc_socket) {
-                (Some(eve_url), Some(port), None) => Client::Eve {
+            // Before anything binds: a backend without its secret or key
+            // fails closed.
+            let backend = match (eve_url, port, chat_model) {
+                (Some(eve_url), Some(port), None) => Backend::Eve {
                     config: bridge::BridgeConfig::from_env(&eve_url)?,
                     port,
                 },
-                (None, None, Some(socket)) => Client::Ipc(socket),
-                _ => anyhow::bail!("serve takes --eve-url URL --port PORT, or --ipc-socket PATH"),
-            };
-            let home = match (home, &client) {
-                (Some(home), _) => home,
-                (None, Client::Ipc(socket)) => socket.parent().map(Path::to_path_buf).unwrap_or_default(),
-                (None, Client::Eve { .. }) => anyhow::bail!("--eve-url needs --home"),
+                (None, None, Some(model)) => Backend::Chat(chat::ChatConfig::new(
+                    model,
+                    chat_instructions_file.as_deref(),
+                    chat_url,
+                    chat_api_key_env,
+                )?),
+                _ => anyhow::bail!("serve takes --eve-url URL --port PORT, or --chat-model MODEL"),
             };
             let blob_dir = blob_dir.unwrap_or_else(|| home.join("blobs"));
             let key = load_key(key_file.as_deref(), ephemeral)?;
@@ -514,7 +528,7 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
                 .transpose()?;
             let live_params = load_live_params(live_config.as_deref())?;
             serve(ServeOptions {
-                client,
+                backend,
                 home,
                 allow,
                 allow_file,
@@ -910,25 +924,25 @@ fn load_key(path: Option<&Path>, ephemeral: bool) -> Result<IdentityKey> {
     }
 }
 
-/// Who takes the holder's frames.
-enum Client {
+/// Who answers the holder's turns.
+enum Backend {
     /// The in-process bridge to the agent's Eve server.
     Eve {
         config: bridge::BridgeConfig,
         port: u16,
     },
-    /// One external client on a Unix socket (`idfon-chat-responder`).
-    Ipc(PathBuf),
+    /// The holder's own chat backend (`chat.rs`).
+    Chat(chat::ChatConfig),
 }
 
-/// A [`Client`] once its listener is bound.
-enum Listener {
+/// A [`Backend`] once its port is bound or its history opened.
+enum Ready {
     Eve(bridge::BridgeConfig, TcpListener),
-    Ipc(PathBuf, UnixListener),
+    Chat(chat::ChatBackend),
 }
 
 struct ServeOptions {
-    client: Client,
+    backend: Backend,
     home: PathBuf,
     allow: Vec<String>,
     allow_file: Option<PathBuf>,
@@ -942,7 +956,7 @@ struct ServeOptions {
 
 async fn serve(options: ServeOptions) -> Result<()> {
     let ServeOptions {
-        client,
+        backend,
         home,
         allow,
         allow_file,
@@ -953,28 +967,16 @@ async fn serve(options: ServeOptions) -> Result<()> {
         live_registry,
         live_params,
     } = options;
-    // Bind first, so a taken port or socket fails the start at once.
-    let listener = match client {
-        Client::Ipc(socket) => {
-            if socket.exists() {
-                std::fs::remove_file(&socket)
-                    .with_context(|| format!("remove stale socket {}", socket.display()))?;
-            }
-            if let Some(parent) = socket.parent() {
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("create socket directory {}", parent.display()))?;
-            }
-            let listener = UnixListener::bind(&socket)
-                .with_context(|| format!("bind Unix socket {}", socket.display()))?;
-            Listener::Ipc(socket, listener)
-        }
-        Client::Eve { config, port } => {
+    // Bind first, so a taken port or a bad home fails the start at once.
+    let ready = match backend {
+        Backend::Eve { config, port } => {
             // Loopback only: the routes hand out cards and send as the agent.
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
                 .await
                 .with_context(|| format!("bind bridge port 127.0.0.1:{port}"))?;
-            Listener::Eve(config, listener)
+            Ready::Eve(config, listener)
         }
+        Backend::Chat(config) => Ready::Chat(chat::ChatBackend::open(config, &home)?),
     };
     let transport = Arc::new(
         IrohTransport::builder().identity(&key).port_from_config().bind()
@@ -1072,23 +1074,14 @@ async fn serve(options: ServeOptions) -> Result<()> {
 
     let (out_tx, out_rx) = mpsc::channel(64);
     let (reply_tx, mut reply_rx) = mpsc::channel(64);
-    let socket = match listener {
-        Listener::Ipc(socket, listener) => {
-            let (stream, _) = listener.accept().await.context("accept IPC client")?;
-            let (reader, writer) = stream.into_split();
-            tokio::spawn(write_frames(writer, out_rx));
-            tokio::spawn(read_frames(reader, reply_tx));
-            Some(socket)
-        }
-        // The bridge keeps its channel ends for good, so the frame loop below
-        // runs until the process is killed. An Eve outage is only failed
-        // deliveries, which the journal resends.
-        Listener::Eve(config, listener) => {
-            bridge::spawn(config, listener, out_rx, reply_tx)?;
-            None
-        }
-    };
-    // Sends every open turn again until Eve takes it: at once for turns left
+    // Either backend keeps its channel ends for good, so the frame loop below
+    // runs until the process is killed. An Eve outage is only failed
+    // deliveries, which the journal resends.
+    match ready {
+        Ready::Eve(config, listener) => bridge::spawn(config, listener, out_rx, reply_tx)?,
+        Ready::Chat(backend) => backend.spawn(out_rx, reply_tx)?,
+    }
+    // Sends every open turn again until the backend takes it: at once for turns left
     // open by the last run, then with backoff (journal.rs).
     let resend = {
         let journal = Arc::clone(&journal);
@@ -1296,7 +1289,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                         records,
                     })
                     .await
-                    .map_err(|_| anyhow!("IPC client disconnected"))
+                    .map_err(|_| anyhow!("turn backend disconnected"))
             }
             IpcFrame::StreamAppend {
                 request_id,
@@ -1355,7 +1348,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                         accepted,
                     })
                     .await
-                    .map_err(|_| anyhow!("IPC client disconnected"))
+                    .map_err(|_| anyhow!("turn backend disconnected"))
             }
             IpcFrame::AudioAppend {
                 request_id,
@@ -1381,7 +1374,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                         accepted,
                     })
                     .await
-                    .map_err(|_| anyhow!("IPC client disconnected"))
+                    .map_err(|_| anyhow!("turn backend disconnected"))
             }
             IpcFrame::LivePublish {
                 request_id,
@@ -1503,10 +1496,10 @@ async fn serve(options: ServeOptions) -> Result<()> {
             IpcFrame::Unknown => {
                 // Forward compatibility: skip what this build does not know
                 // instead of dropping the consumer connection.
-                tracing::warn!(target: "idfon.holder", "unknown IPC frame skipped");
+                tracing::warn!(target: "idfon.holder", "unknown frame skipped");
                 Ok(())
             }
-            _ => Err(anyhow!("unexpected IPC frame from consumer")),
+            _ => Err(anyhow!("unexpected frame from the turn backend")),
         };
         if let Err(error) = result {
             let _ = out_tx
@@ -1526,9 +1519,6 @@ async fn serve(options: ServeOptions) -> Result<()> {
     stop_all_live_publishers(&live_publishers).await;
     let _ = blob_router.shutdown().await;
     blob_endpoint.close().await;
-    if let Some(socket) = socket {
-        let _ = std::fs::remove_file(socket);
-    }
     // Flush buffered OTLP spans on a clean shutdown (no-op without the exporter).
     idfon_telemetry::shutdown();
     Ok(())
@@ -1819,7 +1809,7 @@ async fn handle_message(
                 trace: message.trace.clone(),
             })
             .await
-            .map_err(|_| TransportError::Failed("IPC client disconnected".into()))?;
+            .map_err(|_| TransportError::Failed("turn backend disconnected".into()))?;
         return Ok(MessageAck {
             message_id: message.message_id,
             status: AckStatus::Accepted,
@@ -1844,7 +1834,7 @@ async fn handle_message(
                 trace: message.trace.clone(),
             })
             .await
-            .map_err(|_| TransportError::Failed("IPC client disconnected".into()))?;
+            .map_err(|_| TransportError::Failed("turn backend disconnected".into()))?;
         return Ok(MessageAck {
             message_id: message.message_id,
             status: AckStatus::Accepted,
@@ -1935,7 +1925,7 @@ async fn handle_message(
     // A closed bridge loses nothing: the journal replays the turn at the next
     // start.
     if out_tx.send(frame).await.is_err() {
-        tracing::warn!(target: "idfon.holder", message_id = %message.message_id, "IPC client gone; turn kept in the journal");
+        tracing::warn!(target: "idfon.holder", message_id = %message.message_id, "turn backend gone; turn kept in the journal");
     }
     Ok(MessageAck {
         message_id: message.message_id,
@@ -2105,7 +2095,7 @@ async fn handle_reply_inner(
             status,
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     if let (Some((delegation_id, sender)), Some(spoken)) = (commentary, commentary_text) {
         if !spoken.is_empty() {
             let _ = sender.send((delegation_id, spoken));
@@ -2187,7 +2177,7 @@ async fn handle_status(
             event,
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2242,7 +2232,7 @@ async fn handle_input(
             status: format!("{:?}", ack.status).to_lowercase(),
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2434,7 +2424,7 @@ async fn handle_peer_send(
             status: format!("{:?}", ack.status).to_lowercase(),
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2501,7 +2491,7 @@ async fn handle_blob_fetch(
             bytes_base64: BASE64.encode(bytes),
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2568,7 +2558,7 @@ async fn handle_live_publish(
             ticket,
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2636,7 +2626,7 @@ async fn handle_live_stop(
     out_tx
         .send(IpcFrame::LiveStopResult { request_id, id })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2678,7 +2668,7 @@ async fn handle_ticket_issue(
             endpoint_addr: serde_json::to_value(transport.endpoint().addr())?,
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2706,7 +2696,7 @@ async fn handle_blob_put(
             size_bytes: bytes.len() as u64,
         })
         .await
-        .map_err(|_| anyhow!("IPC client disconnected"))?;
+        .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
 }
 
@@ -2813,83 +2803,10 @@ fn now_seconds() -> u64 {
         .as_secs()
 }
 
-async fn read_frames<R>(mut reader: R, tx: mpsc::Sender<IpcFrame>)
-where
-    R: AsyncRead + Unpin,
-{
-    loop {
-        match read_frame(&mut reader).await {
-            Ok(Some(frame)) => {
-                if tx.send(frame).await.is_err() {
-                    break;
-                }
-            }
-            Ok(None) => break,
-            Err(error) => {
-                tracing::warn!(target: "idfon.holder", error = %error, "IPC read failed");
-                break;
-            }
-        }
-    }
-}
-
-async fn write_frames<W>(mut writer: W, mut rx: mpsc::Receiver<IpcFrame>)
-where
-    W: AsyncWrite + Unpin,
-{
-    while let Some(frame) = rx.recv().await {
-        if let Err(error) = write_frame(&mut writer, &frame).await {
-            tracing::warn!(target: "idfon.holder", error = %error, "IPC write failed");
-            break;
-        }
-    }
-}
-
-async fn read_frame<R>(reader: &mut R) -> Result<Option<IpcFrame>>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut length = [0u8; 4];
-    match reader.read_exact(&mut length).await {
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::UnexpectedEof => return Ok(None),
-        Err(error) => return Err(error.into()),
-    }
-    let length = u32::from_le_bytes(length) as usize;
-    if length > IPC_MAX_FRAME_BYTES {
-        return Err(anyhow!("IPC frame is too large: {length} bytes"));
-    }
-    let mut payload = vec![0u8; length];
-    reader
-        .read_exact(&mut payload)
-        .await
-        .context("read IPC payload")?;
-    Ok(Some(
-        serde_json::from_slice(&payload).context("decode IPC JSON")?,
-    ))
-}
-
-async fn write_frame<W>(writer: &mut W, frame: &IpcFrame) -> Result<()>
-where
-    W: AsyncWrite + Unpin,
-{
-    let payload = serde_json::to_vec(frame).context("encode IPC JSON")?;
-    if payload.len() > IPC_MAX_FRAME_BYTES {
-        return Err(anyhow!("IPC frame is too large: {} bytes", payload.len()));
-    }
-    writer
-        .write_all(&(payload.len() as u32).to_le_bytes())
-        .await?;
-    writer.write_all(&payload).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use idfon_core::sign_message_with_ticket;
-    use tokio::io::duplex;
 
     #[test]
     fn generated_message_ids_are_unique_and_prefixed() {
@@ -3069,8 +2986,8 @@ mod tests {
 
     #[test]
     fn unknown_ipc_frame_types_decode_instead_of_killing_the_stream() {
-        // A version-skewed consumer's frame parses to the catch-all rather
-        // than a decode error (which would end read_frames and the IPC).
+        // A version-skewed frame parses to the catch-all rather than a
+        // decode error.
         let frame: IpcFrame = serde_json::from_value(serde_json::json!({
             "type": "voice.future", "options": []
         }))
@@ -3400,8 +3317,14 @@ mod tests {
         assert_eq!(parse_data_envelope("plain text"), None);
     }
 
-    #[tokio::test]
-    async fn ipc_frame_round_trips_with_little_endian_length() {
+    /// Frames cross the holder's channels as values, but the journal keeps
+    /// them as JSON and the bridge posts them to Eve as JSON.
+    fn json_round_trip(frame: &IpcFrame) -> IpcFrame {
+        serde_json::from_slice(&serde_json::to_vec(frame).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn turn_frame_round_trips_as_json() {
         let frame = IpcFrame::TurnIn {
             message_id: "msg-1".into(),
             peer_id: "peer".into(),
@@ -3417,30 +3340,24 @@ mod tests {
             trace: Some("00-trace-1".into()),
             context: Some("Client STT=Apple Built-in".into()),
         };
-        let (mut writer, mut reader) = duplex(4096);
-        write_frame(&mut writer, &frame).await.unwrap();
-        drop(writer);
         assert!(
-            matches!(read_frame(&mut reader).await.unwrap(), Some(IpcFrame::TurnIn { text, trace, context, .. }) if text == "hello" && trace.as_deref() == Some("00-trace-1") && context.as_deref() == Some("Client STT=Apple Built-in"))
+            matches!(json_round_trip(&frame), IpcFrame::TurnIn { text, trace, context, .. } if text == "hello" && trace.as_deref() == Some("00-trace-1") && context.as_deref() == Some("Client STT=Apple Built-in"))
         );
     }
 
-    #[tokio::test]
-    async fn ticket_issue_frame_round_trips() {
+    #[test]
+    fn ticket_issue_frame_round_trips_as_json() {
         let frame = IpcFrame::TicketIssue {
             request_id: "r1".into(),
             subject: "peer-a".into(),
             capabilities: vec!["agent.receive".into()],
         };
-        let (mut writer, mut reader) = duplex(4096);
-        write_frame(&mut writer, &frame).await.unwrap();
-        drop(writer);
-        match read_frame(&mut reader).await.unwrap() {
-            Some(IpcFrame::TicketIssue {
+        match json_round_trip(&frame) {
+            IpcFrame::TicketIssue {
                 request_id,
                 subject,
                 capabilities,
-            }) => {
+            } => {
                 assert_eq!(request_id, "r1");
                 assert_eq!(subject, "peer-a");
                 assert_eq!(capabilities, vec!["agent.receive".to_string()]);
