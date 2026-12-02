@@ -27,10 +27,11 @@ use eve_idfon::{
 use idfon_core::transport::{IrohTransport, MessageTransport};
 use idfon_core::IdentityKey;
 use idfon_live_media::{
-    parse_audio_profile, parse_invite, rand_suffix, subscribe_caller, AudioProfile, AudioQueue,
-    CallSession, LiveTicket,
+    control_return_addr, control_ticket, parse_audio_profile, rand_suffix, subscribe_caller,
+    AudioProfile, AudioQueue, CallSession, LiveTicket,
 };
-use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent};
+use idfon_protocol::live_control::{LiveAction, LiveControl};
+use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent, VoiceHalf};
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -50,10 +51,9 @@ pub use stream::StreamFactory;
 /// The async result of running one backend for one call.
 pub type BackendFuture<'a> = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 
-/// `key=value` lines a backend adds to the return leg's start control.
-pub type StartLines = Vec<(&'static str, String)>;
-/// The async result of [`VoiceBackend::prepare`].
-pub type PrepareFuture<'a> = Pin<Box<dyn Future<Output = StartLines> + Send + 'a>>;
+/// The async result of [`VoiceBackend::prepare`]: the backend's part of the
+/// return leg's start control (`idfon_live_media::return_start` adds the leg).
+pub type PrepareFuture<'a> = Pin<Box<dyn Future<Output = LiveControl> + Send + 'a>>;
 
 /// One voice engine behind the voice-agent seam.
 ///
@@ -62,11 +62,11 @@ pub type PrepareFuture<'a> = Pin<Box<dyn Future<Output = StartLines> + Send + 'a
 /// are handed to it in [`VoiceMedia`].
 pub trait VoiceBackend: Send {
     fn name(&self) -> &str;
-    /// Resolve what the holder's answer reports before it is sent: lines for
+    /// Resolve what the holder's answer reports before it is sent: fields of
     /// the return leg's start control (the stream backend's on-demand
-    /// `position=`/`duration=`). Most backends add none.
+    /// `position`/`duration`). Most backends add none.
     fn prepare(&mut self) -> PrepareFuture<'_> {
-        Box::pin(std::future::ready(Vec::new()))
+        Box::pin(std::future::ready(LiveControl::default()))
     }
     fn run(&mut self, media: VoiceMedia) -> BackendFuture<'_>;
 }
@@ -366,7 +366,12 @@ impl LiveCallHandler for VoiceAgentHandler {
     fn handle(&self, ctx: LiveCallContext) -> LiveCallFuture {
         // In-call caller text from an app running STT on-device.
         // Only the active call's caller may speak into it.
-        if let Some(text) = caller_text_control(&ctx.text) {
+        let control = LiveControl::decode(&ctx.text);
+        if let Some(text) = control
+            .as_ref()
+            .filter(|control| control.action == LiveAction::Text)
+            .and_then(|control| control.text.clone())
+        {
             return Box::pin(async move {
                 if let Some(sender) = caller_text_sender(calls(), &ctx.sender_peer_id) {
                     let _ = sender.send(text);
@@ -377,7 +382,7 @@ impl LiveCallHandler for VoiceAgentHandler {
         // The backend is chosen inside the call: the caller's per-contact
         // selection can switch it (e.g. pick a full-duplex model).
         let factories = self.factories.clone();
-        Box::pin(async move { handle_call(ctx, factories).await })
+        Box::pin(async move { handle_call(ctx, control, factories).await })
     }
 }
 
@@ -390,8 +395,8 @@ fn apply_voice_selection(
     params: &Value,
     stt: Option<&str>,
     tts: Option<&str>,
-    stt_side: Option<&str>,
-    tts_side: Option<&str>,
+    stt_side: Option<VoiceHalf>,
+    tts_side: Option<VoiceHalf>,
 ) -> Value {
     if stt.is_none() && tts.is_none() && stt_side.is_none() && tts_side.is_none() {
         return params.clone();
@@ -478,8 +483,8 @@ fn apply_voice_selection(
     // Explicit per-call ownership overrides win (a per-contact hybrid: the
     // caller runs an on-device half the signed route may still call server).
     for (kind, side) in [("stt", stt_side), ("tts", tts_side)] {
-        if let Some(side @ ("client" | "server")) = side {
-            route.insert(kind.into(), Value::from(side));
+        if let Some(side) = side.and_then(|side| serde_json::to_value(side).ok()) {
+            route.insert(kind.into(), side);
         }
     }
     object.insert("voice_route".into(), Value::Object(route));
@@ -565,46 +570,31 @@ fn live_call_context(
     }
 }
 
-/// Parse a caller-text control: `IDFON-LIVE/1\naction=text\ntext_b64=<base64>`.
-fn caller_text_control(text: &str) -> Option<String> {
-    let body = text.strip_prefix("IDFON-LIVE/1\n")?;
-    let mut action = None;
-    let mut payload = None;
-    for line in body.lines() {
-        if let Some(value) = line.strip_prefix("action=") {
-            action = Some(value);
-        }
-        if let Some(value) = line.strip_prefix("text_b64=") {
-            payload = Some(value);
-        }
-    }
-    if action != Some("text") {
-        return None;
-    }
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-    String::from_utf8(BASE64.decode(payload?).ok()?).ok()
-}
-
 async fn handle_call(
     ctx: LiveCallContext,
+    control: Option<LiveControl>,
     factories: HashMap<String, Arc<dyn VoiceBackendFactory>>,
 ) -> Result<bool> {
     // Voice is 1:1 only.
     if ctx.is_room() {
         return Ok(false);
     }
-    let Some(invite) = parse_invite(&ctx.text) else {
+    let Some(invite) = control else {
         return Ok(false);
     };
-    if invite.is_stop {
-        if stop_call(calls(), &ctx.sender_peer_id, invite.ticket.as_ref()) {
+    if invite.action == LiveAction::Stop {
+        if stop_call(
+            calls(),
+            &ctx.sender_peer_id,
+            control_ticket(&invite).as_ref(),
+        ) {
             tracing::info!(target: "idfon.voice", peer_id = %ctx.sender_peer_id, "call stopped: caller hung up");
         } else {
             tracing::info!(target: "idfon.voice", peer_id = %ctx.sender_peer_id, "stop ignored: not the active call");
         }
         return Ok(true);
     }
-    if !invite.is_start {
+    if invite.action != LiveAction::Start {
         return Ok(true);
     }
     // Resolve the caller's per-contact selection, then pick the backend it
@@ -613,8 +603,8 @@ async fn handle_call(
         &ctx.params,
         invite.stt.as_deref(),
         invite.tts.as_deref(),
-        invite.stt_side.as_deref(),
-        invite.tts_side.as_deref(),
+        invite.stt_side,
+        invite.tts_side,
     );
     // Resolved for this call, so each injected transcript carries the pipeline
     // that is actually running (plus the caller's pushed context).
@@ -645,14 +635,13 @@ async fn handle_call(
         }
     };
     let profile = parse_audio_profile(invite.audio_codec.as_deref(), invite.audio_sample_rate)?;
-    let ticket = invite
-        .ticket
+    let ticket = control_ticket(&invite)
         .ok_or_else(|| anyhow!("live call start is missing its media ticket"))?;
     let endpoint_id = ctx
         .sender_endpoint_id
         .parse::<EndpointId>()
         .map_err(|error| anyhow!("invalid caller endpoint id: {error}"))?;
-    let caller_addr = match invite.return_addr {
+    let caller_addr = match control_return_addr(&invite) {
         Some(address) if address.id == endpoint_id => address,
         Some(_) => anyhow::bail!("caller return address does not match sender endpoint"),
         None => EndpointAddr::new(endpoint_id),
@@ -660,7 +649,7 @@ async fn handle_call(
 
     // Resolved while this caller's previous call (if any) still plays. Other
     // callers' calls are untouched: the agent runs one call per caller.
-    let start_lines = backend.prepare().await;
+    let answer = backend.prepare().await;
     let mut tickets = replace_call(calls(), &ctx.sender_peer_id);
     let session = CallSession::start(
         &caller_addr,
@@ -671,7 +660,7 @@ async fn handle_call(
         &ctx.key,
         profile,
         &config.broadcast,
-        &start_lines,
+        answer,
     )
     .await
     .context("start voice-agent call")?;
@@ -1067,18 +1056,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_caller_text_control() {
-        assert_eq!(
-            caller_text_control("IDFON-LIVE/1\naction=text\ntext_b64=aGVsbG8=").as_deref(),
-            Some("hello")
-        );
-        // Non-text controls and malformed payloads are ignored.
-        assert_eq!(caller_text_control("IDFON-LIVE/1\naction=start"), None);
-        assert_eq!(caller_text_control("IDFON-LIVE/1\naction=text"), None);
-        assert_eq!(caller_text_control("plain"), None);
-    }
-
-    #[test]
     fn hybrid_ownership_from_voice_route() {
         let hybrid = VoiceAgentConfig::from_params(&serde_json::json!({
             "voice_route": { "mode": "server-cascade", "stt": "client", "tts": "server" }
@@ -1122,8 +1099,13 @@ mod tests {
         assert_eq!(duplex["voice_route"]["mode"], "native-duplex");
         // A per-call client-side override makes that half caller-owned (hybrid),
         // even though the selected catalog option is a server one.
-        let hybrid =
-            apply_voice_selection(&params, Some("groq:whisper"), None, Some("client"), None);
+        let hybrid = apply_voice_selection(
+            &params,
+            Some("groq:whisper"),
+            None,
+            Some(VoiceHalf::Client),
+            None,
+        );
         assert_eq!(hybrid["voice_route"]["stt"], "client");
         // The unselected TTS half is absent, so it keeps the mode's server default.
         assert!(hybrid["voice_route"].get("tts").is_none());

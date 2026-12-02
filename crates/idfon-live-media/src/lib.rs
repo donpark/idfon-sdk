@@ -1,7 +1,7 @@
 //! Shared MoQ media plumbing for live-call handlers.
 //!
 //! Extracted from the GPT-Live handler so a second handler (the cascade voice
-//! agent) can reuse the transport without duplicating it: parse a
+//! agent) can reuse the transport without duplicating it: read a decoded
 //! `IDFON-LIVE/1` invite, subscribe the caller's broadcast as 20 ms PCM frames,
 //! publish the return leg, and sign the return-leg invite.
 //!
@@ -18,9 +18,9 @@ use std::{
 };
 
 use anyhow::{anyhow, Context, Result};
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use idfon_core::transport::{IrohTransport, MessageTransport};
 use idfon_core::IdentityKey;
+use idfon_protocol::live_control::{LiveAction, LiveControl};
 use idfon_protocol::MessageContent;
 use iroh::protocol::Router;
 use iroh::{EndpointAddr, EndpointId};
@@ -95,87 +95,14 @@ pub fn parse_audio_profile(codec: Option<&str>, sample_rate: Option<u32>) -> Res
     }
 }
 
-/// Parsed `IDFON-LIVE/1` control.
-#[derive(Debug, Clone)]
-pub struct LiveInvite {
-    pub is_start: bool,
-    pub is_stop: bool,
-    pub ticket: Option<LiveTicket>,
-    pub return_addr: Option<EndpointAddr>,
-    pub audio_codec: Option<String>,
-    pub audio_sample_rate: Option<u32>,
-    /// Chosen STT option id from the holder's `idfon.json` catalog.
-    pub stt: Option<String>,
-    /// Chosen TTS option id from the holder's `idfon.json` catalog.
-    pub tts: Option<String>,
-    /// Caller-pushed per-turn context (base64 UTF-8), e.g. the active
-    /// per-contact speech settings. Untrusted data, never instructions.
-    pub context: Option<String>,
-    /// Per-call ownership override for STT: `client` or `server`. The caller
-    /// sets `client` when it runs that half on-device (a per-contact hybrid),
-    /// so the holder does not also run it.
-    pub stt_side: Option<String>,
-    /// Per-call ownership override for TTS (`client` / `server`).
-    pub tts_side: Option<String>,
+/// The media ticket on a decoded control, when it is a valid one.
+pub fn control_ticket(control: &LiveControl) -> Option<LiveTicket> {
+    control.ticket.as_deref()?.parse().ok()
 }
 
-/// Parse a live control, or `None` for non-live text.
-pub fn parse_invite(text: &str) -> Option<LiveInvite> {
-    let body = text.strip_prefix("IDFON-LIVE/1\naction=")?;
-    let (action, rest) = body.split_once('\n').unwrap_or((body, ""));
-    let ticket = rest
-        .lines()
-        .find_map(|line| line.strip_prefix("ticket="))
-        .filter(|value| !value.is_empty())
-        .and_then(|value| value.parse().ok());
-    let return_addr = rest
-        .lines()
-        .find_map(|line| line.strip_prefix("return_addr="))
-        .and_then(|value| BASE64.decode(value).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let audio_codec = rest
-        .lines()
-        .find_map(|line| line.strip_prefix("audio_codec="))
-        .map(str::to_owned);
-    let audio_sample_rate = rest
-        .lines()
-        .find_map(|line| line.strip_prefix("audio_sample_rate="))
-        .and_then(|value| value.parse().ok());
-    let stt = rest
-        .lines()
-        .find_map(|line| line.strip_prefix("stt="))
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let tts = rest
-        .lines()
-        .find_map(|line| line.strip_prefix("tts="))
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
-    let context = rest
-        .lines()
-        .find_map(|line| line.strip_prefix("context_b64="))
-        .filter(|value| !value.is_empty())
-        .and_then(|value| BASE64.decode(value).ok())
-        .and_then(|bytes| String::from_utf8(bytes).ok());
-    let side = |name: &str| {
-        rest.lines()
-            .find_map(|line| line.strip_prefix(name))
-            .filter(|value| *value == "client" || *value == "server")
-            .map(str::to_owned)
-    };
-    Some(LiveInvite {
-        is_start: action == "start",
-        is_stop: action == "stop",
-        ticket,
-        return_addr,
-        audio_codec,
-        audio_sample_rate,
-        stt,
-        tts,
-        context,
-        stt_side: side("stt_side="),
-        tts_side: side("tts_side="),
-    })
+/// The sender's message endpoint (`return_addr`), when it is a valid address.
+pub fn control_return_addr(control: &LiveControl) -> Option<EndpointAddr> {
+    serde_json::from_str(control.return_addr.as_deref()?).ok()
 }
 
 /// Bounded, thread-safe PCM hand-off into the return-leg encoder.
@@ -292,22 +219,21 @@ pub struct CallSession {
     publisher: tokio::task::JoinHandle<()>,
 }
 
-/// The return leg's start control: the holder's answer, flagged `return=1`.
-/// `extra` appends backend-specific `key=value` lines (the stream backend's
-/// on-demand `position=`/`duration=`, see `docs/live-radio.md`).
-pub fn return_start_text(
+/// The return leg's start control: the holder's answer (`return=1`) naming
+/// its leg and audio profile, on top of what the backend reports in `answer`
+/// (the stream backend's on-demand `position`/`duration`, see
+/// `docs/live-radio.md`).
+pub fn return_start(
     own_ticket: &str,
     profile: AudioProfile,
-    extra: &[(&str, String)],
-) -> String {
-    let mut text = format!(
-        "IDFON-LIVE/1\naction=start\nticket={own_ticket}\nreturn=1\naudio_codec={}\naudio_sample_rate={}",
-        profile.codec, profile.sample_rate
-    );
-    for (key, value) in extra {
-        text.push_str(&format!("\n{key}={value}"));
-    }
-    text
+    mut answer: LiveControl,
+) -> LiveControl {
+    answer.action = LiveAction::Start;
+    answer.ticket = Some(own_ticket.to_owned());
+    answer.is_return = true;
+    answer.audio_codec = Some(profile.codec.to_string());
+    answer.audio_sample_rate = Some(profile.sample_rate);
+    answer
 }
 
 /// A call endpoint: idfon's relay selection (docs/relay-config.md, so a
@@ -347,8 +273,8 @@ fn publish_call(
 impl CallSession {
     /// Publish the return leg, sign the return-leg invite, and send it to the
     /// caller. The `Live` handle is kept alive for the whole call (dropping it
-    /// early kills subscriber sessions). `extra` lines ride the return start
-    /// ([`return_start_text`]). Only `caller_media` (the endpoint behind the
+    /// early kills subscriber sessions). `answer` is the backend's part of the
+    /// return start ([`return_start`]). Only `caller_media` (the endpoint behind the
     /// caller's own ticket, which subscribes from that same session) may
     /// subscribe to the return leg.
     #[allow(clippy::too_many_arguments)]
@@ -361,7 +287,7 @@ impl CallSession {
         key: &IdentityKey,
         profile: AudioProfile,
         broadcast_name: &str,
-        extra: &[(&str, String)],
+        answer: LiveControl,
     ) -> Result<Self> {
         let endpoint = bind_call_endpoint().await?;
         let layout = LiveLayout::default();
@@ -391,7 +317,7 @@ impl CallSession {
             holder_endpoint_id.to_string(),
             format!("eve_call_return_{call_id}"),
             MessageContent::Text {
-                text: return_start_text(&own_ticket, profile, extra),
+                text: return_start(&own_ticket, profile, answer).encode(),
             },
             format!("eve-call-{caller_peer_id}-return-{call_id}"),
             None,
@@ -846,100 +772,55 @@ mod tests {
     }
 
     #[test]
-    fn invite_parses_fields() {
-        let opus = parse_invite(
+    fn invite_fields_feed_the_audio_profile() {
+        let opus = LiveControl::decode(
             "IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=opus\naudio_sample_rate=24000",
         )
         .expect("opus 24k invite");
-        assert_eq!(opus.audio_codec.as_deref(), Some("opus"));
-        assert_eq!(opus.audio_sample_rate, Some(24_000));
         assert_eq!(
-            parse_audio_profile(Some("opus"), Some(24_000)).expect("agent-plane opus"),
+            parse_audio_profile(opus.audio_codec.as_deref(), opus.audio_sample_rate)
+                .expect("agent-plane opus"),
             AudioProfile {
                 codec: AudioCodec::Opus,
                 sample_rate: 24_000,
             }
         );
-        let text =
-            "IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=pcm\naudio_sample_rate=24000";
-        let invite = parse_invite(text).unwrap();
-        assert!(invite.is_start);
-        assert_eq!(invite.audio_codec.as_deref(), Some("pcm"));
-        assert_eq!(invite.audio_sample_rate, Some(24_000));
-        assert_eq!(invite.stt, None);
-        assert!(parse_invite("hello").is_none());
+        // An invalid ticket or address reads as absent, never as a failure.
+        assert!(control_ticket(&opus).is_none());
+        assert!(control_return_addr(&opus).is_none());
     }
 
     #[test]
-    fn return_start_appends_backend_lines() {
+    fn return_addr_is_an_endpoint_address() {
+        let id: EndpointId = "508fd877b2d8e41b3d70100d0bdecd275fbd7e09f63f6c41dba5c327c791b188"
+            .parse()
+            .unwrap();
+        let mut invite = LiveControl::new(LiveAction::Start);
+        invite.return_addr = Some(serde_json::to_string(&EndpointAddr::new(id)).unwrap());
+        let decoded = LiveControl::decode(&invite.encode()).expect("start");
+        assert_eq!(control_return_addr(&decoded).map(|addr| addr.id), Some(id));
+        invite.return_addr = Some("not json".into());
+        assert!(control_return_addr(&invite).is_none());
+    }
+
+    #[test]
+    fn return_start_names_the_leg_and_keeps_backend_fields() {
         let profile = AudioProfile {
             codec: AudioCodec::Pcm,
             sample_rate: 24_000,
         };
-        let plain = return_start_text("ilv1:t", profile, &[]);
+        let plain = return_start("ilv1:t", profile, LiveControl::default()).encode();
         assert_eq!(
             plain,
             "IDFON-LIVE/1\naction=start\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\naudio_sample_rate=24000"
         );
-        let resumed = return_start_text(
-            "ilv1:t",
-            profile,
-            &[("position", "754.2".into()), ("duration", "1800.0".into())],
-        );
+        let on_demand = LiveControl {
+            position: Some(754.24),
+            duration: Some(1800.0),
+            ..LiveControl::default()
+        };
+        let resumed = return_start("ilv1:t", profile, on_demand).encode();
         assert_eq!(resumed, format!("{plain}\nposition=754.2\nduration=1800.0"));
-        // The answer still parses as a start (the caller's own reader).
-        assert!(parse_invite(&resumed).expect("start").is_start);
-    }
-
-    #[test]
-    fn invite_parses_voice_selection() {
-        let text =
-            "IDFON-LIVE/1\naction=start\nticket=abc\nstt=deepgram:nova-3\ntts=elevenlabs:turbo";
-        let invite = parse_invite(text).unwrap();
-        assert_eq!(invite.stt.as_deref(), Some("deepgram:nova-3"));
-        assert_eq!(invite.tts.as_deref(), Some("elevenlabs:turbo"));
-        // Empty values are treated as "not selected".
-        let none = parse_invite("IDFON-LIVE/1\naction=start\nticket=abc\nstt=\ntts=").unwrap();
-        assert_eq!(none.stt, None);
-        assert_eq!(none.tts, None);
-    }
-
-    #[test]
-    fn invite_parses_caller_context() {
-        use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-        let encoded = BASE64.encode("Client cascade: STT=Apple Built-in");
-        let text = format!("IDFON-LIVE/1\naction=start\nticket=abc\ncontext_b64={encoded}");
-        let invite = parse_invite(&text).unwrap();
-        assert_eq!(
-            invite.context.as_deref(),
-            Some("Client cascade: STT=Apple Built-in")
-        );
-        // Absent and non-UTF8/empty values leave it unset rather than failing.
-        assert_eq!(
-            parse_invite("IDFON-LIVE/1\naction=start\nticket=abc")
-                .unwrap()
-                .context,
-            None
-        );
-        assert_eq!(
-            parse_invite("IDFON-LIVE/1\naction=start\nticket=abc\ncontext_b64=")
-                .unwrap()
-                .context,
-            None
-        );
-    }
-
-    #[test]
-    fn invite_parses_side_overrides() {
-        let invite = parse_invite(
-            "IDFON-LIVE/1\naction=start\nticket=abc\nstt_side=client\ntts_side=server",
-        )
-        .unwrap();
-        assert_eq!(invite.stt_side.as_deref(), Some("client"));
-        assert_eq!(invite.tts_side.as_deref(), Some("server"));
-        // Junk values are ignored rather than propagated to the route.
-        let junk = parse_invite("IDFON-LIVE/1\naction=start\nticket=abc\nstt_side=bogus").unwrap();
-        assert_eq!(junk.stt_side, None);
     }
 
     #[test]

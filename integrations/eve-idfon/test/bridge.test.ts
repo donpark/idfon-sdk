@@ -81,7 +81,8 @@ test("missing configuration is a clear error", async () => {
 
 test("envelopes are byte-for-byte the formats the apps parse", () => {
   assert.equal(envelopes.data("blobx", 22), "IDFON-DATA/1\nticket=blobx\nsize=22");
-  assert.equal(envelopes.live("audio", "ilv1:t"), "IDFON-LIVE/1\naction=start\nkind=audio\nticket=ilv1:t");
+  assert.equal(envelopes.live("audio", "ilv1:t"), "IDFON-LIVE/1\naction=start\nticket=ilv1:t");
+  assert.equal(envelopes.live("video", "ilv1:t"), "IDFON-LIVE/1\naction=start\nmedia=video\nticket=ilv1:t");
   assert.equal(
     envelopes.card("p1", { id: "e" }, { t: 1 }),
     'IDFON-CARD/1\nsubject=p1\ncontact={"id":"e"}\nticket={"t":1}',

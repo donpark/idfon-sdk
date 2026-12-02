@@ -375,7 +375,7 @@ impl GptLiveBackend {
                             output_chunks += 1;
                             output_bytes += delta.len();
                             reader_audio.push_bytes(&delta);
-                            if output_chunks == 1 || output_chunks % 50 == 0 {
+                            if output_chunks == 1 || output_chunks.is_multiple_of(50) {
                                 tracing::debug!(target: "idfon.voice", output_chunks, output_bytes, "GPT-Live audio out");
                             }
                         }
@@ -704,7 +704,7 @@ where
                     .map_err(|error| anyhow!("GPT-Live send: {error}"))?;
                 chunks += 1;
                 sent_samples += pcm.len() as u64;
-                if chunks == 1 || chunks % 50 == 0 {
+                if chunks == 1 || chunks.is_multiple_of(50) {
                     tracing::debug!(target: "idfon.voice", chunks, "caller audio appended");
                 }
                 if sent_samples >= reply_max_seconds.max(1) * rate { break; }
@@ -772,7 +772,8 @@ fn take_delegated_spoken(pending: &Mutex<VecDeque<String>>, spoken: &str) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use idfon_live_media::parse_invite;
+    use idfon_live_media::control_return_addr;
+    use idfon_protocol::live_control::LiveControl;
     use iroh::EndpointId;
 
     #[test]
@@ -802,8 +803,10 @@ mod tests {
     #[test]
     fn session_instructions_carry_the_pipeline() {
         // No pipeline (e.g. no live config): the persona is sent verbatim.
-        let mut config = GptLiveConfig::default();
-        config.instructions = "Be brief.".into();
+        let mut config = GptLiveConfig {
+            instructions: "Be brief.".into(),
+            ..GptLiveConfig::default()
+        };
         assert_eq!(session_instructions(&config), "Be brief.");
 
         // With a manifest: the persona plus the JSON, so the voice model can
@@ -880,10 +883,10 @@ mod tests {
             .unwrap();
         let address = iroh::EndpointAddr::new(id);
         let encoded = BASE64.encode(serde_json::to_vec(&address).unwrap());
-        let invite = parse_invite(&format!(
+        let invite = LiveControl::decode(&format!(
             "IDFON-LIVE/1\naction=start\nticket=ticket\nreturn_addr={encoded}"
         ))
         .unwrap();
-        assert_eq!(invite.return_addr.unwrap().id, id);
+        assert_eq!(control_return_addr(&invite).unwrap().id, id);
     }
 }

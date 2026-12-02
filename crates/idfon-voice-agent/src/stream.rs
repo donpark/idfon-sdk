@@ -28,6 +28,7 @@ use std::{
 use anyhow::{ensure, Context, Result};
 use chrono::Local;
 use idfon_live_media::AudioQueue;
+use idfon_protocol::live_control::LiveControl;
 use idfon_radio::{
     menu::{Menu, Source},
     Event, Programme, ProgrammeConfig, FRAME_MS, FRAME_SAMPLES,
@@ -36,9 +37,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
-use crate::{
-    BackendFuture, PrepareFuture, StartLines, VoiceBackend, VoiceBackendFactory, VoiceMedia,
-};
+use crate::{BackendFuture, PrepareFuture, VoiceBackend, VoiceBackendFactory, VoiceMedia};
 
 /// Top the return leg up to this depth (~100 ms) each tick. Pacing off the
 /// queue rather than a clock position cannot drift from the media publisher,
@@ -111,18 +110,14 @@ impl OnDemand {
         Some(Self { position, duration })
     }
 
-    /// The lines the return leg's start control carries.
-    fn lines(&self) -> StartLines {
-        vec![
-            ("position", wire_seconds(self.position)),
-            ("duration", wire_seconds(self.duration)),
-        ]
+    /// What the return leg's start control reports.
+    fn answer(&self) -> LiveControl {
+        LiveControl {
+            position: Some(self.position),
+            duration: Some(self.duration),
+            ..LiveControl::default()
+        }
     }
-}
-
-/// Seconds on the wire: a decimal with one fractional digit.
-fn wire_seconds(seconds: f64) -> String {
-    format!("{seconds:.1}")
 }
 
 impl VoiceBackendFactory for StreamFactory {
@@ -262,14 +257,14 @@ impl VoiceBackend for StreamBackend {
                 ..
             } = &mut self.play
             else {
-                return Vec::new();
+                return LiveControl::default();
             };
             let duration = match &stations[*start].1 {
                 Source::Local(path) => idfon_radio::clip_seconds(path).ok(),
                 Source::Remote(url) => probe_duration(url).await,
             };
             *resume = OnDemand::resolve(*position, duration);
-            resume.map(|resume| resume.lines()).unwrap_or_default()
+            resume.map(|resume| resume.answer()).unwrap_or_default()
         })
     }
 
@@ -1075,28 +1070,18 @@ mod tests {
 
     #[test]
     fn the_return_start_reports_an_on_demand_start() {
-        let lines = OnDemand {
+        let answer = OnDemand {
             position: 754.24,
             duration: 1800.0,
         }
-        .lines();
-        assert_eq!(
-            lines,
-            [
-                ("position", "754.2".to_owned()),
-                ("duration", "1800.0".to_owned())
-            ]
-        );
+        .answer();
         let profile =
             idfon_live_media::parse_audio_profile(Some("pcm"), Some(24_000)).expect("pcm");
-        let text = idfon_live_media::return_start_text("ilv1:t", profile, &lines);
-        assert!(
-            text.starts_with("IDFON-LIVE/1\naction=start\nticket=ilv1:t\nreturn=1\n"),
-            "{text}"
-        );
-        assert!(
-            text.ends_with("\nposition=754.2\nduration=1800.0"),
-            "{text}"
+        let text = idfon_live_media::return_start("ilv1:t", profile, answer).encode();
+        assert_eq!(
+            text,
+            "IDFON-LIVE/1\naction=start\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\n\
+             audio_sample_rate=24000\nposition=754.2\nduration=1800.0"
         );
     }
 
@@ -1146,17 +1131,11 @@ mod tests {
                 "caller_context": format!("show=News/Morning\nposition={position}\n"),
             })
         };
-        let lines = backend(params("12.5")).prepare().await;
-        assert_eq!(
-            lines,
-            [
-                ("position", "12.5".to_owned()),
-                ("duration", "30.0".to_owned())
-            ]
-        );
+        let answer = backend(params("12.5")).prepare().await;
+        assert_eq!((answer.position, answer.duration), (Some(12.5), Some(30.0)));
         // Within the last 5 s: from the top, still reported.
-        let lines = backend(params("26")).prepare().await;
-        assert_eq!(lines[0], ("position", "0.0".to_owned()));
+        let answer = backend(params("26")).prepare().await;
+        assert_eq!(answer.position, Some(0.0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1168,7 +1147,7 @@ mod tests {
             "file": path,
             "caller_context": "position=12.5\n",
         });
-        assert!(backend(station).prepare().await.is_empty());
+        assert_eq!(backend(station).prepare().await, LiveControl::default());
         let _ = std::fs::remove_file(path);
         // A far-end source with no length to report plays as live: here one
         // that cannot answer the probe at all.
@@ -1182,7 +1161,7 @@ mod tests {
             "opml": opml.to_str().expect("utf8"),
             "caller_context": "show=Live\nposition=12.5\n",
         }));
-        assert!(live.prepare().await.is_empty());
+        assert_eq!(live.prepare().await, LiveControl::default());
         let _ = std::fs::remove_dir_all(dir);
     }
 
