@@ -1543,7 +1543,7 @@ async fn handle_message(
                     .await;
                 return Err(TransportError::Failed(error.to_string()));
             }
-            if text.starts_with("IDFON-LIVE/1") {
+            if text.starts_with(idfon_protocol::live_control::LIVE_PREFIX) {
                 tracing::info!(
                     target: "idfon.holder",
                     peer_id = %message.sender.peer_id,

@@ -7,7 +7,6 @@ description = "MoQ plumbing shared by live-call handlers: invite parsing, PCM su
 
 [dependencies]
 anyhow = "1"
-base64 = "0.23"
 bytes = "1"
 ed25519-dalek = "3"
 idfon-core = { path = "../../../idfon-core/crates/idfon-core" }

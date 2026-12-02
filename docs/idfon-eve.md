@@ -354,10 +354,12 @@ violation — the real cost is lifecycle, not legitimacy.
 
 ### Live-call handlers and channel metadata
 
-Live-call behavior is **not** part of the generic channel. The generic holder parses
-`IDFON-LIVE/1` controls and dispatches them to a handler registered against
-the capability the control needs (`live.audio.publish` / `live.video.publish`)
-via the seam in `crates/eve-idfon/src/live.rs` (`LiveCallHandler` +
+Live-call behavior is **not** part of the generic channel. The generic holder decodes
+`IDFON-LIVE/1` controls (`idfon_protocol::live_control::LiveControl`, specified
+in idfon-core `docs/live-control.md`) and dispatches them to a handler registered
+against the capability the control needs (`live.video.publish` for a one-way
+share, `media=video`; `live.audio.publish` for everything else, camera calls
+included) via the seam in `crates/eve-idfon/src/live.rs` (`LiveCallHandler` +
 `LiveCallRegistry`). A concrete relay lives with its agent
 (`crates/idfon-voice-agent` holds the `gpt-live` backend), and the voice-agent
 runner that wants live calls links that backend (`eve-idfon-voice`, feature

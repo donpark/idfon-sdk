@@ -13,9 +13,10 @@
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use idfon_core::IdentityKey;
 use futures_util::future::BoxFuture;
 use idfon_core::transport::IrohTransport;
+use idfon_core::IdentityKey;
+use idfon_protocol::live_control::{LiveControl, LiveMedia};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -26,17 +27,15 @@ pub const AUDIO_PUBLISH: &str = "live.audio.publish";
 /// Capability a live video control needs.
 pub const VIDEO_PUBLISH: &str = "live.video.publish";
 
-/// The capability a live control declares, or `None` for non-live text.
-/// Unknown kinds default to audio, matching the invite contract.
+/// The capability a 1:1 live control needs, or `None` for anything else
+/// (other text, a group-call control). A one-way share (`media=video`) needs
+/// video; every other control, camera calls included, goes to the audio
+/// handler, which answers voice-only and owns the call's stops and texts.
 pub fn capability_for_control(text: &str) -> Option<&'static str> {
-    let body = text.strip_prefix("IDFON-LIVE/1\n")?;
-    let kind = body
-        .lines()
-        .find_map(|line| line.strip_prefix("kind="))
-        .unwrap_or("audio");
-    Some(match kind {
-        "video" => VIDEO_PUBLISH,
-        _ => AUDIO_PUBLISH,
+    let control = LiveControl::decode(text)?;
+    Some(match control.media {
+        LiveMedia::Share => VIDEO_PUBLISH,
+        LiveMedia::Audio | LiveMedia::VideoCall => AUDIO_PUBLISH,
     })
 }
 
@@ -106,17 +105,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn control_capability_maps_kind_and_rejects_text() {
+    fn control_capability_maps_media_and_rejects_other_text() {
+        for audio in [
+            "IDFON-LIVE/1\naction=start\nticket=t",
+            "IDFON-LIVE/1\naction=start\nmedia=video-call\nticket=t",
+            "IDFON-LIVE/1\naction=stop\nmedia=video-call\nticket=t",
+            "IDFON-LIVE/1\naction=text\ntext_b64=aGk=",
+        ] {
+            assert_eq!(
+                capability_for_control(audio),
+                Some(AUDIO_PUBLISH),
+                "{audio}"
+            );
+        }
         assert_eq!(
-            capability_for_control("IDFON-LIVE/1\naction=start\nticket=t"),
-            Some(AUDIO_PUBLISH)
-        );
-        assert_eq!(
-            capability_for_control("IDFON-LIVE/1\naction=start\nkind=video\nticket=t"),
+            capability_for_control("IDFON-LIVE/1\naction=start\nmedia=video\nticket=t"),
             Some(VIDEO_PUBLISH)
         );
         assert_eq!(capability_for_control("hello"), None);
         assert_eq!(capability_for_control("IDFON-CALL/1\n{}"), None);
+        assert_eq!(
+            capability_for_control("IDFON-LIVE/1\naction=join\nroom=r1\nticket=t"),
+            None
+        );
     }
 
     struct Fake(&'static [&'static str]);

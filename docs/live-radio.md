@@ -92,8 +92,8 @@ a whole agent unit — see **The radio-world agent** below.
   runner's lifetime, so only a URL's first pick waits.
 - **Where it started (holder → caller).** The return leg's start control —
   the holder's `IDFON-LIVE/1` answer with `return=1`, built by
-  `idfon_live_media::return_start_text` from the backend's
-  `VoiceBackend::prepare` lines — carries `position=<seconds it actually
+  `idfon_live_media::return_start` on the fields the backend's
+  `VoiceBackend::prepare` reports — carries `position=<seconds it actually
   started at>` and `duration=<seconds>` (one fractional digit) for an
   on-demand pick, so the app can show progress and save the position. A live
   pick carries neither. Example, caller context then answer:

@@ -2441,7 +2441,6 @@ name = "idfon-live-media"
 version = "0.15.0"
 dependencies = [
  "anyhow",
- "base64 0.23.1",
  "bytes",
  "ed25519-dalek",
  "futures-util",
