@@ -30,7 +30,7 @@ impl RelayBackend {
     async fn run_loop(&mut self, mut media: VoiceMedia) -> Result<()> {
         let peer = media.bridge.peer_id().to_string();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        eve_idfon::live_audio::register(&peer, tx);
+        eve_idfon::live_audio::register(&peer, tx.clone());
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {
@@ -46,7 +46,7 @@ impl RelayBackend {
                 }
             }
         }
-        eve_idfon::live_audio::unregister(&peer);
+        eve_idfon::live_audio::unregister(&peer, &tx);
         Ok(())
     }
 }

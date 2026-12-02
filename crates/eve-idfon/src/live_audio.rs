@@ -25,10 +25,13 @@ pub fn register(peer_id: &str, sink: Sink) {
     }
 }
 
-/// Drop a peer's sink.
-pub fn unregister(peer_id: &str) {
+/// Drop a peer's sink when it is still `sink` (a replaced call must not remove
+/// the newer call's sink).
+pub fn unregister(peer_id: &str, sink: &Sink) {
     if let Ok(mut sinks) = sinks().lock() {
-        sinks.remove(peer_id);
+        if sinks.get(peer_id).is_some_and(|current| current.same_channel(sink)) {
+            sinks.remove(peer_id);
+        }
     }
 }
 
@@ -49,11 +52,22 @@ mod tests {
     #[test]
     fn appends_only_for_registered_peers() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        register("peer-a", tx);
+        register("peer-a", tx.clone());
         assert!(append("peer-a", vec![1, 2, 3]));
         assert_eq!(rx.try_recv().unwrap(), vec![1, 2, 3]);
         assert!(!append("peer-b", vec![4]));
-        unregister("peer-a");
+        unregister("peer-a", &tx);
         assert!(!append("peer-a", vec![5]));
+    }
+
+    #[test]
+    fn a_replaced_call_leaves_the_newer_sink() {
+        let (old, _old_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (new, mut new_rx) = tokio::sync::mpsc::unbounded_channel();
+        register("peer-r", old.clone());
+        register("peer-r", new.clone());
+        unregister("peer-r", &old);
+        assert!(append("peer-r", vec![7]));
+        assert_eq!(new_rx.try_recv().unwrap(), vec![7]);
     }
 }
