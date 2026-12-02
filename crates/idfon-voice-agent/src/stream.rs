@@ -1077,10 +1077,10 @@ mod tests {
         .answer();
         let profile =
             idfon_live_media::parse_audio_profile(Some("pcm"), Some(24_000)).expect("pcm");
-        let text = idfon_live_media::return_start("ilv1:t", profile, answer).encode();
+        let text = idfon_live_media::return_start("c1", "ilv1:t", profile, answer).encode();
         assert_eq!(
             text,
-            "IDFON-LIVE/1\naction=start\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\n\
+            "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\n\
              audio_sample_rate=24000\nposition=754.2\nduration=1800.0"
         );
     }

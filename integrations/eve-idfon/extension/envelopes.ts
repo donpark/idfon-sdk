@@ -38,9 +38,15 @@ export const envelopes = {
   /** A blob the receiver can fetch (`idfon recv` saves it). */
   data: (ticket: string, sizeBytes: number) => kvEnvelope("DATA", { ticket, size: sizeBytes }),
   /** A live stream the receiver tunes in to (idfon-core `docs/live-control.md`):
-   *  audio rings as a call; video is a one-way share (`media=video`). */
-  live: (kind: "audio" | "video", ticket: string) =>
-    kvEnvelope("LIVE", { action: "start", media: kind === "video" ? "video" : undefined, ticket }),
+   *  audio rings as a call; video is a one-way share (`media=video`). Each
+   *  stream is its own call, so it gets a fresh call id. */
+  live: (kind: "audio" | "video", ticket: string, callId: string = crypto.randomUUID()) =>
+    kvEnvelope("LIVE", {
+      action: "start",
+      call_id: callId,
+      media: kind === "video" ? "video" : undefined,
+      ticket,
+    }),
   /** A contact card: values are JSON-encoded, as the apps expect.
    *  `replyTo` correlates an A2A card request (`IDFON-CARD-REQUEST/1`). */
   card: (subject: string, contact: unknown, ticket: unknown, replyTo?: string) =>
