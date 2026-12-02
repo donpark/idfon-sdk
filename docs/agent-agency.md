@@ -75,24 +75,43 @@ because it is the contact's ongoing send credential.
 A target registers itself so the agency can introduce it. Starting it with
 `AGENCY_URL` set makes the serve script:
 
-1. ask the agency for a **reply credential** (`POST /reply-ticket`): an
-   agency-signed ticket for the target's holder (`agent.receive`), which the
-   target loads with `--reply-ticket-file` so the A2A reply is accepted; the
-   agency also admits the target on its allow-file at the same time, and
-2. add the agency to the target's own `allowed-peers` (so it accepts the
+1. wait for the provisioner while the agency is starting (up to 60 s; not at
+   all when the agency is down),
+2. ask the agency for a **reply credential** (`POST /reply-ticket`, answered
+   `{"ticket": "<token>"}`): an agency-signed ticket for the target's holder
+   (`agent.receive`), which the target loads with `--reply-ticket-file` so the
+   A2A reply is accepted; the agency also admits the target on its
+   allow-file at the same time. A target started while the agency is down
+   gets none until it restarts, and
+3. add the agency to the target's own `allowed-peers` (so it accepts the
    agency's A2A request), and
-3. ask its own holder's bridge for a card bound to the agency (`POST /card`), then
+4. ask its own holder's bridge for a card bound to the agency (`POST /card`), then
    `POST` it to the provisioner's `/register`.
 
 The provisioner never reads another agent's key; the reply credential is
 signed with the agency's own key.
 
+The provisioner keeps registrations in `~/.idfon/agency/registrations.json`
+(0600), so restarting the agency keeps them. A registered target is
+available (`/catalog`, `/target`) while its holder runs (`holder.pid` in its
+home).
+
+The targets are the roster runs (`roster.json`), and `pnpm agent` serves
+them like agents:
+
 ```sh
-AI_GATEWAY_API_KEY=... scripts/agency-serve.sh          # agency + provisioner
-AGENCY_URL=http://127.0.0.1:18777 \
-  EVE_INSTANCE=gpt6luna EVE_CONTACT_NAME="GPT-6-Luna" \
-  EVE_IDFON_MODEL=openai/gpt-6-luna scripts/llm-serve.sh   # target self-registers
+pnpm agent start agency       # agency + provisioner
+pnpm agent start gpt6luna     # a roster run: registers itself
+pnpm agent restart all        # agents, then the roster runs that are set up
+pnpm agent list               # agents, then a ROSTER table
 ```
+
+A roster run with no home is set up by its first `pnpm agent start` (it
+mints a key); `all` skips it until then. Each run is an instance of an agent
+(`agent`, default `llm`), and instances of one agent share its build, which
+has one model compiled in. So a run whose model differs from the build cannot
+start while other instances serve from it (agent hosting step 5 separates
+them).
 
 ## Pieces
 
@@ -101,7 +120,7 @@ agents/agency/
   roster.json                 # catalog names/models (availability = registered)
   agent/tools/request-invite.ts   # /target -> A2A card request -> IDFON-INVITE
   ...
-scripts/agency-provisioner.mjs   # registry + policy; mints agency reply credentials
+scripts/agency-provisioner.mjs   # registry; mints agency reply credentials
 scripts/agency-serve.sh          # starts the provisioner + agency agent
 integrations/eve-idfon/
   extension/tools/issue-card.ts   # agent-facing card issuance
@@ -111,13 +130,14 @@ crates/eve-idfon              # bridge: POST /card, POST /send (await_reply);
 
 Provisioner endpoints: `GET /catalog`, `POST /register {name,model,endpoint_addr,capability_ticket}`,
 `POST /target {model}`, `POST /reply-ticket {peer_id}`. Env: `AGENCY_ROSTER`, `AGENCY_PORT` (18777,
-loopback), `AGENCY_SECRET`, `AGENCY_ALLOW_CALLERS`, `IDFON_HOME`,
-`AGENCY_AUDIT`. Self-check: `node scripts/agency-provisioner.mjs --self-check`.
+loopback), `AGENCY_SECRET`, `IDFON_HOME`, `AGENCY_REGISTRATIONS`, `EVE_IDFON_VOICE`
+(default: idfon-core's `target/release/eve-idfon-voice`). Self-check:
+`node scripts/agency-provisioner.mjs --self-check`.
 
 Target env: `AGENCY_URL` (enables registration + reply credential), `AGENCY_PEER`
 (defaults to the agency's holder id). The holder exposes `ticket.issue` and
-`--reply-ticket-file`; its bridge exposes `/card`; the registry is in-memory
-(re-registration on restart).
+`--reply-ticket-file`; its bridge exposes `/card`. A target registers again
+at every start.
 
 ## Enrollment (caller side)
 
@@ -134,8 +154,9 @@ Target env: `AGENCY_URL` (enables registration + reply credential), `AGENCY_PEER
 
 - **Trust UI**: a settings/context-menu toggle to view/revoke `AutoEnroll`
   issuers (today: prompt or automation flag only).
-- **Registry persistence**: registrations are in-memory; a target re-registers
-  on start. A persisted registry would survive a provisioner restart.
+- **Caller policy**: the provisioner checks no caller on `/target`; anyone
+  the agency's holder admits can ask for an introduction. (The old
+  `AGENCY_ALLOW_CALLERS` list guarded only `/invite`, removed 2026-12-02.)
 - **Dynamic roster**: arbitrary requested models still need per-request holder
   provisioning (port/key lifecycle), which the fixed catalog avoids.
 

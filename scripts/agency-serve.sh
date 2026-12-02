@@ -1,16 +1,16 @@
 #!/bin/bash
 # Serve the agency agent together with its catalog provisioner.
 #
-# The provisioner is the registry + policy point: targets register their own
-# cards with it, and it enforces caller policy. It never signs. This script
-# starts it (if not already running) and delegates to the shared serve script.
+# The provisioner is the registry: targets register their own cards with it.
+# It signs only the agency's reply credentials, with the agency's key. This
+# script starts it (if not already running) and delegates to the shared serve
+# script.
 #
-# Roster holders are separate `llm` instances, started once each:
-#   EVE_INSTANCE=gpt61 EVE_CONTACT_NAME="GPT-6.1-Sol" \
-#     EVE_IDFON_MODEL=openai/gpt-6.1-sol scripts/llm-serve.sh
+# The targets are the roster runs (agents/agency/roster.json), served by
+# `pnpm agent start <instance>` (and `all`) like agents.
 #
-# Policy env (see scripts/agency-provisioner.mjs):
-#   AGENCY_ROSTER, AGENCY_PORT, AGENCY_SECRET, AGENCY_ALLOW_CALLERS
+# Provisioner env (see scripts/agency-provisioner.mjs):
+#   AGENCY_ROSTER, AGENCY_PORT, AGENCY_SECRET, AGENCY_REGISTRATIONS
 set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -30,7 +30,7 @@ secret="$AGENCY_SECRET"
 
 export EVE_AGENT="${EVE_AGENT:-agency}"
 
-if ! curl -fsS -H "x-idfon-provisioner-secret: $secret" \
+if ! curl -fsS -H @<(printf 'x-idfon-provisioner-secret: %s\n' "$secret") \
   "http://127.0.0.1:$port/catalog" >/dev/null 2>&1; then
   # Detached from the serve shell's job table (the shared script's `wait`
   # must not track it) but not orphaned: its pid lives in the instance home,

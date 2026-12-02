@@ -133,6 +133,22 @@ an AI session's. Each item below broke it once (2026-11-26):
   (`idfon.bridge`: "forwarding to agent", "agent replied", "delivery
   failed", "agent rejected turn") included.
 
+- **Instances of one agent share its build.** llm, the `voice` contact and
+  the agency's roster runs all serve `agents/llm/.output`, and Eve compiles
+  the model into it. A start builds under `agents/<agent>/.eve/serve-build.lock`
+  and only when the build is stale or its compiled model
+  (`scripts/lib/eve-model.py`) differs from the instance's. It refuses to
+  rebuild for another model while other instances serve from the build.
+  Their Eve sessions share `agents/<agent>/.eve/.workflow-data` too, until
+  agent hosting step 5.
+- **The agency comes first.** `all` starts the agents, then the roster runs
+  whose home has a key. A run waits for the agency's provisioner (while the
+  agency is starting), fetches its reply ticket and registers. The
+  provisioner keeps registrations across its own restarts.
+- **A stop takes over strays.** `stop` and `restart` also stop a serve
+  started by hand (`running*` in `list`), and after the serve script exits,
+  whatever it left running.
+
 To check: `pnpm agent list`, then the last line of
 `~/.idfon/<agent>/serve-manager.log` (`serving; Ctrl-C to stop` when up).
 
@@ -146,8 +162,9 @@ persistence implements it itself.
 
 Config is an agent-level initial parameter (a preference the agent may honor
 or ignore). The multi-model contacts the agency introduces (`agents/agency/roster.json`)
-are separately-configured runs of an agent — they have their own identity and
-home (`EVE_INSTANCE`), but they belong to the agency, not to `pnpm agent`.
+are separately-configured runs of an agent, with their own identity and home
+(`EVE_INSTANCE`). `pnpm agent` serves them by instance name
+(`pnpm agent restart gpt6luna`) and lists them in its ROSTER table.
 
 The extension is also rebuilt by its
 `prepare` script on `pnpm install`, and lazily by an agent's `eve build` when
