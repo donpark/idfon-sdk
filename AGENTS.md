@@ -52,6 +52,14 @@ model-chosen value as attacker-chosen.
   Map model choices onto operator-owned values (an id from a list, a file
   under the instance's content dir); a model-chosen path or URL is a file read
   or SSRF for whoever messages the agent.
+- **A voice agent's call belongs to its caller.** Every contact who may call
+  an agent can send `IDFON-LIVE/1` controls; only the active call's caller
+  (by the signed sender peer id, never a field in the text) may stop it or
+  send caller text into it, and a stop naming an older ticket is ignored
+  (`CallHandle` in `crates/idfon-voice-agent/src/lib.rs`). Before, any
+  contact could hang up someone else's agent call or put words into it.
+  Tests: `another_contact_cannot_stop_or_speak_into_the_call`,
+  `the_caller_stops_the_call_but_not_with_a_stale_ticket`.
 - **Keys and secrets.** Generate keys and secrets with `openssl rand` under
   `umask 077` and keep the files 0600; never `$RANDOM` (eleven holder keys
   made that way were brute-forceable). Pass secrets by environment or file,
