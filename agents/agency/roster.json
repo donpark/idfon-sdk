@@ -1,20 +1,10 @@
 {
-  "_comment": "Fixed catalog served by the agency agent. Each entry is a roster run: an instance of `agent` (default llm) with its own identity, home and model, served by `pnpm agent start <instance>` (and `pnpm agent start all` once its home has a key). `instance` maps to the holder home ~/.idfon/<instance>; set `home` to override. A run registers itself with the agency at start; the caller is issued a subject-bound capability ticket for its holder, so they can add it as a contact named `name`. Instances of one agent share its build, so a run whose model differs from the others' cannot run beside them (docs/agent-agency.md).",
+  "_comment": "Fixed catalog served by the agency agent. Each entry is a roster run: an instance of `agent` (default llm) with its own identity and home, served by `pnpm agent start <instance>` (and `pnpm agent start all` once its home has a key). `instance` maps to the holder home ~/.idfon/<instance>; set `home` to override. `model` is where a conversation starts: the llm agent switches models per conversation when the caller asks (agents/llm/lib/models.ts). A run registers itself with the agency at start; the caller is issued a subject-bound capability ticket for its holder, so they can add it as a contact named `name`.",
   "contacts": [
     {
       "name": "GPT-6-Luna",
       "model": "openai/gpt-6-luna",
       "instance": "gpt6luna"
-    },
-    {
-      "name": "GPT-6.1-Sol",
-      "model": "openai/gpt-6.1-sol",
-      "instance": "gpt61"
-    },
-    {
-      "name": "Fable 5.1",
-      "model": "anthropic/claude-haiku-4.5",
-      "instance": "fable51"
     }
   ]
 }

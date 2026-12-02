@@ -119,19 +119,15 @@ HOLDER_PID=$(printf '%s' "$HOLDER_ADDR" | jq -r .id)
 # --- the Eve app ---------------------------------------------------------
 app="$work/app"
 mkdir -p "$app"
-cp -R "$agent_src/." "$app/"
-cat > "$app/package.json" <<EOF
-{
-  "name": "idfon-eve-chat",
-  "private": true,
-  "type": "module",
-  "dependencies": {
-    "eve": "1.0.2",
-    "just-bash": "^3.4.2",
-    "eve-idfon": "file:$integration"
-  }
-}
-EOF
+# The agent's sources only: not its install, builds, or .eve (which holds the
+# live instances' sessions).
+rsync -a --exclude node_modules --exclude .output --exclude dist --exclude .eve \
+  "$agent_src/" "$app/"
+# The agent's own dependencies, with eve-idfon from this checkout.
+jq --arg integration "file:$integration" \
+  '{name: "idfon-eve-chat", private: true, type: "module",
+    dependencies: (.dependencies + {"eve-idfon": $integration})}' \
+  "$agent_src/package.json" >"$app/package.json"
 sed -i '' "s/18766/$bridge_port/" "$app/agent/extensions/idfon.ts"
 (
   cd "$app"

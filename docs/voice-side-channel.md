@@ -556,22 +556,22 @@ on the Mac) and verified end-to-end (`reply=both addresses pinned.`). GPT-Live
 remains available through the untouched `gpt-live-1` contact.
 
 **Multiple contacts, one agent.** The same agent can back several contacts,
-each a distinct identity serving a different model. `EVE_INSTANCE` keys the
-identity/home/port (so instances don't collide), `EVE_IDFON_MODEL` picks the
-model, and `EVE_CONTACT_NAME` is the display name printed in the pairing
-command — the app may rename the contact locally when it accepts the ticket:
+each a distinct identity. `EVE_INSTANCE` keys the identity/home/port (so
+instances don't collide), `EVE_IDFON_MODEL` is the model a conversation
+starts on, and `EVE_CONTACT_NAME` is the display name printed in the pairing
+command (the app may rename the contact locally when it accepts the ticket).
+The agency's roster runs (`agents/agency/roster.json`) are such instances;
+`pnpm agent start <instance>` serves one. See `docs/live-voice.md`.
 
-```sh
-EVE_INSTANCE=gpt61 EVE_CONTACT_NAME="GPT-6.1-Sol" \
-  EVE_IDFON_MODEL=openai/gpt-6.1-sol scripts/llm-serve.sh
-# prints contact: + ticket: -> accept as a new contact
-EVE_INSTANCE=fable51 EVE_CONTACT_NAME="Fable 5.1" \
-  EVE_IDFON_MODEL=<model> scripts/llm-serve.sh
-```
-
-These per-model runs belong to the **agency** (the roster), not to the
-`pnpm agent` CLI — the CLI manages *agents*, and *sessions* are runtime
-per-caller state it never stores. See `docs/live-voice.md`.
+**Switching models.** The llm agent picks its model per conversation
+(`defineDynamic` in `agents/llm/agent/agent.ts`): it starts on
+`EVE_IDFON_MODEL` and follows the caller's requests ("switch to Claude"),
+which the model turns into a `switch-model` call. The tool takes an id from
+the operator's list in `agents/llm/lib/models.ts`, never free text. The new
+model writes the next reply, and the choice lasts for the conversation. A
+dynamic instruction (`agent/instructions/model.ts`) tells the model which
+model it is. The model is read at runtime, so one build serves every
+instance.
 
 **Stable pairing.** Both the holder and the daemon pinned their UDP port
 (`IDFON_ENDPOINT_PORT`) so their endpoint addresses survive restarts — pair

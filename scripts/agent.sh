@@ -369,7 +369,7 @@ if [[ "$action" == start ]]; then
     [[ -z "$model" ]] || export EVE_IDFON_MODEL="$model"
     # The model is compiled into the agent's build, which its instances share.
     built=$(python3 "$root/scripts/lib/eve-model.py" "$agent_dir")
-    if [[ -n "$model" && -n "$built" && "$built" != "$model" ]] \
+    if [[ -n "$model" && -n "$built" && "$built" != dynamic && "$built" != "$model" ]] \
       && pgrep -f "$agent_dir/.output/server/index.mjs" >/dev/null 2>&1; then
       echo "$name needs $model, but agents/$agent is built for $built and other $agent" >&2
       echo "  instances serve from that build. Instances of one agent share one build" >&2

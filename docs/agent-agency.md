@@ -108,10 +108,11 @@ pnpm agent list               # agents, then a ROSTER table
 
 A roster run with no home is set up by its first `pnpm agent start` (it
 mints a key); `all` skips it until then. Each run is an instance of an agent
-(`agent`, default `llm`), and instances of one agent share its build, which
-has one model compiled in. So a run whose model differs from the build cannot
-start while other instances serve from it (agent hosting step 5 separates
-them).
+(`agent`, default `llm`). Its `model` is where a conversation starts: the llm
+agent switches models per conversation when the caller asks
+(`docs/voice-side-channel.md`, "Switching models"), so one run covers every
+listed model. (GPT-6.1-Sol and Fable 5.1 were separate runs until
+2026-12-02.)
 
 ## Pieces
 

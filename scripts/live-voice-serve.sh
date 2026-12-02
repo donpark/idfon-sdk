@@ -237,9 +237,12 @@ PY
 # Model selection is compiled into Eve's agent manifest, so instances sharing
 # one agent source must rebuild when their configured model differs.
 compiled_model=$(python3 "$root/scripts/lib/eve-model.py" "$agent_dir")
-# An empty model keeps the agent's own default, whatever the build has.
+# An empty model keeps the agent's own default, whatever the build has, and a
+# dynamic model (read from EVE_IDFON_MODEL at runtime) serves any model.
 model_differs=0
-if [ -n "$model" ] && [ "$compiled_model" != "$model" ]; then model_differs=1; fi
+if [ -n "$model" ] && [ "$compiled_model" != dynamic ] && [ "$compiled_model" != "$model" ]; then
+  model_differs=1
+fi
 # Other instances serving from this build (their Nitro servers run it).
 build_in_use() { pgrep -f "$agent_dir/.output/server/index.mjs" >/dev/null 2>&1; }
 # An agent that sends a page bundles it first (agents/feedback/page/build.mjs).
