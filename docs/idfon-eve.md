@@ -157,6 +157,30 @@ field, so per-peer threading needs **no protocol change**. This replaces the
 bridge's ad-hoc threading with the same mechanism Slack's `threadTs` and the
 HTTP channel's continuation token use.
 
+## Delivery: durable turns
+
+A turn is never lost and never run twice, across restarts of the holder, the
+bridge or the Eve server (`scripts/eve-durable-e2e.sh`):
+
+- The holder writes each turn to disk beside its socket
+  (`crates/eve-idfon/src/journal.rs`), synced, before it acknowledges the
+  sender. From then on the holder owns delivery. The text sits in
+  `turns-open/`, one file per turn, deleted once Eve has the turn; reply
+  targets (no text) go to `turns.jsonl`.
+- The bridge posts the turn to the channel and answers `turn.ack`: `accepted`
+  and `rejected` (a 400, 413 or 422: it can never succeed) close the turn;
+  `failed` leaves it open. The holder resends an open turn after 10, 20 and
+  40 s, then every 60 s, and replays open turns at its next start.
+- The channel sends it to Eve with a delivery `idempotencyKey` (a hash of the
+  sender's peer id and idempotency key), so a resend is dropped.
+- Reply routing is saved with the session (`channel.state`: the members and
+  the latest turn), and the holder journals every turn's reply target. A run
+  Eve resumes after a restart still answers its caller.
+- The holder logs timings to `stats.jsonl` (first reply, idle gaps; the serve
+  script adds the Eve server's cold start): the input for each agent's idle
+  timeout once agents start on demand (idfon-home
+  `docs/agent-hosting-plan.md`).
+
 ## Auth: peer identity as principal
 
 Eve's channel `auth` is an `AuthFn` that returns a principal (or `null`). In

@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 import { defineChannel, POST } from "eve/channels";
 import { parseAnswers } from "eve/client";
 
@@ -57,18 +59,45 @@ type SessionMember = {
   endpointId: string;
 };
 
-type SessionTarget = {
-  conversation?: string;
-  lastPeerId: string;
-  turnMessageId: string;
-  members: Map<string, SessionMember>;
+/**
+ * Where a session's replies go, saved with the session: a run Eve resumes
+ * after a restart still answers its caller. `messageId` is the holder's reply
+ * key for the member's latest turn; the holder journals the peer behind it.
+ */
+type RouteState = {
+  conversation: string | null;
+  lastPeerId: string | null;
+  turnMessageId: string | null;
+  members: Record<string, SessionMember>;
+  // Approval interactions opened in the session, so their settlement reports
+  // as an authorization status rather than an input answer.
+  approvals: string[];
 };
 
-const sessionTargets = new Map<string, SessionTarget>();const roomTargets = new Map<string, SessionTarget>();
-// Approval interactions opened in a session, so their settlement reports as an
-// authorization status rather than an input answer.
-const approvals = new Set<string>();
+const INITIAL_STATE: RouteState = {
+  conversation: null,
+  lastPeerId: null,
+  turnMessageId: null,
+  members: {},
+  approvals: [],
+};
+
+type Ctx = { state: RouteState };
+
 let replyTail: Promise<void> = Promise.resolve();
+
+/**
+ * Eve's delivery idempotency key for a turn: a turn the holder sends again
+ * (it resends until Eve takes it) is dropped instead of run twice. Scoped by
+ * sender, since the key window is shared by everyone in the session, and
+ * hashed to stay inside Eve's 256-character limit.
+ */
+function deliveryKey(turn: Pick<TurnIn, "peer_id" | "idempotency_key" | "message_id">): string {
+  const digest = createHash("sha256")
+    .update(`${turn.peer_id}\n${turn.idempotency_key || turn.message_id}`)
+    .digest("hex");
+  return `idfon:${digest}`;
+}
 
 function authFor(
   turn: Pick<TurnIn, "peer_id" | "endpoint_id" | "capabilities" | "source" | "context">,
@@ -91,45 +120,33 @@ function authFor(
 }
 
 const bridge = client.post;
-const bridgeJson = client.json;
 const bridgeRetry = client.retry;
 
 // Send one reply to the session's caller(s): the model's text plus every
 // envelope tools emitted this turn (the outbox), in tool-call order. Tools
 // deliver; the model never writes envelope syntax (docs/reply-blocks.md).
-async function deliverReply(sessionId: string, target: SessionTarget, message: string) {
+async function deliverReply(sessionId: string, target: RouteState, message: string) {
   // Client-facing envelopes emitted by tools (speak/point/show) ride the
   // reply in tool-call order, so delivery never depends on the model
   // echoing them (docs/voice-multimodal.md).
   const emitted = drainEnvelopes(sessionId);
   const text = [message, ...emitted].filter(Boolean).join("\n");
   if (!text) return;
-  const roomMembers = target.conversation
-    ? new Map(
-        (await bridgeJson<{ members: Array<{ message_id: string; peer_id: string; endpoint_id: string }> }>(
-          "/room/members",
-          { conversation: target.conversation }
-        )).members.map((member) => [member.peer_id, {
-          messageId: member.message_id,
-          peerId: member.peer_id,
-          endpointId: member.endpoint_id,
-        }] as const)
-      )
-    : target.members;
-  if (roomMembers.size === 0) {
+  const members = Object.values(target.members);
+  if (members.length === 0) {
     log.warn("reply dropped: no members", {
       session: sessionId, conversation: target.conversation, turn: target.turnMessageId,
     });
   }
   const delivery = replyTail.then(async () => {
-    for (const member of roomMembers.values()) {
+    for (const member of members) {
       await bridgeRetry("/reply", {
         // The holder uses this as the IPC correlation key. Add the recipient
         // so fan-out replies from one Eve turn cannot collide.
         in_reply_to: `${member.messageId}|${target.turnMessageId}|${member.peerId}`,
         peer_id: member.peerId,
         endpoint_id: member.endpointId,
-        conversation: target.conversation,
+        conversation: target.conversation ?? undefined,
         text,
       });
     }
@@ -151,13 +168,32 @@ function authorized(request: Request): boolean {
   return !!expected && request.headers.get("x-idfon-channel-secret") === expected;
 }
 
-export default defineChannel({
+/** The member who sent the session's latest turn. */
+function lastMember(state: RouteState | undefined): SessionMember | undefined {
+  return state?.lastPeerId ? state.members[state.lastPeerId] : undefined;
+}
+
+export default defineChannel<RouteState, Ctx>({
   turnPolicy: "queue",
+  state: INITIAL_STATE,
+  context(state) {
+    return { state };
+  },
+  // Each turn carries its sender as per-delivery state; merge it into the
+  // saved route (a room session collects every member).
+  deliver(payload, ctx) {
+    const turn = payload.state;
+    if (!turn?.lastPeerId || !turn.members) return;
+    ctx.state.conversation = turn.conversation ?? null;
+    ctx.state.lastPeerId = turn.lastPeerId;
+    ctx.state.turnMessageId = turn.turnMessageId ?? null;
+    ctx.state.members = { ...ctx.state.members, ...turn.members };
+  },
   audience({ caller }) {
     return caller.type === "principal" ? "private" : "unknown";
   },
   routes: [
-    POST("/idfon/turn", async (request, { from, resolveSession, attachSession, waitUntil }) => {
+    POST("/idfon/turn", async (request, { from, resolveSession }) => {
       if (!authorized(request)) {
         return Response.json({ error: "unauthorized" }, { status: 401 });
       }
@@ -186,8 +222,6 @@ export default defineChannel({
           return Response.json({ session: "cleared" });
         }
       }
-      // A room is one Eve session shared by all senders. Keep 1:1 sessions
-      // keyed by peer id, while a room session is keyed by conversation.
       const address = sessionAddress(completeTurn);
       const name = attachmentName(completeTurn.text);
       const message = completeTurn.blob_ticket
@@ -205,55 +239,25 @@ export default defineChannel({
             },
           ]
         : completeTurn.text;
-      const auth = authFor(completeTurn);
-      const existing = completeTurn.conversation
-        ? await resolveSession(address)
-        : undefined;
-      let sessionId: string;
-      if (existing) {
-        sessionId = existing.id;
-      } else {
-        const session = await from(address).send(message, { auth });
-        sessionId = session.sessionId;
-      }
-      const target = completeTurn.conversation
-        ? roomTargets.get(completeTurn.conversation) ?? {
-            conversation: completeTurn.conversation,
-            lastPeerId: completeTurn.peer_id,
-            turnMessageId: completeTurn.message_id,
-            members: new Map<string, SessionMember>(),
-          }
-        : sessionTargets.get(sessionId) ?? {
-            conversation: undefined,
-            lastPeerId: completeTurn.peer_id,
-            turnMessageId: completeTurn.message_id,
-            members: new Map<string, SessionMember>(),
-          };
-      target.lastPeerId = completeTurn.peer_id;
-      target.turnMessageId = completeTurn.message_id;
-      target.members.set(completeTurn.peer_id, {
+      const member: SessionMember = {
         messageId: completeTurn.message_id,
         peerId: completeTurn.peer_id,
         endpointId: completeTurn.endpoint_id,
+      };
+      // A room is one Eve session shared by all senders; a 1:1 session is
+      // keyed by peer id. Either way the send is acknowledged only once Eve
+      // has the turn, so the holder closes it in its journal.
+      const delivery = await from(address).send(message, {
+        auth: authFor(completeTurn),
+        idempotencyKey: deliveryKey(completeTurn),
+        state: {
+          conversation: completeTurn.conversation ?? null,
+          lastPeerId: completeTurn.peer_id,
+          turnMessageId: completeTurn.message_id,
+          members: { [completeTurn.peer_id]: member },
+        },
       });
-      sessionTargets.set(sessionId, target);
-      if (completeTurn.conversation) {
-        roomTargets.set(completeTurn.conversation, target);
-        await bridge("/room/member", {
-          conversation: completeTurn.conversation,
-          peer_id: completeTurn.peer_id,
-          endpoint_id: completeTurn.endpoint_id,
-          message_id: completeTurn.message_id,
-        });
-      }
-      if (existing) {
-        waitUntil(
-          attachSession(existing.id).send(message, { auth }).catch((error) =>
-            log.error("room turn failed", { error: String(error), message_id: completeTurn.message_id })
-          )
-        );
-      }
-      return Response.json({ sessionId, address });
+      return Response.json({ sessionId: delivery.sessionId, address });
     }),
     POST("/idfon/status", async (request) => {
       if (!authorized(request)) {
@@ -320,8 +324,7 @@ export default defineChannel({
     // stream position supplies those and the hop stays retry-safe.
     async "content.delta"(event, ctx) {
       if (event.data.kind === "reasoning") return;
-      const target = sessionTargets.get(ctx.session.id);
-      const member = target?.members.get(target.lastPeerId);
+      const member = lastMember(ctx.channel.state);
       if (!member) return;
       await bridge("/stream/append", {
         peer_id: member.peerId,
@@ -335,8 +338,8 @@ export default defineChannel({
       // One reply part, not the whole turn (Eve 1.0 splits text by phase).
       if (event.data.kind !== "text" || event.data.phase !== "reply") return;
       const message = typeof event.data.value === "string" ? event.data.value : "";
-      const target = sessionTargets.get(ctx.session.id);
-      if (!target || !message) {
+      const target = ctx.channel.state;
+      if (!lastMember(target) || !message) {
         // A dropped reply is invisible otherwise: the caller just hears silence.
         log.warn("reply dropped: no session target", {
           session: ctx.session.id, has_message: !!message,
@@ -346,14 +349,14 @@ export default defineChannel({
       await deliverReply(ctx.session.id, target, message);
     },
     async "interaction.opened"(event, ctx) {
-      const target = sessionTargets.get(ctx.session.id);
-      const member = target?.members.get(target.lastPeerId);
+      const target = ctx.channel.state;
+      const member = lastMember(target);
       if (!member) return;
       const { interactionId, request } = event.data;
       if (request.kind === "approval") {
         // Kept apart from input requests so `interaction.settled` can report
         // an authorization result and a question answer through its own path.
-        approvals.add(interactionId);
+        target.approvals = [...target.approvals, interactionId].slice(-64);
         await bridge("/status", {
           in_reply_to: member.messageId,
           event: "authorization.required",
@@ -367,14 +370,15 @@ export default defineChannel({
         request_id: interactionId,
         peer_id: member.peerId,
         endpoint_id: member.endpointId,
-        conversation: target?.conversation,
+        conversation: target.conversation ?? undefined,
         requests: [{ requestId: interactionId, ...request }],
       });
     },
     async "interaction.settled"(event, ctx) {
-      if (!approvals.delete(event.data.interactionId)) return;
-      const target = sessionTargets.get(ctx.session.id);
-      const member = target?.members.get(target.lastPeerId);
+      const target = ctx.channel.state;
+      if (!target.approvals.includes(event.data.interactionId)) return;
+      target.approvals = target.approvals.filter((id) => id !== event.data.interactionId);
+      const member = lastMember(target);
       if (!member) return;
       await bridge("/status", {
         in_reply_to: member.messageId,
@@ -389,14 +393,13 @@ export default defineChannel({
       if (event.data.outcome === "completed") {
         // Tools emitted envelopes but the model wrote no reply text: deliver
         // them alone rather than leak them into the next turn's reply.
-        const target = sessionTargets.get(ctx.session.id);
-        if (target) await deliverReply(ctx.session.id, target, "");
+        const target = ctx.channel.state;
+        if (lastMember(target)) await deliverReply(ctx.session.id, target, "");
         else drainEnvelopes(ctx.session.id);
         return;
       }
       drainEnvelopes(ctx.session.id);
-      const target = sessionTargets.get(ctx.session.id);
-      const member = target?.members.get(target.lastPeerId);
+      const member = lastMember(ctx.channel.state);
       if (!member) return;
       await bridge("/status", {
         in_reply_to: member.messageId,
