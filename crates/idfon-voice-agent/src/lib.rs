@@ -29,7 +29,7 @@ use idfon_core::transport::{IrohTransport, MessageTransport};
 use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent};
 use idfon_live_media::{
     parse_audio_profile, parse_invite, rand_suffix, subscribe_caller, AudioProfile, AudioQueue,
-    CallSession,
+    CallSession, LiveTicket,
 };
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::Value;
@@ -361,15 +361,10 @@ impl LiveCallHandler for VoiceAgentHandler {
 
     fn handle(&self, ctx: LiveCallContext) -> LiveCallFuture {
         // In-call caller text from an app running STT on-device.
+        // Only the active call's caller may speak into it.
         if let Some(text) = caller_text_control(&ctx.text) {
             return Box::pin(async move {
-                let sender = {
-                    active_call()
-                        .lock()
-                        .ok()
-                        .and_then(|handle| handle.as_ref().map(|handle| handle.text.clone()))
-                };
-                if let Some(sender) = sender {
+                if let Some(sender) = caller_text_sender(active_call(), &ctx.sender_peer_id) {
                     let _ = sender.send(text);
                 }
                 Ok(true)
@@ -595,7 +590,11 @@ async fn handle_call(
         return Ok(false);
     };
     if invite.is_stop {
-        stop_active_call(&format!("peer {} hung up", ctx.sender_peer_id));
+        if stop_call_from(active_call(), &ctx.sender_peer_id, invite.ticket.as_ref()) {
+            tracing::info!(target: "idfon.voice", peer_id = %ctx.sender_peer_id, "call stopped: caller hung up");
+        } else {
+            tracing::info!(target: "idfon.voice", peer_id = %ctx.sender_peer_id, "stop ignored: not the active call");
+        }
         return Ok(true);
     }
     if !invite.is_start {
@@ -668,6 +667,8 @@ async fn handle_call(
     .await
     .context("start voice-agent call")?;
     let stop = Arc::clone(&session.stop);
+    let call_stop = Arc::clone(&stop);
+    let caller_ticket = ticket.clone();
     // Caller audio is only needed when the holder runs STT; otherwise the
     // caller runs it on-device and sends text over a live control, so we keep
     // an idle channel (with its sender alive) instead of subscribing.
@@ -679,6 +680,8 @@ async fn handle_call(
     };
     let (text_tx, caller_text) = mpsc::unbounded_channel::<String>();
     *active_call().lock().expect("call mutex poisoned") = Some(CallHandle {
+        peer_id: ctx.sender_peer_id.clone(),
+        ticket: caller_ticket,
         stop: Arc::clone(&stop),
         text: text_tx,
         _caller_keepalive: caller_keepalive,
@@ -726,13 +729,23 @@ async fn handle_call(
             tracing::error!(target: "idfon.voice", backend = %backend.name(), error = %error, "backend failed");
         }
         session.shutdown().await;
+        clear_if_current(active_call(), &call_stop);
         eve_idfon::deltas::unregister(&call_peer);
         tracing::info!(target: "idfon.voice", "call ended");
     });
     Ok(true)
 }
 
+/// The running call. A contact who can call the agent is a stranger to someone
+/// else's call: only this call's caller may stop it or speak into it
+/// (`stop_call_from`, `caller_text_sender`). The sender peer id comes from the
+/// signed message envelope, never from the control's text.
 struct CallHandle {
+    /// The caller's peer id.
+    peer_id: String,
+    /// The caller's media ticket from their start; a stop that names a
+    /// different one (a stale stop from an earlier attempt) is ignored.
+    ticket: LiveTicket,
     stop: Arc<AtomicBool>,
     /// Caller-text sink for `voice_route.stt = client`.
     text: mpsc::UnboundedSender<String>,
@@ -744,6 +757,41 @@ static ACTIVE_CALL: OnceLock<Mutex<Option<CallHandle>>> = OnceLock::new();
 
 fn active_call() -> &'static Mutex<Option<CallHandle>> {
     ACTIVE_CALL.get_or_init(|| Mutex::new(None))
+}
+
+impl CallHandle {
+    /// Whether a stop from `peer` naming `ticket` (absent on an unticketed
+    /// stop) belongs to this call.
+    fn stopped_by(&self, peer: &str, ticket: Option<&LiveTicket>) -> bool {
+        self.peer_id == peer && ticket.is_none_or(|ticket| *ticket == self.ticket)
+    }
+}
+
+/// Ends the call in `slot` when the stop is its caller's; returns whether it did.
+fn stop_call_from(slot: &Mutex<Option<CallHandle>>, peer: &str, ticket: Option<&LiveTicket>) -> bool {
+    let mut slot = slot.lock().expect("call mutex poisoned");
+    if !slot.as_ref().is_some_and(|call| call.stopped_by(peer, ticket)) {
+        return false;
+    }
+    if let Some(call) = slot.take() {
+        call.stop.store(true, Ordering::Relaxed);
+    }
+    true
+}
+
+/// The caller-text sink of the call in `slot`, only for that call's caller.
+fn caller_text_sender(slot: &Mutex<Option<CallHandle>>, peer: &str) -> Option<mpsc::UnboundedSender<String>> {
+    let slot = slot.lock().ok()?;
+    slot.as_ref().filter(|call| call.peer_id == peer).map(|call| call.text.clone())
+}
+
+/// Empties `slot` once its call (named by its stop flag) has ended, unless a
+/// newer call already took the slot.
+fn clear_if_current(slot: &Mutex<Option<CallHandle>>, stop: &Arc<AtomicBool>) {
+    let mut slot = slot.lock().expect("call mutex poisoned");
+    if slot.as_ref().is_some_and(|call| Arc::ptr_eq(&call.stop, stop)) {
+        *slot = None;
+    }
 }
 
 fn stop_active_call(reason: &str) {
@@ -846,6 +894,76 @@ mod tests {
             speak_text("IDFON-SPEAK/1\n{\"text\":\"One.\"}\nIDFON-SPEAK/1\n{\"text\":\"Two.\"}"),
             "One. Two."
         );
+    }
+
+    fn ticket(name: &str) -> LiveTicket {
+        // `ilv1:<lowercase base32 endpoint id>/<path>` (iroh-live's form).
+        let id = iroh::SecretKey::from_bytes(&[7; 32]).public();
+        let (mut bits, mut acc, mut base32) = (0, 0u32, String::new());
+        for byte in id.as_bytes() {
+            acc = (acc << 8) | u32::from(*byte);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                base32.push(b"abcdefghijklmnopqrstuvwxyz234567"[((acc >> bits) & 31) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            base32.push(b"abcdefghijklmnopqrstuvwxyz234567"[((acc << (5 - bits)) & 31) as usize] as char);
+        }
+        format!("ilv1:{base32}/{name}").parse().expect("ticket")
+    }
+
+    fn call_from(peer: &str, name: &str) -> (Mutex<Option<CallHandle>>, Arc<AtomicBool>, mpsc::UnboundedReceiver<String>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (text, text_rx) = mpsc::unbounded_channel();
+        let handle = CallHandle {
+            peer_id: peer.into(),
+            ticket: ticket(name),
+            stop: Arc::clone(&stop),
+            text,
+            _caller_keepalive: None,
+        };
+        (Mutex::new(Some(handle)), stop, text_rx)
+    }
+
+    #[test]
+    fn another_contact_cannot_stop_or_speak_into_the_call() {
+        let (slot, stop, mut text_rx) = call_from("alice", "a1");
+        // Bob's stop, ticketed or not, leaves Alice's call running.
+        assert!(!stop_call_from(&slot, "bob", None));
+        assert!(!stop_call_from(&slot, "bob", Some(&ticket("a1"))));
+        assert!(!stop.load(Ordering::Relaxed));
+        assert!(slot.lock().unwrap().is_some());
+        // Bob's caller text never reaches it.
+        assert!(caller_text_sender(&slot, "bob").is_none());
+        // Alice's does.
+        caller_text_sender(&slot, "alice").expect("caller sink").send("hi".into()).unwrap();
+        assert_eq!(text_rx.try_recv().ok().as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn the_caller_stops_the_call_but_not_with_a_stale_ticket() {
+        let (slot, stop, _text_rx) = call_from("alice", "a2");
+        // A stop from Alice's earlier attempt names its old ticket.
+        assert!(!stop_call_from(&slot, "alice", Some(&ticket("a1"))));
+        assert!(!stop.load(Ordering::Relaxed));
+        // Her stop for this call ends it; so does an unticketed one.
+        assert!(stop_call_from(&slot, "alice", Some(&ticket("a2"))));
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(slot.lock().unwrap().is_none());
+        let (slot, stop, _text_rx) = call_from("alice", "a3");
+        assert!(stop_call_from(&slot, "alice", None));
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn an_ended_call_leaves_the_slot_unless_replaced() {
+        let (slot, stop, _text_rx) = call_from("alice", "a1");
+        clear_if_current(&slot, &Arc::new(AtomicBool::new(false)));
+        assert!(slot.lock().unwrap().is_some(), "another call's end leaves it");
+        clear_if_current(&slot, &stop);
+        assert!(slot.lock().unwrap().is_none());
     }
 
     #[test]
