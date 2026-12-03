@@ -13,6 +13,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_local_relay
 cd "$root"
 
 # The thin idfond links the vendored dylib; a relink can leave a stale ad-hoc

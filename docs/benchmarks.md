@@ -30,13 +30,14 @@ measured on the **real message path** — exactly what a chat/voice turn pays:
 | `stalls` | messages that never acked in 30 s (excluded from percentiles) |
 | `Mbps` | chunked blob transfer + delivery (`send --file`) |
 
-Configs: `n0`, `n0-relay-only`, `idfon` (`https://relay.idfon.net:8443`),
-`idfon-relay-only`. The `*-relay-only` rows force the relay path
-(`IDFON_RELAY_ONLY` drops IP transports — the same knob the apps honor), so
-the relay comparison is honest even on one host; other rows take whatever path
-iroh picks (usually direct on one host). `n0-relay-only` also sets
-`IDFON_RELAY_BULK=any`: the default path policy keeps file data off n0's public
-relays, so without it that row's blob transfer would wait for a direct path.
+Configs: `idfon` (`https://relay.idfon.net:8443`, or `--relay URL`) and
+`idfon-relay-only`. n0's public relays are never measured: idfon never uses
+them. The relay-only row forces the relay path (`IDFON_RELAY_ONLY` drops IP
+transports — the same knob the apps honor), so it measures the relay even on
+one host; the other takes whatever path iroh picks (usually direct on one
+host). `idfon-relay-only` also sets `IDFON_RELAY_BULK=any`: the default path
+policy keeps file data off our free relay, so without it that row's blob
+transfer would wait for a direct path.
 
 ```sh
 scripts/relay-bench.sh --quick        # short smoke run

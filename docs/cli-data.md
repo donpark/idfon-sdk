@@ -80,10 +80,9 @@ The CLI splits transfers into 200 KB chunks:
 
 `put` waits (up to 5 s) for its endpoint to come online before minting the
 ticket, so the ticket carries a usable relay/direct address. A `fetch` may
-still arrive before the sender's first pkarr publish has propagated to the
-n0 discovery infrastructure. `blob::fetch` therefore retries with a
-fresh endpoint (fresh DNS resolver) up to six times, one second apart, with
-a 30 s timeout per download attempt.
+still arrive before the provider is reachable. `blob::fetch` therefore
+retries with a fresh endpoint up to six times, one second apart, with a
+30 s timeout per download attempt.
 
 Each request's `FsStore` is closed with `shutdown()` rather than dropped: a
 background drop can lose the completion state it just wrote (turning every
@@ -205,11 +204,9 @@ idfon get "$(cat ticket.txt)" -o copy.wav --seconds 30
   (default 15 s, max 600 s); it returns when the window ends or the
   broadcast ends.
 - `--no-relay` disables iroh relay transport entirely: subscribers connect
-  straight to the publisher (loopback/LAN), generating no traffic on n0's
-  public relays (which have unspecified rate limits). Without it, n0's
-  public relays serve as the discovery/hole-punch fallback automatically —
-  media always flows directly, so relays never carry stream bytes in this
-  mode.
+  straight to the publisher (loopback/LAN, found by mDNS), generating no
+  relay traffic. Without it, the configured relay (ours; never n0's) is the
+  discovery/hole-punch fallback.
 - `--json` on `live publish` returns the id, name, kind, ticket and a
   wall-clock anchor (`wall_ms`); on a live `get`/`live watch` it includes
   duration, packet count, arrival jitter, and the playback-UX metrics
@@ -285,8 +282,8 @@ subscribers mid-stream.
   ephemeral Vercel Sandbox VMs (forked from a prebuilt snapshot of the
   Linux listener) each capture the stream over the real network and report
   the playback-UX metrics. The publisher runs locally with relays on, so
-  cloud listeners rendezvous through n0's public relays and connect after
-  hole-punch. Requires the `vercel` CLI and a sandbox snapshot.
+  cloud listeners rendezvous through our relay (`IDFON_RELAY_URLS`) and
+  connect after hole-punch. Requires the `vercel` CLI and a sandbox snapshot.
 
 ### Fan-out baselines
 
@@ -319,7 +316,8 @@ Scope and limits of these numbers:
 - Direct-vs-relayed transport was verified by wire capture: running
   `tcpdump` inside a listener sandbox during a capture showed ~580 UDP
   packets from the publisher's home IPv4 (media, direct) versus 9 packets
-  to/from n0 relay + DNS infrastructure (signaling only). A reusable
+  to/from n0 relay + DNS infrastructure (signaling only; measured before
+  idfon moved off n0's relays to its own, 2026-12-03). A reusable
   check: capture with `tcpdump -i any udp -w cap.pcap` in the sandbox
   while listening, then count sources; publisher addresses mean direct,
   `*.relay.n0.iroh.link` addresses mean relayed. A listener-side

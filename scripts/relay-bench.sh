@@ -11,11 +11,11 @@ set -eu
 #                              [--relay URL] [--out FILE]
 #   scripts/relay-bench.sh rtt --to PEER [--socket S] [--count N]
 #
-# matrix runs one fresh daemon pair per relay config (n0, n0-relay-only,
-# idfon, idfon-relay-only) and appends JSONL rows to bench-results/. The
-# *-relay-only rows force the relay path, so the relay comparison is honest
-# even on one host; other rows take whatever path iroh picks. rtt measures a
-# peer through an already-running daemon (its relay config applies).
+# matrix runs one fresh daemon pair per relay config (idfon, idfon-relay-only;
+# never n0's public relays) and appends JSONL rows to bench-results/. The
+# relay-only row forces the relay path, so it measures the relay even on one
+# host; the other takes whatever path iroh picks. rtt measures a peer through
+# an already-running daemon (its relay config applies).
 #
 # Binaries: env IDFON_CLI / IDFOND_BIN, else "$core_target"/release/, else PATH.
 

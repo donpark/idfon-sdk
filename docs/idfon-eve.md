@@ -372,10 +372,10 @@ the endpoint id / ticket; clients dial it.
 
 Honest caveats:
 
-- **Default iroh still uses n0 infrastructure** — public relay + pkarr/DNS
-  discovery (`presets::N0`). That is reachability plumbing, not a public
-  website, but it is not zero external dependency. Relay and discovery can be
-  self-hosted if that matters.
+- **Reachability needs a relay** — idfon's (`IDFON_RELAY_URLS`; there is no
+  default, and n0's public relays and DNS are never used). That is
+  reachability plumbing, not a public website, but it is not zero external
+  dependency. Point it at your own iroh-relay if that matters.
 - **Self-hosted, long-lived process.** The agent's built Nitro server
   (`.output/server/index.mjs`; the serve script runs it directly, without the
   `eve start` wrapper), not a serverless function: the endpoint must stay open.
