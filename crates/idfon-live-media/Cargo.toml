@@ -23,5 +23,5 @@ tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "io-util
 futures-util = "0.3"
 
 [dev-dependencies]
-noq-proto = { version = "1.5", default-features = false }
+noq-proto = { version = "1.6", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
