@@ -229,11 +229,15 @@ manual steps:
 pnpm pair --eve-ticket "$(head -1 ~/.idfon/live-voice/holder.ticket)"
 
 # 2. capability tickets (the holder gates ingress; each app needs the ticket
-#    subject-bound to ITS OWN endpoint id — one file per peer in the home dir):
+#    subject-bound to ITS OWN identity key, the key it signs with
+#    (`daemon.status` → `identity.public_key`), not its endpoint id: they
+#    differ since identities split from endpoints — one file per peer in the
+#    home dir):
 #    mac — launch with the automation arg:
 open -a Idfon --args \
   -pair-ticket "$HOLDER_PID" "$(cat ~/.idfon/live-voice/capability-ticket.json)"
-#    iOS (<IOS_PID> = the iPhone's endpoint id, e.g. from `idfon peer show iphone`):
+#    iOS (<IOS_PID> = the iPhone's identity key; `pnpm agent:pair` reads it
+#    from the phone, since the mac's `iphone` contact can be out of date):
 xcrun devicectl device process launch --device <udid> --terminate-existing \
   com.idfon.ios -- -pair-ticket "$HOLDER_PID" \
   "$(cat ~/.idfon/live-voice/capability-ticket-$IOS_PID.json)"

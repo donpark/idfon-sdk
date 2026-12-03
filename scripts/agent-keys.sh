@@ -66,6 +66,21 @@ rekey() {
   pair "${ordered[@]}"
 }
 
+# phone_identity DEVICE: the iPhone app's active identity key, from its
+# daemon state (empty when the phone is locked or the app is missing).
+phone_identity() {
+  local tmp key=""
+  tmp=$(mktemp -d)
+  if xcrun devicectl device copy from --device "$1" \
+      --domain-type appDataContainer --domain-identifier com.idfon.ios \
+      --source "Library/Application Support/Idfon/daemon/state.json" \
+      --destination "$tmp/state.json" >/dev/null 2>&1; then
+    key=$(jq -r '[.identities[]? | select(.active)][0].public_key // .identities[0].public_key // empty' "$tmp/state.json" 2>/dev/null || true)
+  fi
+  rm -rf "$tmp"
+  printf '%s' "$key"
+}
+
 pair() {
   local agents=() drops=() a h contact pid name
   while [ $# -gt 0 ]; do
@@ -83,8 +98,6 @@ pair() {
   local mac=""
   lsof -t "$socket" >/dev/null 2>&1 && mac=1
   [ -n "$mac" ] || note "no daemon on $socket (mac app not running): skipping the mac"
-  local ios_endpoint=""
-  [ -n "$mac" ] && ios_endpoint=$("$cli" --socket "$socket" peer show iphone --json 2>/dev/null | jq -r '.result.peer.endpoint_id // empty' || true)
 
   local device="${IPHONE_UDID:-${IPHONE_NAME:-}}"
   if [ -z "$device" ]; then
@@ -95,6 +108,13 @@ pair() {
     elif [ -n "$found" ]; then note "several iPhones; set IPHONE_UDID or IPHONE_NAME to pair one (xcrun devicectl list devices)"
     fi
   fi
+
+  # The phone's identity key: the subject its tickets are minted for
+  # (capability-ticket-<key>.json). Read from the phone itself: the mac's
+  # `iphone` contact can name an identity the phone no longer has.
+  local ios_identity=""
+  [ -n "$device" ] && ios_identity=$(phone_identity "$device")
+  [ -n "$device" ] && [ -z "$ios_identity" ] && note "could not read the iPhone's identity (unlocked? app installed?): no tickets for it"
 
   local ios_pairs=() tickets=() monitor="" d want=0
   for d in ${drops[@]+"${drops[@]}"}; do
@@ -117,9 +137,9 @@ pair() {
     fi
     ios_pairs+=(-pair "$contact" "$name")
     want=$((want + 1))
-    if [ -n "$ios_endpoint" ] && [ -s "$h/capability-ticket-$ios_endpoint.json" ]; then
-      if [ "$a" = monitor ]; then monitor="$pid|$h/capability-ticket-$ios_endpoint.json"
-      else tickets+=("$pid|$h/capability-ticket-$ios_endpoint.json"); fi
+    if [ -n "$ios_identity" ] && [ -s "$h/capability-ticket-$ios_identity.json" ]; then
+      if [ "$a" = monitor ]; then monitor="$pid|$h/capability-ticket-$ios_identity.json"
+      else tickets+=("$pid|$h/capability-ticket-$ios_identity.json"); fi
     elif [ -n "$device" ]; then
       note "$a: no iPhone ticket (restart $a with the iphone peer in the mac daemon to mint one)"
     fi

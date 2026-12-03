@@ -17,7 +17,7 @@ use idfon_core::{
     sign_message, sign_message_with_ticket, verify_message, AuthError, CapabilityTicket, TicketSpec,
 };
 use idfon_protocol::{
-    AckStatus, Capability, MessageAck, MessageContent, MessageEnvelope,
+    AckStatus, ApiError, Capability, ErrorCode, MessageAck, MessageContent, MessageEnvelope,
     VoiceMode, VoiceRoute,
 };
 use iroh::{protocol::Router, Endpoint, EndpointAddr, EndpointId};
@@ -1652,7 +1652,7 @@ async fn handle_message(
                         message: error.to_string(),
                     })
                     .await;
-                return Err(TransportError::Failed(error.to_string()));
+                return Ok(error.reject(message.message_id));
             }
         }
     };
@@ -1690,7 +1690,7 @@ async fn handle_message(
                 message: error.to_string(),
             })
             .await;
-        return Err(TransportError::Failed(error.to_string()));
+        return Ok(error.reject(message.message_id));
     }
     if !admit_message(&rate_limits, &message.sender.peer_id).await {
         let error = HolderError::RateLimited;
@@ -1700,7 +1700,7 @@ async fn handle_message(
                 message: error.to_string(),
             })
             .await;
-        return Err(TransportError::Failed(error.to_string()));
+        return Ok(error.reject(message.message_id));
     }
     let attachment = parse_data_envelope(&text);
     // Voice is 1:1 only: track room membership by distinct senders so a
@@ -1724,7 +1724,7 @@ async fn handle_message(
                         message: error.to_string(),
                     })
                     .await;
-                return Err(TransportError::Failed(error.to_string()));
+                return Ok(error.reject(message.message_id));
             }
             if text.starts_with(idfon_protocol::live_control::LIVE_PREFIX) {
                 tracing::info!(
@@ -1747,7 +1747,7 @@ async fn handle_message(
                     message: error.to_string(),
                 })
                 .await;
-            return Err(TransportError::Failed(error.to_string()));
+            return Ok(error.reject(message.message_id));
         }
         seen_guard.insert(key, wire_text);
     }
@@ -2743,6 +2743,31 @@ enum HolderError {
 }
 
 impl HolderError {
+    /// The rejected acknowledgment the sender gets for this refusal, so it
+    /// stops resending what would be refused again (only rate and resource
+    /// limits are worth a retry).
+    fn reject(&self, message_id: idfon_protocol::MessageId) -> MessageAck {
+        let (code, retryable) = match self {
+            Self::Auth(_) | Self::Unauthorized => (ErrorCode::Unauthorized, false),
+            Self::CapabilityDenied | Self::ExpiredTicket | Self::AgentCapabilityDenied => {
+                (ErrorCode::CapabilityDenied, false)
+            }
+            Self::RateLimited => (ErrorCode::RateLimited, true),
+            Self::ResourceLimit => (ErrorCode::Internal, true),
+            Self::IdempotencyConflict => (ErrorCode::IdempotencyKeyConflict, false),
+        };
+        MessageAck {
+            message_id,
+            status: AckStatus::Rejected(ApiError {
+                code,
+                message: self.to_string(),
+                retryable,
+                retry_after_ms: None,
+                next: Vec::new(),
+            }),
+        }
+    }
+
     fn code(&self) -> &'static str {
         match self {
             Self::Auth(_) => "unauthorized",
@@ -2837,6 +2862,26 @@ fn now_seconds() -> u64 {
 mod tests {
     use super::*;
     use idfon_core::sign_message_with_ticket;
+
+    /// A refused caller learns why and stops resending (a closed connection
+    /// read as "invalid acknowledgment" and was retried, 2026-12-03); rate
+    /// and resource limits stay retryable.
+    #[test]
+    fn refusals_reach_the_sender_as_rejected_acks() {
+        let rejected = |error: HolderError| match error.reject("msg-1".into()) {
+            MessageAck { message_id, status: AckStatus::Rejected(error) } => {
+                assert_eq!(message_id, "msg-1");
+                (error.code, error.retryable)
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        };
+        assert_eq!(rejected(HolderError::CapabilityDenied), (ErrorCode::CapabilityDenied, false));
+        assert_eq!(rejected(HolderError::ExpiredTicket), (ErrorCode::CapabilityDenied, false));
+        assert_eq!(rejected(HolderError::Unauthorized), (ErrorCode::Unauthorized, false));
+        assert_eq!(rejected(HolderError::IdempotencyConflict), (ErrorCode::IdempotencyKeyConflict, false));
+        assert_eq!(rejected(HolderError::RateLimited), (ErrorCode::RateLimited, true));
+        assert_eq!(rejected(HolderError::ResourceLimit), (ErrorCode::Internal, true));
+    }
 
     #[test]
     fn generated_message_ids_are_unique_and_prefixed() {
