@@ -924,6 +924,34 @@ fn load_key(path: Option<&Path>, ephemeral: bool) -> Result<IdentityKey> {
     }
 }
 
+/// The blob endpoint's key, kept in the holder's home (`blob.key`, owner-only)
+/// so the endpoint id survives a restart: blob tickets handed out earlier keep
+/// resolving, and a relay that admits endpoints by id (idfon-edge relay-auth)
+/// admits it once.
+fn blob_key(home: &Path) -> Result<iroh::SecretKey> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let path = home.join("blob.key");
+    let key = match std::fs::read_to_string(&path) {
+        Ok(text) => IdentityKey::decode(text.trim())
+            .ok_or_else(|| anyhow!("invalid key in {}: expected 64 hex characters", path.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let key = IdentityKey::generate();
+            std::fs::create_dir_all(home).with_context(|| format!("create {}", home.display()))?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut file| file.write_all(key.encode().as_bytes()))
+                .with_context(|| format!("write {}", path.display()))?;
+            key
+        }
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    Ok(iroh::SecretKey::from_bytes(&key.secret_bytes()))
+}
+
 /// Who answers the holder's turns.
 enum Backend {
     /// The in-process bridge to the agent's Eve server.
@@ -985,6 +1013,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
     );
     let blob_store = FsStore::load(&blob_dir).await.context("load blob store")?;
     let blob_endpoint = idfon_core::relay::endpoint_builder()
+        .secret_key(blob_key(&home)?)
         .bind()
         .await
         .context("bind blob endpoint")?;
@@ -1053,6 +1082,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
     tracing::info!(
         target: "idfon.holder",
         identity = %transport.endpoint().id(),
+        blob = %blob_endpoint.id(),
         "serving"
     );
 
@@ -3243,6 +3273,24 @@ mod tests {
             parse_input_response(&text),
             Some(serde_json::json!([{"requestId": "req", "optionId": "approve"}]))
         );
+    }
+
+    #[test]
+    fn blob_key_is_created_once_and_kept() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = std::env::temp_dir().join(format!("eve-blob-key-{}-{nanos}", std::process::id()));
+        let first = blob_key(&home).unwrap();
+        let second = blob_key(&home).unwrap();
+        assert_eq!(first.public(), second.public());
+        let mode = std::fs::metadata(home.join("blob.key")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::write(home.join("blob.key"), "not hex").unwrap();
+        assert!(blob_key(&home).is_err());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
