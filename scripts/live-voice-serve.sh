@@ -281,7 +281,12 @@ IDFON_BRIDGE_SECRET=$(cat "$bridge_secret_file")
 export IDFON_BRIDGE_SECRET
 
 # Daemon identity = the holder's ticket subject and the peer the apps add.
-daemon_id=$("$cli" --socket "$socket" status --json | jq -r '.result.identity.endpoint_id // .result.identity.public_key // .result.identity.id')
+# The identity key (`public_key`), never the endpoint id: the holder matches
+# a ticket's subject and its allow list against the key a message is signed
+# with (`sender.peer_id`), and since identities split from endpoints (#56)
+# the two differ, so an endpoint-id subject is refused. (A store from before
+# `public_key` was kept has one key for both.)
+daemon_id=$("$cli" --socket "$socket" status --json | jq -r '.result.identity.public_key // .result.identity.endpoint_id // empty')
 [ -n "$daemon_id" ] || { echo "cannot read daemon identity on $socket" >&2; exit 1; }
 
 # Every sender the agent should accept: the daemon itself, every daemon peer,
@@ -291,7 +296,7 @@ daemon_id=$("$cli" --socket "$socket" status --json | jq -r '.result.identity.en
 # also needs its own ticket, minted further down.
 extra_senders() {
   "$cli" --socket "$socket" peer list --json \
-    | jq -r '.result.peers[]? | (.endpoint_id // .id) | select(. != null)' 2>/dev/null
+    | jq -r '.result.peers[]? | .id | select(. != null)' 2>/dev/null
   for f in "$home"/capability-ticket-*.json; do
     [ -e "$f" ] || continue
     basename "$f" .json | sed 's/^capability-ticket-//'
@@ -523,7 +528,7 @@ holder_pid=$(printf '%s' "$contact" | jq -r .id)
   echo "  idfon --socket $socket peer add $holder_pid --name \"$contact_name\" --endpoint-id $holder_pid --endpoint-addr \"\$(head -1 $home/holder.ticket)\""}
   echo "  pnpm pair --eve-ticket \"\$(head -1 $home/holder.ticket)\""
   echo "  open Idfon.app with: -pair-ticket $holder_pid \"\$(cat $home/capability-ticket.json)\""
-  echo "  (iOS: devicectl launch ... -- -pair-ticket $holder_pid \"\$(cat $home/capability-ticket-<ios-endpoint-id>.json)\")"
+  echo "  (iOS: devicectl launch ... -- -pair-ticket $holder_pid \"\$(cat $home/capability-ticket-<ios-identity-key>.json)\")"
 } | tee "$home/pairing.txt"
 
 trap 'kill "$(cat "$home/holder.pid" 2>/dev/null)" "$(cat "$home/eve.pid" 2>/dev/null)" "$(cat "$home/tyger-relay.pid" 2>/dev/null)" "$(cat "$home/live-relay.pid" 2>/dev/null)" "$(cat "$home/agency-provisioner.pid" 2>/dev/null)" 2>/dev/null || true' EXIT

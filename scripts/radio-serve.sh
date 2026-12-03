@@ -7,10 +7,10 @@
 #   scripts/radio-serve.sh radio-wildlife
 #   scripts/radio-serve.sh "Wildlife Hour"
 #
-#   scripts/radio-serve.sh "tech talk" <ios-endpoint-id>
+#   scripts/radio-serve.sh "tech talk" <ios-identity-key>
 #     Also admit one app that has its own identity (the iPhone): the holder
-#     admits senders by endpoint id, and a phone's id is not in the Mac daemon's
-#     peer list. Register it once, then pair the app with `-pair-ticket` (the
+#     admits senders by the identity key they sign with (not their endpoint
+#     id), and a phone's key is not in the Mac daemon's peer list. Register it once, then pair the app with `-pair-ticket` (the
 #     serve script prints that line).
 #
 # State lives in agents/radio/instances/<instance>/ (schedule.json,
@@ -24,9 +24,9 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 station="${1:-}"
-ios_endpoint="${2:-}"
+ios_identity="${2:-}"
 if [ -z "$station" ]; then
-  echo "usage: radio-serve.sh <roster topic|instance|name> [ios-endpoint-id]" >&2
+  echo "usage: radio-serve.sh <roster topic|instance|name> [ios-identity-key]" >&2
   exit 1
 fi
 
@@ -42,14 +42,14 @@ if [ -z "$instance" ] || [ -z "$live_config" ]; then
 fi
 echo "station: $name ($instance)" >&2
 
-# `extra_senders` in the serve script reads capability-ticket-<endpoint>.json
+# `extra_senders` in the serve script reads capability-ticket-<key>.json
 # and mints a subject-bound ticket for each id, so an empty file is enough to
 # register the phone. It must exist before the serve script starts.
-if [ -n "$ios_endpoint" ]; then
+if [ -n "$ios_identity" ]; then
   home="${EVE_VOICE_HOME:-$HOME/.idfon/$instance}"
   mkdir -p "$home"
-  : > "$home/capability-ticket-$ios_endpoint.json"
-  echo "admitting app endpoint: $ios_endpoint" >&2
+  : > "$home/capability-ticket-$ios_identity.json"
+  echo "admitting app identity: $ios_identity" >&2
 fi
 
 export EVE_AGENT="${EVE_AGENT:-llm}"
