@@ -5,7 +5,7 @@
 // self-answering) are **config + persona**, not copied tool implementations.
 //
 // - providers: STT/TTS seam (openai-compatible, command, module)
-// - audio: Ogg Opus → PCM, WAV wrap/parse
+// - audio: voice messages (Ogg Opus or WAV) → PCM, WAV wrap/parse
 // - bridge: blob upload + agent→agent send/await
 // - tools: voiceRelay / voiceTranscribe / voiceSpeak factories
 

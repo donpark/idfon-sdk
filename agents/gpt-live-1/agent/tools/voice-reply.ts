@@ -3,9 +3,9 @@ import { z } from "zod";
 import WebSocket from "ws";
 
 import {
-  opusToPcm24k as toPcm24k,
   putAudio,
   RATE,
+  recordingToPcm24k,
   trimLeadingSilence,
   trimTrailingSilence,
   wavWrap,
@@ -17,8 +17,9 @@ import {
 // voice agent can run; see docs/voice-agent.md). The server-side cascade uses
 // the shared idfon-voice STT/TTS seam instead.
 //
-// Input: the staged recording path (IDFON-RECORDING/1 attachment, Ogg Opus
-// 48k mono) the model saw in the turn. Output: spoken reply audio (WAV blob
+// Input: the staged recording path (IDFON-RECORDING/1 attachment: Ogg Opus
+// 48k mono from agents and the CLI, 16 kHz WAV from the apps) the model saw
+// in the turn. Output: spoken reply audio (WAV blob
 // ticket via the idfon bridge) plus the spoken reply transcript.
 //
 // Provider values come from the channel's `live` metadata (the agent's
@@ -235,13 +236,10 @@ export default defineTool({
         throw new Error(`no staged recording found; attachments dir: ${listing.stdout || listing.stderr || "empty"}`);
       }
     }
-    const opus = await sandbox.readBinaryFile({ path });
-    if (!opus || opus.length < 4) throw new Error(`recording not found at ${path}`);
-    if (Buffer.from(opus.slice(0, 4)).toString("latin1") !== "OggS") {
-      throw new Error("not an Ogg Opus recording");
-    }
+    const recording = await sandbox.readBinaryFile({ path });
+    if (!recording || recording.length < 4) throw new Error(`recording not found at ${path}`);
 
-    const pcmIn = await toPcm24k(opus);
+    const pcmIn = await recordingToPcm24k(recording);
     const reply = await runLiveSession(pcmIn, guidance);
     const wav = wavWrap(reply.pcm);
 

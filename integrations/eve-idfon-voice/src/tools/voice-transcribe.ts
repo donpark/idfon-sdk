@@ -1,7 +1,7 @@
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 
-import { opusToPcm24k, RATE } from "../audio";
+import { RATE, recordingToPcm24k } from "../audio";
 import { createVoiceProvider, engineConfig } from "../providers";
 
 // Self-answering, inbound half: turn the caller's voice memo into text for the
@@ -28,12 +28,12 @@ export function voiceTranscribeTool() {
         path = found.stdout.trim();
         if (!path) throw new Error("no staged voice recording found");
       }
-      const opus = await sandbox.readBinaryFile({ path });
-      if (!opus || opus.length < 4) throw new Error(`recording not found at ${path}`);
+      const recording = await sandbox.readBinaryFile({ path });
+      if (!recording || recording.length < 4) throw new Error(`recording not found at ${path}`);
       const engine = engineConfig();
       const stt = await createVoiceProvider(engine.stt, "stt");
       if (!stt.transcribe) throw new Error(`voice provider '${stt.name}' has no STT`);
-      const transcript = (await stt.transcribe(await opusToPcm24k(opus), RATE)).trim();
+      const transcript = (await stt.transcribe(await recordingToPcm24k(recording), RATE)).trim();
       return { transcript };
     },
   });

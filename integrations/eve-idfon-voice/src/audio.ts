@@ -1,8 +1,11 @@
-// Audio helpers for the TypeScript voice tools: Ogg Opus → s16le PCM, and
-// WAV wrap/parse. Kept dependency-light: the Opus decoder is imported at
+// Audio helpers for the TypeScript voice tools: voice messages (Ogg Opus or
+// the apps' WAV) → s16le PCM, and WAV wrap/parse. Kept dependency-light: the Opus decoder is imported at
 // runtime so the agent builds without it installed.
 
 import { optionalImport } from "./optional";
+import { recordingFormat, wavFileToPcm24k } from "./recording";
+
+export { recordingFormat, wavFileToPcm24k } from "./recording";
 
 export const RATE = 24_000; // s16le mono 24 kHz, the call/memo plane
 
@@ -36,6 +39,22 @@ export async function opusToPcm24k(opus: Uint8Array): Promise<Buffer> {
     out.writeInt16LE(Math.round(Math.max(-1, Math.min(1, v)) * 32767), j * 2);
   }
   return out;
+}
+
+/**
+ * A voice message's audio → s16le mono 24 kHz, by what the bytes are: Ogg
+ * Opus (48 kHz; the CLI and agents send it) or WAV (the iPhone and Mac apps
+ * record 16-bit PCM at 16 kHz, mono or stereo).
+ */
+export async function recordingToPcm24k(bytes: Uint8Array): Promise<Buffer> {
+  switch (recordingFormat(bytes)) {
+    case "ogg-opus":
+      return opusToPcm24k(bytes);
+    case "wav":
+      return wavFileToPcm24k(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), RATE);
+    default:
+      throw new Error("unsupported recording format (expected Ogg Opus or WAV)");
+  }
 }
 
 /** s16le mono PCM → 44-byte WAV container. */
