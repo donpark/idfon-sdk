@@ -187,24 +187,28 @@ function firstLine(error: unknown): string {
   return String(error instanceof Error ? error.message : error).split("\n")[0];
 }
 
-/** The default config matrix: N0 vs the private relay, natural vs forced. */
+/**
+ * The default config matrix: our relay, natural path vs forced relay. n0's
+ * public relays are never measured: idfon never uses them.
+ */
 export async function runMatrix(opts: MatrixOpts): Promise<MatrixRow[]> {
   const relay = opts.relayUrl ?? DEFAULT_RELAY;
   const configs: Array<{ label: string; env: NodeJS.ProcessEnv }> = [
-    { label: "n0", env: {} },
-    // `IDFON_RELAY_BULK=any`: this row measures file throughput through n0's
-    // public relays, which the default `auto` path policy keeps file data off
-    // (idfon-core docs/relay-config.md, "Path policy").
-    { label: "n0-relay-only", env: { IDFON_RELAY_ONLY: "1", IDFON_RELAY_BULK: "any" } },
     { label: "idfon", env: { IDFON_RELAY_URLS: relay } },
-    { label: "idfon-relay-only", env: { IDFON_RELAY_URLS: relay, IDFON_RELAY_ONLY: "1" } },
+    // `IDFON_RELAY_BULK=any`: this row measures file throughput through our
+    // relay, which the default `auto` path policy keeps file data off
+    // (idfon-core docs/relay-config.md, "Path policy").
+    {
+      label: "idfon-relay-only",
+      env: { IDFON_RELAY_URLS: relay, IDFON_RELAY_ONLY: "1", IDFON_RELAY_BULK: "any" },
+    },
   ];
   const rows: MatrixRow[] = [];
   for (const config of configs) {
     const result = await measurePair(config.label, config.env, opts);
     rows.push({
       label: config.label,
-      relay_urls: config.env.IDFON_RELAY_URLS ?? "n0-default",
+      relay_urls: config.env.IDFON_RELAY_URLS,
       relay_only: config.env.IDFON_RELAY_ONLY === "1",
       ...result,
     });

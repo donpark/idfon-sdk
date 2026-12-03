@@ -15,6 +15,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_local_relay
 cd "$root"
 
 # Build the C-FFI dylib first (the thin idfond links it; crates/idfond/build.rs).

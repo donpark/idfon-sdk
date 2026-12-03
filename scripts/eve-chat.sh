@@ -24,6 +24,7 @@ export IDFON_BRIDGE_SECRET="${IDFON_BRIDGE_SECRET:-$(openssl rand -hex 16)}"
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_local_relay
 cd "$root"
 
 model="${EVE_IDFON_MODEL:-anthropic/claude-haiku-4.5}"

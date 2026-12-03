@@ -39,3 +39,51 @@ IDFON_NO_AUTOSTART=${IDFON_NO_AUTOSTART:-1}
 export IDFON_NO_AUTOSTART
 # Runs cargo inside idfon-core (core crates: idfond, iroh-c-ffi, idfon-mcp, …).
 core_cargo() { (cd "$core" && cargo "$@"); }
+
+# Relay selection has no default (idfon-core docs/relay-config.md): a process
+# that binds an endpoint with no relay set fails, and n0's public relays are
+# never used. Agents and servers use idfon's relay, from IDFON_RELAY_URLS in
+# "$root/.env" (see .env.example); tests run a relay on loopback.
+idfon_require_relay() {
+  if [ -z "${IDFON_RELAY_URLS:-}" ]; then
+    echo "error: no relay configured: set IDFON_RELAY_URLS in $root/.env (idfon's relay: https://relay.idfon.net:8443)" >&2
+    exit 1
+  fi
+  export IDFON_RELAY_URLS
+}
+
+# A relay on loopback for tests: iroh-relay --dev (plain HTTP, relay protocol
+# v3), on a free port, never a public relay. Exports IDFON_RELAY_URLS, which
+# wins over .env's. The relay exits with the calling script.
+idfon_local_relay() {
+  if ! command -v iroh-relay >/dev/null 2>&1; then
+    echo "error: iroh-relay not found (cargo install iroh-relay --version 1.6.0 --features server)" >&2
+    exit 1
+  fi
+  local_relay_dir=$(mktemp -d "${TMPDIR:-/tmp}/idfon-relay.XXXXXX")
+  local_relay_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  printf 'enable_relay = true\nenable_quic_addr_discovery = false\nenable_metrics = false\nhttp_bind_addr = "127.0.0.1:%s"\nrelay_urls = ["http://127.0.0.1:%s"]\n' \
+    "$local_relay_port" "$local_relay_port" > "$local_relay_dir/relay.toml"
+  local_relay_parent=$$
+  (
+    iroh-relay --dev --config-path "$local_relay_dir/relay.toml" > "$local_relay_dir/relay.log" 2>&1 &
+    local_relay_pid=$!
+    while kill -0 "$local_relay_parent" 2>/dev/null && kill -0 "$local_relay_pid" 2>/dev/null; do
+      sleep 1
+    done
+    kill "$local_relay_pid" 2>/dev/null
+    rm -rf "$local_relay_dir"
+  ) < /dev/null > /dev/null 2>&1 &
+  local_relay_tries=0
+  until curl -s -o /dev/null "http://127.0.0.1:$local_relay_port/"; do
+    local_relay_tries=$((local_relay_tries + 1))
+    if [ "$local_relay_tries" -ge 50 ]; then
+      echo "error: the local relay did not start:" >&2
+      cat "$local_relay_dir/relay.log" >&2 2>/dev/null
+      exit 1
+    fi
+    sleep 0.1
+  done
+  IDFON_RELAY_URLS="http://127.0.0.1:$local_relay_port"
+  export IDFON_RELAY_URLS
+}

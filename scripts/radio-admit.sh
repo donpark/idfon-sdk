@@ -18,6 +18,7 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_require_relay
 station="${1:-}"
 peer="${2:-}"
 if [ -z "$station" ] || [ -z "$peer" ]; then

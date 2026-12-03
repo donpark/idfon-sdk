@@ -19,6 +19,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_local_relay
 cd "$root"
 
 # The daemon core is reached through the dylib, so build it first (the thin

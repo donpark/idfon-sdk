@@ -10,6 +10,7 @@ set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_local_relay
 cd "$root"
 
   core_cargo build --release -p iroh-c-ffi

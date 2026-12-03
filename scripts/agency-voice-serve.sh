@@ -15,6 +15,7 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_require_relay
 agency_home="${AGENCY_HOME:-$HOME/.idfon/agency}"
 agency_addr_file="$agency_home/holder.ticket"
 [ -s "$agency_addr_file" ] || {

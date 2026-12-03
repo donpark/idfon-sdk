@@ -3029,8 +3029,9 @@ fn start_daemon(socket: &str) -> io::Result<Client> {
                         }
                     }
                     Err(io::Error::other(format!(
-                        "daemon unavailable; tried to start idfond automatically: {}",
-                        last_error.expect("at least one connect attempt")
+                        "daemon unavailable; tried to start idfond automatically: {}{}",
+                        last_error.expect("at least one connect attempt"),
+                        daemon_log_reason(&daemon_log)
                     )))
                 }
                 None => Err(io::Error::new(
@@ -3039,6 +3040,23 @@ fn start_daemon(socket: &str) -> io::Result<Client> {
                 )),
             }
     }
+}
+
+/// Why an auto-started daemon exited, from the last line of its log, with a
+/// fix for the common case: no relay configured (idfon-core has no default).
+fn daemon_log_reason(log: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let Some(last) = text.lines().rev().map(str::trim).find(|line| !line.is_empty()) else {
+        return String::new();
+    };
+    let mut reason = format!("\nidfond: {last}");
+    if text.contains("no relay configured") {
+        reason.push_str(
+            "\nhint: idfon config set relay.urls https://relay.idfon.net:8443 (idfon's relay), \
+             or none for direct paths only",
+        );
+    }
+    reason
 }
 
 /// Infers a mime type from the file extension for common audio/video types.

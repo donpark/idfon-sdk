@@ -32,6 +32,7 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+idfon_require_relay
 # The user's daemon: the CLI may start it (the mac app, else idfond), as before.
 export IDFON_NO_AUTOSTART=0
 cli="${IDFON_CLI:-$core_target/release/idfon}"

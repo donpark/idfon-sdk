@@ -1012,7 +1012,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             .context("bind iroh endpoint")?,
     );
     let blob_store = FsStore::load(&blob_dir).await.context("load blob store")?;
-    let blob_endpoint = idfon_core::relay::endpoint_builder()
+    let blob_endpoint = idfon_core::relay::endpoint_builder()?
         .secret_key(blob_key(&home)?)
         .bind()
         .await
@@ -2502,7 +2502,7 @@ async fn handle_blob_fetch(
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
-        let endpoint = idfon_core::relay::endpoint_builder().bind().await?;
+        let endpoint = idfon_core::relay::endpoint_builder()?.bind().await?;
         let result = fetch_blob_once(&ticket, &endpoint, store, root).await;
         endpoint.close().await;
         match result {

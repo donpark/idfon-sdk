@@ -287,7 +287,7 @@ pub async fn send_control(
 /// security invariant), with iroh-live's media congestion control. Never
 /// iroh-live's `EndpointConfig`: its preset picks `ring`, which is X25519 only.
 pub async fn bind_call_endpoint() -> Result<iroh::Endpoint> {
-    idfon_core::relay::endpoint_builder()
+    idfon_core::relay::endpoint_builder()?
         .transport_config(iroh_live::Congestion::default().transport_config())
         .bind()
         .await
@@ -689,6 +689,12 @@ pub fn rand_suffix() -> String {
 mod tests {
     use super::*;
 
+    /// Direct on loopback: tests never use a public relay. The relay
+    /// selection is per process; every test that binds an endpoint sets it.
+    fn no_relay() {
+        idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+    }
+
     /// A peer's address over loopback, so the tests need no relay or network.
     fn loopback(endpoint: &iroh::Endpoint) -> EndpointAddr {
         let port = endpoint.bound_sockets()[0].port();
@@ -700,6 +706,7 @@ mod tests {
     /// call endpoint until 2026-12-01) picks `ring`, which is X25519 only.
     #[tokio::test]
     async fn call_endpoints_negotiate_hybrid_post_quantum() {
+        no_relay();
         const ALPN: &[u8] = b"idfon-test/pq/0";
         let server = bind_call_endpoint().await.expect("server");
         server.set_alpns(vec![ALPN.to_vec()]);
@@ -733,6 +740,7 @@ mod tests {
     /// its audience: the caller's media endpoint, and nobody else.
     #[tokio::test]
     async fn only_the_caller_can_subscribe_to_the_agent_call() {
+        no_relay();
         let agent = bind_call_endpoint().await.expect("agent");
         let layout = LiveLayout::default();
         let node = Node::new(agent.clone(), layout.config());
