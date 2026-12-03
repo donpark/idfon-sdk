@@ -61,3 +61,10 @@ test("Ogg is told apart, and anything else is refused by name", () => {
   assert.throws(() => wavFileToPcm24k(eightBit), /unsupported WAV/);
   assert.throws(() => wavFileToPcm24k(Buffer.concat([Buffer.from("RIFF\0\0\0\0WAVE")])), /no fmt or data/);
 });
+
+test("a header that would blow the output up is refused", () => {
+  // The sender writes the header: 1 Hz would make a 24 000× larger output.
+  assert.throws(() => wavFileToPcm24k(wav(1, 1, 1000, () => 0)), /unsupported WAV/);
+  assert.throws(() => wavFileToPcm24k(wav(16_000, 64, 10, () => 0)), /unsupported WAV/);
+  assert.throws(() => wavFileToPcm24k(wav(1_000_000, 1, 10, () => 0)), /unsupported WAV/);
+});

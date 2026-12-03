@@ -10,6 +10,11 @@ export function recordingFormat(bytes: Uint8Array): "ogg-opus" | "wav" | undefin
   return undefined;
 }
 
+/** Header bounds for a voice message's WAV: telephone rate up to studio rate, at most 7.1. */
+const MIN_RATE = 8_000;
+const MAX_RATE = 192_000;
+const MAX_CHANNELS = 8;
+
 /**
  * A PCM WAV (16-bit integer or 32-bit float, any rate and channel count) →
  * s16le mono at `outRate` (24 kHz, the voice plane): channels averaged,
@@ -43,7 +48,9 @@ export function wavFileToPcm24k(bytes: Buffer, outRate = 24_000): Buffer {
   const { tag, channels, rate, bits } = format;
   const integer = tag === 1 && bits === 16;
   const float = tag === 3 && bits === 32;
-  if (!(integer || float) || channels < 1 || rate < 1) {
+  // The header comes from whoever sent the message: a rate this low or this
+  // many channels would make the output (or the work) many times the input.
+  if (!(integer || float) || channels < 1 || channels > MAX_CHANNELS || rate < MIN_RATE || rate > MAX_RATE) {
     throw new Error(`unsupported WAV (format ${tag}, ${bits}-bit, ${channels} ch, ${rate} Hz)`);
   }
   const width = bits / 8;
