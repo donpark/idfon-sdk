@@ -31,8 +31,10 @@ idfon peer ──IDFON-RECORDING/1──▶ daemon ──▶ holder ──bridge
   `/workspace/attachments/<sha>/file-<sha>` (extensionless — the channel
   stamps `application/octet-stream`).
 - **`voice_reply` tool** (`agent/tools/voice-reply.ts`): reads the staged
-  Ogg Opus (48 kHz), decodes via WASM (`ogg-opus-decoder`), decimates 2:1 to
-  s16le mono 24 kHz, opens one GPT-Live session
+  recording and turns it into s16le mono 24 kHz (`recordingToPcm24k`): Ogg
+  Opus (48 kHz, from agents and the CLI) decodes via WASM
+  (`ogg-opus-decoder`) and decimates 2:1; the apps' WAV (16-bit PCM, 16 kHz,
+  mono or stereo) is mixed down and resampled. It then opens one GPT-Live session
   (`wss://ai-gateway.vercel.sh/v1/live/sessions`), pumps input at the 20 ms
   pace the protocol expects, collects `session.output_audio.delta` +
   transcripts, closes on reply quiet (energy-keyed — Live streams silence

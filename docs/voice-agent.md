@@ -448,7 +448,7 @@ calls. The shared toolkit lives in **`integrations/eve-idfon-voice`** (npm
   (CLI), `openai-compatible` (cloud or a local server), `module` (dynamic
   import of a provider package), and `kokoro` (via `kokoro-js`). Selected by
   the `IDFON_VOICE_ENGINE` env (JSON), same shape as the Rust engine block.
-- `audio` — Ogg Opus → s16le PCM, WAV wrap/parse.
+- `audio` — voice-message audio (Ogg Opus or the apps' WAV) → s16le PCM, WAV wrap/parse.
 - `turn` — `EnergyEndpointer`, `trimTrailingSilence`, `ClauseBatcher`,
   `stripEnvelopes`, `EchoSuppressor`, backchannel/barge-in helpers.
 - `wrap` — the wrapped-agent target from config; `forwardToWrapped`.

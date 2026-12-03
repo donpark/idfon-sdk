@@ -3,7 +3,7 @@ import { emitEnvelope } from "eve-idfon/outbox";
 import { envelopes } from "eve-idfon/envelopes";
 import { z } from "zod";
 
-import { opusToPcm24k, RATE, wavWrap } from "../audio";
+import { RATE, recordingToPcm24k, wavWrap } from "../audio";
 import { putAudio } from "../bridge";
 import { createVoiceProvider, engineConfig } from "../providers";
 import { forwardToWrapped, wrapTarget } from "../wrap";
@@ -43,9 +43,9 @@ export function voiceRelayTool() {
         path = found.stdout.trim();
         if (!path) throw new Error("no staged voice recording found");
       }
-      const opus = await sandbox.readBinaryFile({ path });
-      if (!opus || opus.length < 4) throw new Error(`recording not found at ${path}`);
-      const pcm = await opusToPcm24k(opus);
+      const recording = await sandbox.readBinaryFile({ path });
+      if (!recording || recording.length < 4) throw new Error(`recording not found at ${path}`);
+      const pcm = await recordingToPcm24k(recording);
 
       const engine = engineConfig();
       const stt = await createVoiceProvider(engine.stt, "stt");
