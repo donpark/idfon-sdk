@@ -141,9 +141,9 @@ Read this before pairing, renaming, rekeying or retiring an agent.
     daemon) is idfon-core's `scripts/mcp-e2e.sh`.
   - `scripts/room-e2e.sh`: one `room send` reaches two members under one
     conversation (runs `pnpm cli build` first).
-  - `scripts/video-e2e.sh`: live H.264 between two daemons, checked with
-    ffprobe (needs ffmpeg). The broadcast half passes; the 1:1 call half
-    fails (CLI daemon-to-daemon calls do not connect).
+  - `scripts/video-e2e.sh`: live H.264 between two daemons, broadcast and
+    1:1 call, checked with ffprobe (needs ffmpeg). `scripts/stream-e2e.sh`
+    is the audio twin.
   - `node scripts/radio-menu-check.mjs`: the radio-world station menu (OPML
     parse, `show=` paths, the `radio-menu` tool's json-render spec).
 - Serving agents (`pnpm agent`, `scripts/live-voice-serve.sh`): read "Serving
