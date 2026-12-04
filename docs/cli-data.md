@@ -240,9 +240,9 @@ idfon call bob --file speech.wav        # blocks until the callee hangs up
   `--from` that is no contact must be an endpoint id, and then only that
   endpoint may call. `--timeout` bounds the wait for a caller (default 120 s).
 - Calls ride the daemon's transport endpoint through a side-channel ALPN, so
-  they do not require a separate port.
-- Known issue: CLI daemon-to-daemon calls do not connect yet (the 1:1 half
-  of `scripts/video-e2e.sh` fails); broadcasts work.
+  they do not require a separate port. The caller dials from its identity's
+  endpoint too: the answer accepts only endpoint ids it knows, so a call
+  from any other endpoint is never picked up.
 
 ### Publisher lifecycle
 
