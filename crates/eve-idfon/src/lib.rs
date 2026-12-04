@@ -474,9 +474,11 @@ struct LivePublisherEntry {
 /// the live-call handlers this build ships; the generic platform build
 /// registers none.
 pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
-    // iroh needs an explicit process-default rustls provider when multiple
-    // provider features are unified in the binary.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Hybrid post-quantum TLS for every client in the holder and the
+    // voice-agent runner (both start here): the speech and LLM providers a
+    // voice agent streams call audio to, the edge, OTLP. Also the explicit
+    // process default iroh needs when ring and aws-lc are both linked.
+    idfon_core::tls::install_process_default();
     // Holder diagnostics, the bridge's lines included, go to IDFON_LOG_FILE
     // when set (the serve scripts point it at the instance's `holder.log`),
     // else /tmp/idfon-holder-<pid>.log; IDFON_LOG/RUST_LOG/IROH_C_LOG control

@@ -72,6 +72,13 @@ model-chosen value as attacker-chosen.
   endpoint, under a random name; never `LiveLayout::publish`, which offers it
   to every peer. Tests: `call_endpoints_negotiate_hybrid_post_quantum`,
   `only_the_caller_can_subscribe_to_the_agent_call`.
+- **The holder's TLS clients prefer hybrid post-quantum key exchange.**
+  `eve_idfon::run` (the holder and the voice-agent runner) installs
+  `idfon_core::tls::install_process_default()` before anything else, so the
+  websockets and HTTPS to speech and LLM providers, which carry call audio
+  and transcripts, offer X25519MLKEM768 first. Never install `ring` as the
+  rustls provider (it has no ML-KEM). Test (idfon-core):
+  `the_process_default_prefers_hybrid`.
 - **Keys and secrets.** Generate keys and secrets with `openssl rand` under
   `umask 077` and keep the files 0600; never `$RANDOM` (eleven holder keys
   made that way were brute-forceable). Pass secrets by environment or file,

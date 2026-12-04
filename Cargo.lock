@@ -1450,7 +1450,6 @@ dependencies = [
  "iroh",
  "iroh-blobs",
  "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -2547,7 +2546,6 @@ dependencies = [
  "idfon-radio",
  "idfon-voice",
  "iroh",
- "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -2690,7 +2688,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "iroh"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
+source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
 dependencies = [
  "backon",
  "blake3",
@@ -2739,7 +2737,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
+source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2800,7 +2798,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
+source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3016,7 +3014,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=0d81cfea9eeaca168348defba1346e64ea356fb1#0d81cfea9eeaca168348defba1346e64ea356fb1"
+source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
 dependencies = [
  "blake3",
  "bytes",
