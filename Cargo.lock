@@ -2688,7 +2688,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "iroh"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
+source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
 dependencies = [
  "backon",
  "blake3",
@@ -2737,7 +2737,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
+source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2798,7 +2798,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
+source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -3014,7 +3014,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=83d436e60596ce68866acd77dad6f06e86967c6a#83d436e60596ce68866acd77dad6f06e86967c6a"
+source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
 dependencies = [
  "blake3",
  "bytes",
@@ -4392,7 +4392,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=b7833c6234ed18150f6f82db5943bd233257594d#b7833c6234ed18150f6f82db5943bd233257594d"
+source = "git+https://github.com/donpark/noq?rev=b9ef07cea13073fd5f8f28f42d76f1403ad373a1#b9ef07cea13073fd5f8f28f42d76f1403ad373a1"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4413,7 +4413,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=b7833c6234ed18150f6f82db5943bd233257594d#b7833c6234ed18150f6f82db5943bd233257594d"
+source = "git+https://github.com/donpark/noq?rev=b9ef07cea13073fd5f8f28f42d76f1403ad373a1#b9ef07cea13073fd5f8f28f42d76f1403ad373a1"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -4441,7 +4441,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=b7833c6234ed18150f6f82db5943bd233257594d#b7833c6234ed18150f6f82db5943bd233257594d"
+source = "git+https://github.com/donpark/noq?rev=b9ef07cea13073fd5f8f28f42d76f1403ad373a1#b9ef07cea13073fd5f8f28f42d76f1403ad373a1"
 dependencies = [
  "cfg_aliases",
  "libc",
