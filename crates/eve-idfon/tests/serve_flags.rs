@@ -72,7 +72,7 @@ fn the_holder_refuses_chat_model_without_a_key() {
 fn serve_takes_a_home_and_exactly_one_backend() {
     let home = temp("home-shape");
     let home_arg = home.to_str().unwrap();
-    let cases: [&[&str]; 9] = [
+    let cases: [&[&str]; 11] = [
         // None.
         &["--home", home_arg],
         // Both.
@@ -85,6 +85,9 @@ fn serve_takes_a_home_and_exactly_one_backend() {
         &["--home", home_arg, "--eve-url", "http://127.0.0.1:9"],
         &["--home", home_arg, "--chat-instructions-file", "/dev/null"],
         &["--home", home_arg, "--eve-url", "http://127.0.0.1:9", "--port", "1", "--chat-url", "http://127.0.0.1:9"],
+        &["--home", home_arg, "--chat-forget-after", "86400"],
+        // A zero limit.
+        &["--home", home_arg, "--chat-model", "openai/x", "--chat-api-key-env", KEY_ENV, "--chat-forget-after", "0"],
         // The external socket client is gone.
         &["--home", home_arg, "--ipc-socket", "/tmp/x.sock"],
     ];

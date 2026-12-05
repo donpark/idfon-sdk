@@ -16,11 +16,12 @@ a handler — see `crates/idfon-voice-agent`.
   (`src/bridge.rs`); the secret comes only from `IDFON_BRIDGE_SECRET`, and the
   holder refuses to start without it.
 - `--chat-model MODEL [--chat-instructions-file FILE] [--chat-url URL]
-  [--chat-api-key-env NAME]` answers turns in the holder through an
-  OpenAI-compatible chat endpoint (AI Gateway and `AI_GATEWAY_API_KEY` by
-  default; the key only from the environment), with history per peer and
-  conversation in `<home>/chat/` (`src/chat.rs`). No Eve, no tools, no bridge
-  port.
+  [--chat-api-key-env NAME] [--chat-forget-after SECONDS]` answers turns in
+  the holder through an OpenAI-compatible chat endpoint (AI Gateway and
+  `AI_GATEWAY_API_KEY` by default; the key only from the environment), with
+  history per peer and conversation in `<home>/chat/` (`src/chat.rs`),
+  forgotten that many seconds after a conversation's last message when
+  `--chat-forget-after` is set. No Eve, no tools, no bridge port.
 
 - **Kind:** binary (`eve-idfon`)
 - **Read more:** `docs/idfon-eve.md`

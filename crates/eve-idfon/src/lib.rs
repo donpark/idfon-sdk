@@ -126,6 +126,17 @@ enum Mode {
         /// argv) [default: AI_GATEWAY_API_KEY].
         #[arg(long, value_name = "NAME", requires = "chat_model", conflicts_with = "eve_url")]
         chat_api_key_env: Option<String>,
+        /// Forget a chat conversation once this many seconds pass after its
+        /// last message: its history file is deleted, and its next message
+        /// starts with no context [default: never].
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            requires = "chat_model",
+            conflicts_with = "eve_url",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        chat_forget_after: Option<u64>,
         /// Permit only these verified sender peer IDs. Repeat for multiple peers.
         #[arg(long = "allow", value_name = "PEER_ID")]
         allow: Vec<String>,
@@ -501,6 +512,7 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
             chat_instructions_file,
             chat_url,
             chat_api_key_env,
+            chat_forget_after,
             allow,
             allow_file,
             ephemeral,
@@ -520,7 +532,8 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
                     chat_instructions_file.as_deref(),
                     chat_url,
                     chat_api_key_env,
-                )?),
+                )?
+                .with_forget_after(chat_forget_after.map(Duration::from_secs))),
                 _ => anyhow::bail!("serve takes --eve-url URL --port PORT, or --chat-model MODEL"),
             };
             let blob_dir = blob_dir.unwrap_or_else(|| home.join("blobs"));

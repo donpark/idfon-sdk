@@ -198,7 +198,8 @@ the Eve server (`scripts/eve-durable-e2e.sh`):
   `127.0.0.1:PORT`. For agents that use tools, a sandbox, approvals or
   workflows, and for anything that calls the bridge routes.
 - **`chat`**: `--chat-model MODEL [--chat-instructions-file FILE]
-  [--chat-url URL] [--chat-api-key-env NAME]`. The holder answers each turn
+  [--chat-url URL] [--chat-api-key-env NAME] [--chat-forget-after SECONDS]`.
+  The holder answers each turn
   itself with one OpenAI-compatible `/chat/completions` call
   (`crates/eve-idfon/src/chat.rs`): no Eve, no Node, no tools. The defaults
   are AI Gateway (`https://ai-gateway.vercel.sh/v1`), the key in
@@ -247,6 +248,19 @@ before it goes out; if the holder dies in between, that reply is not sent
 again. Turns in one conversation are answered one at a time, in order;
 different conversations run in parallel. `scripts/eve-holder-e2e.sh` runs it
 end to end against a mock model, a holder restart included.
+
+**Forgetting.** By default history is kept for good (the last 12 turns).
+`--chat-forget-after SECONDS` (a whole number, at least 1; e.g. `86400` for
+24 hours) forgets a conversation once that long has passed since its file
+was last written, which happens when a turn comes in and when it is
+answered: the file is deleted and the conversation leaves memory, so the
+next message starts with no context. The holder deletes stale files at
+startup, open turns included (they are stale too; their senders get no
+reply), and while running sweeps every quarter of the limit, at most a
+minute apart, so a file outlives its limit by at most about a minute. A turn
+that arrives for a stale conversation forgets it first, sweep or not. A
+conversation with a turn being answered is never forgotten; the limit counts
+again from that answer. Once forgotten, a resent message id is a new turn.
 
 ## Auth: peer identity as principal
 
