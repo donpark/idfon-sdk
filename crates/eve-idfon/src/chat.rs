@@ -20,6 +20,18 @@
 //! every turn left open, and a resent message id already in the file is acked
 //! again and never answered twice.
 //!
+//! Forgetting (`--chat-forget-after`, off by default): a conversation whose
+//! file has gone [`ChatConfig::with_forget_after`]'s limit without a write is
+//! forgotten: its file is deleted and it leaves memory, so its next message
+//! starts with no context (and a resend of a forgotten message id is a new
+//! turn). The file's mtime is the last write: a turn coming in or being
+//! answered. [`ChatBackend::open`] deletes stale files, open turns and all
+//! (they are stale too); while running, a sweep every quarter of the limit
+//! (at most a minute) deletes the rest, and a turn arriving for a stale
+//! conversation forgets it first, whether the sweep has run or not. A
+//! conversation with an open turn is never forgotten; it is checked again
+//! once answered.
+//!
 //! Turns in one conversation are answered one at a time, in order; different
 //! conversations run in parallel. Message text is never logged.
 
@@ -52,6 +64,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// A conversation with nothing to answer for this long leaves memory; its
 /// history stays on disk.
 const IDLE: Duration = Duration::from_secs(300);
+/// The longest gap between forgetting sweeps: a stale file outlives its
+/// limit by at most this (plus a sweep's own time).
+const MAX_SWEEP_EVERY: Duration = Duration::from_secs(60);
 
 /// The model the chat backend calls. The API key comes from an environment
 /// variable, never argv.
@@ -61,6 +76,9 @@ pub struct ChatConfig {
     url: String,
     api_key: String,
     instructions: String,
+    /// Forget a conversation this long after its last write; `None` keeps
+    /// history for good.
+    forget_after: Option<Duration>,
 }
 
 impl ChatConfig {
@@ -100,7 +118,16 @@ impl ChatConfig {
             url: url.trim_end_matches('/').to_owned(),
             api_key,
             instructions,
+            forget_after: None,
         })
+    }
+
+    /// Forget each conversation once it has gone `limit` without a write
+    /// (`--chat-forget-after`; see the module doc). `None`, the default,
+    /// keeps history for good.
+    pub fn with_forget_after(mut self, limit: Option<Duration>) -> Self {
+        self.forget_after = limit;
+        self
     }
 }
 
@@ -214,6 +241,31 @@ fn write_history(path: &Path, history: &History) -> Result<()> {
     fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))
 }
 
+/// Whether the file at `path` was last written `limit` or longer ago. Not
+/// when it is missing or its mtime is in the future.
+fn written_before(path: &Path, limit: Duration) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|written| written.elapsed().ok())
+        .is_some_and(|age| age >= limit)
+}
+
+/// Deletes a forgotten conversation's file. A file that cannot be deleted
+/// is still never read back in ([`Chat::conversation`]).
+fn delete_history(path: &Path, name: &str) {
+    if let Err(error) = fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(target: "idfon.chat", file = %name, error = %error, "forgotten chat history not deleted");
+        }
+    }
+}
+
+/// How often the running backend looks for conversations to forget.
+fn sweep_every(limit: Duration) -> Duration {
+    (limit / 4).clamp(Duration::from_millis(10), MAX_SWEEP_EVERY)
+}
+
 #[cfg(unix)]
 fn owner_only(file: &File, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -253,12 +305,14 @@ pub struct ChatBackend {
 }
 
 impl ChatBackend {
-    /// Opens `<home>/chat` and finds the turns the last run left open. Before
-    /// the holder binds anything, so a bad home fails the start at once.
+    /// Opens `<home>/chat`, forgets the conversations past `forget_after`,
+    /// and finds the turns the last run left open. Before the holder binds
+    /// anything, so a bad home fails the start at once.
     pub fn open(config: ChatConfig, home: &Path) -> Result<Self> {
         let dir = home.join("chat");
         private_dir(&dir)?;
         let mut open = Vec::new();
+        let mut forgotten = 0;
         for entry in fs::read_dir(&dir)?.flatten() {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -270,6 +324,11 @@ impl ChatBackend {
             if !name.ends_with(".json") {
                 continue;
             }
+            if config.forget_after.is_some_and(|limit| written_before(&path, limit)) {
+                delete_history(&path, &name);
+                forgotten += 1;
+                continue;
+            }
             match read_history(&path) {
                 Ok(history) if history.turns.iter().any(Turn::is_open) => open.push((name, history)),
                 Ok(_) => {}
@@ -277,6 +336,9 @@ impl ChatBackend {
                     tracing::warn!(target: "idfon.chat", file = %name, error = %format!("{error:#}"), "unreadable chat history skipped");
                 }
             }
+        }
+        if forgotten > 0 {
+            tracing::info!(target: "idfon.chat", forgotten, "forgot idle chat conversations");
         }
         Ok(Self { config, dir, open })
     }
@@ -296,6 +358,7 @@ impl ChatBackend {
             target: "idfon.chat",
             model = %self.config.model,
             open = self.open.len(),
+            forget_after_secs = self.config.forget_after.map(|limit| limit.as_secs()),
             "chat backend ready"
         );
         let chat = Arc::new(Chat {
@@ -310,8 +373,26 @@ impl ChatBackend {
             let conversation = chat.start(name.clone(), history);
             conversations.insert(name, conversation);
         }
+        if let Some(limit) = chat.config.forget_after {
+            tokio::spawn(sweep(Arc::downgrade(&chat), sweep_every(limit)));
+        }
         tokio::spawn(Arc::clone(&chat).dispatch(from_holder));
         Ok(())
+    }
+}
+
+/// Forgets stale conversations every `every`, while the backend lives.
+async fn sweep(chat: std::sync::Weak<Chat>, every: Duration) {
+    let mut ticks = tokio::time::interval(every);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The first tick is at once, and `open` has just swept.
+    ticks.tick().await;
+    loop {
+        ticks.tick().await;
+        let Some(chat) = chat.upgrade() else {
+            return;
+        };
+        chat.sweep();
     }
 }
 
@@ -334,7 +415,8 @@ struct Conversation {
 
 struct State {
     history: History,
-    /// Its worker stopped and it left the map: a turn goes to a fresh one.
+    /// It left the map (idle, or forgotten) and its worker stops: a turn
+    /// goes to a fresh one.
     retired: bool,
 }
 
@@ -390,29 +472,83 @@ impl Chat {
     }
 
     /// The conversation in memory, loaded from disk (or new) if it is not.
+    /// One past `forget_after` is forgotten first.
     fn conversation(self: &Arc<Self>, peer_id: &str, conversation: &str) -> Arc<Conversation> {
         let name = file_name(peer_id, conversation);
         let mut conversations = locked(&self.conversations);
+        let forgotten = self.forget_if_stale(&mut conversations, &name);
         if let Some(existing) = conversations.get(&name) {
             return Arc::clone(existing);
         }
         let path = self.dir.join(&name);
-        let history = match read_history(&path) {
-            Ok(history) => history,
-            Err(error) => {
-                if path.exists() {
-                    tracing::warn!(target: "idfon.chat", file = %name, error = %format!("{error:#}"), "unreadable chat history replaced");
-                }
-                History {
-                    peer_id: peer_id.to_owned(),
-                    conversation: conversation.to_owned(),
-                    turns: Vec::new(),
-                }
-            }
+        let saved = if forgotten {
+            None
+        } else {
+            read_history(&path)
+                .map_err(|error| {
+                    if path.exists() {
+                        tracing::warn!(target: "idfon.chat", file = %name, error = %format!("{error:#}"), "unreadable chat history replaced");
+                    }
+                })
+                .ok()
         };
+        let history = saved.unwrap_or_else(|| History {
+            peer_id: peer_id.to_owned(),
+            conversation: conversation.to_owned(),
+            turns: Vec::new(),
+        });
         let entry = self.start(name.clone(), history);
         conversations.insert(name, Arc::clone(&entry));
         entry
+    }
+
+    /// Whether conversation `name`'s file is past `forget_after`.
+    fn stale(&self, name: &str) -> bool {
+        self.config
+            .forget_after
+            .is_some_and(|limit| written_before(&self.dir.join(name), limit))
+    }
+
+    /// Forgets conversation `name` if it is stale and has no open turn: out
+    /// of memory, its worker stopped, its file deleted. The caller holds the
+    /// map lock, so nothing loads it meanwhile, and the state lock is held
+    /// while checking, so no turn comes in meanwhile.
+    fn forget_if_stale(&self, conversations: &mut HashMap<String, Arc<Conversation>>, name: &str) -> bool {
+        if let Some(entry) = conversations.get(name).cloned() {
+            let mut state = locked(&entry.state);
+            if state.history.turns.iter().any(Turn::is_open) || !self.stale(name) {
+                return false;
+            }
+            state.retired = true;
+            drop(state);
+            conversations.remove(name);
+            entry.wake.notify_one();
+        } else if !self.stale(name) {
+            return false;
+        }
+        delete_history(&self.dir.join(name), name);
+        true
+    }
+
+    /// Forgets every stale conversation without an open turn.
+    fn sweep(&self) {
+        let Ok(entries) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut forgotten = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // Checked again under the locks: a turn may come in meanwhile.
+            if name.ends_with(".json")
+                && self.stale(&name)
+                && self.forget_if_stale(&mut locked(&self.conversations), &name)
+            {
+                forgotten += 1;
+            }
+        }
+        if forgotten > 0 {
+            tracing::info!(target: "idfon.chat", forgotten, "forgot idle chat conversations");
+        }
     }
 
     /// A conversation and its worker. The caller puts it in the map.
@@ -430,16 +566,27 @@ impl Chat {
         entry
     }
 
-    /// Answers one conversation's open turns, oldest first.
+    /// Answers one conversation's open turns, oldest first, until it is
+    /// retired.
     async fn work(self: Arc<Self>, entry: Arc<Conversation>) {
         loop {
-            let next = locked(&entry.state).history.next();
+            let next = {
+                let state = locked(&entry.state);
+                if state.retired {
+                    return;
+                }
+                state.history.next()
+            };
             let Some(next) = next else {
                 tokio::select! {
                     () = entry.wake.notified() => continue,
                     () = tokio::time::sleep(IDLE) => {
                         let mut conversations = locked(&self.conversations);
                         let mut state = locked(&entry.state);
+                        if state.retired {
+                            // Forgotten: the map may hold a fresh one by now.
+                            return;
+                        }
                         if state.history.next().is_none() {
                             state.retired = true;
                             conversations.remove(&entry.name);
@@ -635,11 +782,16 @@ mod tests {
     }
 
     fn start(model: &FakeModel, home: &Path) -> Holder {
+        start_with(model, home, None)
+    }
+
+    fn start_with(model: &FakeModel, home: &Path, forget_after: Option<Duration>) -> Holder {
         let config = ChatConfig {
             model: "test/model".into(),
             url: model.url.clone(),
             api_key: KEY.into(),
             instructions: "be brief".into(),
+            forget_after,
         };
         let (to_chat, from_holder) = mpsc::channel(64);
         let (to_holder, from_chat) = mpsc::channel(64);
@@ -713,6 +865,23 @@ mod tests {
 
     fn history(home: &Path, peer: &str, conversation: &str) -> History {
         read_history(&home.join("chat").join(file_name(peer, conversation))).unwrap()
+    }
+
+    const DAY: Duration = Duration::from_secs(24 * 3600);
+
+    /// Sets a conversation file's mtime as if it was last written `ago`.
+    fn backdate(home: &Path, peer: &str, conversation: &str, ago: Duration) {
+        let path = home.join("chat").join(file_name(peer, conversation));
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - ago).unwrap();
+    }
+
+    async fn eventually(what: &str, done: impl Fn() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !done() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]
@@ -941,6 +1110,113 @@ mod tests {
         model.next_request().await;
     }
 
+    #[tokio::test]
+    async fn a_stale_conversation_is_forgotten_at_startup_open_turns_and_all() {
+        let home = temp_home("forget-startup");
+        let mut model = fake_model(true).await;
+        let dir = home.join("chat");
+        private_dir(&dir).unwrap();
+        let stale = History {
+            peer_id: "p".into(),
+            conversation: "c".into(),
+            turns: vec![
+                Turn::Answered { id: "p:m1".into(), text: "hi".into(), reply: "hello".into() },
+                Turn::Open { id: "p:m2".into(), text: "still there?".into() },
+            ],
+        };
+        write_history(&dir.join(file_name("p", "c")), &stale).unwrap();
+        backdate(&home, "p", "c", DAY + Duration::from_secs(60));
+        let fresh = History {
+            peer_id: "q".into(),
+            conversation: String::new(),
+            turns: vec![
+                Turn::Answered { id: "q:m1".into(), text: "hey".into(), reply: "hi there".into() },
+                Turn::Open { id: "q:m2".into(), text: "and you?".into() },
+            ],
+        };
+        write_history(&dir.join(file_name("q", "")), &fresh).unwrap();
+        backdate(&home, "q", "", DAY - Duration::from_secs(60));
+        let mut holder = start_with(&model, &home, Some(DAY));
+        // Only the fresh one's open turn is answered, with its history.
+        assert_eq!(holder.reply("q:m2").await, "re: and you?");
+        assert_eq!(FakeModel::context(&model.next_request().await), vec![("hey".into(), "hi there".into())]);
+        holder.quiet().await;
+        assert!(!dir.join(file_name("p", "c")).exists());
+        // The stale one's next message starts with no context.
+        holder.send(turn("p", Some("c"), "m3", "hello?")).await;
+        holder.ack_and_reply("p:m3").await;
+        assert!(FakeModel::context(&model.next_request().await).is_empty());
+        assert_eq!(history(&home, "p", "c").turns.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_turn_for_a_stale_conversation_starts_fresh_before_any_sweep() {
+        let home = temp_home("forget-arrive");
+        let mut model = fake_model(true).await;
+        {
+            let mut holder = start(&model, &home);
+            holder.send(turn("p", None, "m1", "hello")).await;
+            holder.ack_and_reply("p:m1").await;
+            model.next_request().await;
+        }
+        backdate(&home, "p", "", 2 * DAY);
+        // Off by default: a stale file is read back.
+        {
+            let mut holder = start(&model, &home);
+            holder.send(turn("p", None, "m2", "again")).await;
+            holder.ack_and_reply("p:m2").await;
+            assert_eq!(FakeModel::context(&model.next_request().await), vec![("hello".into(), "re: hello".into())]);
+        }
+        // Written just now, so kept; then stale while in memory, with the
+        // first sweep a minute away.
+        let mut holder = start_with(&model, &home, Some(DAY));
+        holder.send(turn("p", None, "m3", "more")).await;
+        holder.ack_and_reply("p:m3").await;
+        assert_eq!(FakeModel::context(&model.next_request().await).len(), 2);
+        backdate(&home, "p", "", DAY);
+        holder.send(turn("p", None, "m4", "anyone?")).await;
+        assert_eq!(holder.ack_and_reply("p:m4").await, ("accepted".into(), "re: anyone?".into()));
+        assert!(FakeModel::context(&model.next_request().await).is_empty());
+        assert_eq!(
+            history(&home, "p", "").turns,
+            vec![Turn::Answered { id: "p:m4".into(), text: "anyone?".into(), reply: "re: anyone?".into() }]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sweep_forgets_idle_conversations_but_not_one_being_answered() {
+        let home = temp_home("forget-sweep");
+        let mut model = fake_model(false).await;
+        // Swept every 100 ms.
+        let limit = Duration::from_millis(400);
+        let mut holder = start_with(&model, &home, Some(limit));
+        let path = home.join("chat").join(file_name("p", ""));
+        holder.send(turn("p", None, "m1", "hello")).await;
+        assert_eq!(holder.ack("p:m1").await, "accepted");
+        model.next_request().await;
+        // Past the limit with the turn still at the model: kept, and a resend
+        // is not a new turn.
+        tokio::time::sleep(limit * 2).await;
+        assert!(path.exists());
+        holder.send(turn("p", None, "m1", "hello")).await;
+        assert_eq!(holder.ack("p:m1").await, "accepted");
+        model.gate.add_permits(10);
+        assert_eq!(holder.reply("p:m1").await, "re: hello");
+        // Answered, then idle past the limit: the file goes, and memory with it.
+        eventually("the file is deleted", || !path.exists()).await;
+        holder.send(turn("p", None, "m2", "again")).await;
+        assert_eq!(holder.ack_and_reply("p:m2").await, ("accepted".into(), "re: again".into()));
+        assert!(FakeModel::context(&model.next_request().await).is_empty());
+        assert!(model.requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn sweeps_run_every_quarter_limit_at_most_a_minute_apart() {
+        assert_eq!(sweep_every(Duration::from_secs(40)), Duration::from_secs(10));
+        assert_eq!(sweep_every(DAY), MAX_SWEEP_EVERY);
+        assert!(sweep_every(Duration::ZERO) > Duration::ZERO);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn history_files_are_owner_only() {
@@ -975,6 +1251,8 @@ mod tests {
         assert_eq!(config.url, "https://g.test/v1");
         assert_eq!(config.api_key, "k");
         assert_eq!(config.instructions, DEFAULT_INSTRUCTIONS);
+        assert_eq!(config.forget_after, None);
+        assert_eq!(config.with_forget_after(Some(DAY)).forget_after, Some(DAY));
         assert!(ChatConfig::build("m".into(), None, Some("not a url".into()), Some("MY_KEY".into()), env).is_err());
     }
 }
