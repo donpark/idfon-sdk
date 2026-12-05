@@ -499,8 +499,14 @@ Q "$F" peer add "$G_PID" --name phone --endpoint-id "$G_EP" --endpoint-addr "$G_
 Q "$G" peer add "$F_PID" --name agent --endpoint-id "$F_EP" --endpoint-addr "$F_ADDR" --json >/dev/null
 Q "$F" access allow "$G_PID" message.send message.receive --json >/dev/null
 Q "$G" access allow "$F_PID" message.send message.receive --json >/dev/null
-DOORBELL_KEY=$(head -c 32 /dev/urandom | base64)
-Q "$G" send agent --text "$(printf 'IDFON-DOORBELL/1\nkey=%s' "$DOORBELL_KEY")" --json >/dev/null
+# An X-Wing public key, which the daemon checks: ML-KEM-768's 1152 bytes of
+# 12-bit coefficients below 3329 and its 32-byte seed, then X25519's 32 bytes.
+DOORBELL_KEY=$(python3 -c '
+import base64, os
+c = [int.from_bytes(os.urandom(2), "little") % 3329 for _ in range(768)]
+ek = b"".join(bytes([a & 255, a >> 8 | (b & 15) << 4, b >> 4]) for a, b in zip(c[::2], c[1::2]))
+print(base64.b64encode(ek + os.urandom(64)).decode())')
+Q "$G" send agent --text "$(printf 'IDFON-DOORBELL/2\nkey=%s' "$DOORBELL_KEY")" --json >/dev/null
 kept=""
 for _ in $(seq 1 50); do
   kept=$(Q "$F" peer show phone --json | jq -r '.result.peer.doorbell_key // empty')
