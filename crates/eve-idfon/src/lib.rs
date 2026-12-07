@@ -1693,7 +1693,7 @@ async fn handle_message(
     let (text, a2a_depth) = parse_a2a_envelope(&wire_text)
         .map(|envelope| (envelope.text, Some(envelope.depth)))
         .unwrap_or((wire_text.clone(), None));
-    let text = strip_mention_envelope(&text);
+    let text = strip_annotation_envelopes(&text);
     if a2a_depth.is_some()
         && !ticket
             .capabilities()
@@ -2324,27 +2324,38 @@ fn ambient_envelope(text: &str) -> Option<&'static str> {
     AMBIENT.into_iter().find(|name| *name == first)
 }
 
-/// A group message's text without the `IDFON-MENTION/1` envelope after it
-/// (who it names, idfon-core docs/chat-envelopes.md): the text already reads
-/// "@Name", and the envelope's base64 line is noise to the agent. The
-/// envelope is two lines, its header and `payload=`, at the start of a line.
-fn strip_mention_envelope(text: &str) -> String {
-    const HEADER: &str = "IDFON-MENTION/1\n";
-    let Some(start) = text
-        .match_indices(HEADER)
-        .map(|(index, _)| index)
-        .find(|&index| index == 0 || text[..index].ends_with('\n'))
-    else {
+/// A message's text without the envelopes that ride after it and only
+/// annotate it (idfon-core docs/chat-envelopes.md): who a group message
+/// mentions (`IDFON-MENTION/1`; the text already reads "@Name") and its
+/// link's preview (`IDFON-LINK/1`; the text already has the link). Their
+/// base64 lines are noise to the agent. Each is its header, alone on a line,
+/// then its `key=value` lines.
+fn strip_annotation_envelopes(text: &str) -> String {
+    const HEADERS: [&str; 2] = ["IDFON-MENTION/1", "IDFON-LINK/1"];
+    if !text.split('\n').any(|line| HEADERS.contains(&line)) {
         return text.to_owned();
-    };
-    let after_header = &text[start + HEADER.len()..];
-    let rest = after_header.split_once('\n').map_or("", |(_, rest)| rest);
-    let before = text[..start].trim_end();
-    match (before.is_empty(), rest.trim().is_empty()) {
-        (_, true) => before.to_owned(),
-        (true, false) => rest.to_owned(),
-        (false, false) => format!("{before}\n{rest}"),
     }
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_envelope = false;
+    for line in text.split('\n') {
+        if HEADERS.contains(&line) {
+            in_envelope = true;
+            continue;
+        }
+        if in_envelope && is_field_line(line) {
+            continue;
+        }
+        in_envelope = false;
+        kept.push(line);
+    }
+    kept.join("\n").trim_end().to_owned()
+}
+
+/// `key=value`, the key in lowercase letters (an envelope's field line).
+fn is_field_line(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(key, _)| {
+        !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -3540,18 +3551,22 @@ mod tests {
     }
 
     #[test]
-    fn mention_envelope_is_stripped_from_the_turn() {
+    fn annotation_envelopes_are_stripped_from_the_turn() {
         let wire = "@Ann lunch?\nIDFON-MENTION/1\npayload=W3siaWQiOiJhIn1d";
-        assert_eq!(strip_mention_envelope(wire), "@Ann lunch?");
+        assert_eq!(strip_annotation_envelopes(wire), "@Ann lunch?");
         assert_eq!(
-            strip_mention_envelope("@Ann see this\nIDFON-MENTION/1\npayload=x\nIDFON-REF/1\n{}"),
+            strip_annotation_envelopes("@Ann see this\nIDFON-MENTION/1\npayload=x\nIDFON-REF/1\n{}"),
             "@Ann see this\nIDFON-REF/1\n{}"
         );
-        assert_eq!(strip_mention_envelope("plain text"), "plain text");
+        let link = "look https://example.com\nIDFON-LINK/1\nurl=https://example.com\ntitle=QQ==\nimage=/9j/4A==";
+        assert_eq!(strip_annotation_envelopes(link), "look https://example.com");
+        let both = "@Ann https://a.example\nIDFON-MENTION/1\npayload=x\nIDFON-LINK/1\nurl=https://a.example\ntitle=QQ==";
+        assert_eq!(strip_annotation_envelopes(both), "@Ann https://a.example");
+        assert_eq!(strip_annotation_envelopes("plain text"), "plain text");
         assert_eq!(
-            strip_mention_envelope("quoting IDFON-MENTION/1\nnot one"),
+            strip_annotation_envelopes("quoting IDFON-MENTION/1\nnot one"),
             "quoting IDFON-MENTION/1\nnot one",
-            "only at the start of a line"
+            "only alone on a line"
         );
     }
 
