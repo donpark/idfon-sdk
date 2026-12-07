@@ -2327,12 +2327,13 @@ fn ambient_envelope(text: &str) -> Option<&'static str> {
 
 /// A message's text without the envelopes that ride after it and only
 /// annotate it (idfon-core docs/chat-envelopes.md): who a group message
-/// mentions (`IDFON-MENTION/1`; the text already reads "@Name") and its
-/// link's preview (`IDFON-LINK/1`; the text already has the link). Their
-/// base64 lines are noise to the agent. Each is its header, alone on a line,
+/// mentions (`IDFON-MENTION/1`; the text already reads "@Name"), its
+/// link's preview (`IDFON-LINK/1`; the text already has the link) and the
+/// sender's name for a first contact (`IDFON-FROM/1`). Their base64 lines
+/// are noise to the agent. Each is its header, alone on a line,
 /// then its `key=value` lines.
 fn strip_annotation_envelopes(text: &str) -> String {
-    const HEADERS: [&str; 2] = ["IDFON-MENTION/1", "IDFON-LINK/1"];
+    const HEADERS: [&str; 3] = ["IDFON-MENTION/1", "IDFON-LINK/1", "IDFON-FROM/1"];
     if !text.split('\n').any(|line| HEADERS.contains(&line)) {
         return text.to_owned();
     }
@@ -3564,6 +3565,7 @@ mod tests {
         assert_eq!(strip_annotation_envelopes(link), "look https://example.com");
         let both = "@Ann https://a.example\nIDFON-MENTION/1\npayload=x\nIDFON-LINK/1\nurl=https://a.example\ntitle=QQ==";
         assert_eq!(strip_annotation_envelopes(both), "@Ann https://a.example");
+        assert_eq!(strip_annotation_envelopes("hi, it's Maya\nIDFON-FROM/1\nname=TWF5YQ=="), "hi, it's Maya");
         assert_eq!(strip_annotation_envelopes("plain text"), "plain text");
         assert_eq!(
             strip_annotation_envelopes("quoting IDFON-MENTION/1\nnot one"),
