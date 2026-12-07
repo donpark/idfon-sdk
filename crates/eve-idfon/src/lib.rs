@@ -2303,17 +2303,18 @@ fn encode_a2a_envelope(
 
 /// The chat envelopes that are about the sender, never a turn for the agent
 /// (idfon-core docs/chat-envelopes.md): presence, typing, read receipts,
-/// reactions, edits, profile photos, doorbell keys, "free to talk?" knocks,
+/// reactions, edits, unsends, profile photos, doorbell keys, "free to talk?" knocks,
 /// introduction notices and card-sharing preferences (idfon-home
 /// docs/introductions.md: agents drop them, so two agents cannot loop on
 /// them). Returns the envelope name.
 fn ambient_envelope(text: &str) -> Option<&'static str> {
-    const AMBIENT: [&str; 10] = [
+    const AMBIENT: [&str; 11] = [
         "IDFON-PRESENCE/1",
         "IDFON-TYPING/1",
         "IDFON-READ/1",
         "IDFON-REACT/1",
         "IDFON-EDIT/1",
+        "IDFON-UNSEND/1",
         "IDFON-PROFILE/1",
         "IDFON-DOORBELL/1",
         "IDFON-KNOCK/1",
@@ -3532,6 +3533,7 @@ mod tests {
             Some("IDFON-INTRO/1")
         );
         assert_eq!(ambient_envelope("IDFON-SHARE/1\nshare=ask"), Some("IDFON-SHARE/1"));
+        assert_eq!(ambient_envelope("IDFON-UNSEND/1\nref=k1"), Some("IDFON-UNSEND/1"));
         assert_eq!(ambient_envelope("hello"), None);
         assert_eq!(ambient_envelope("IDFON-LIVE/1\naction=start"), None);
         assert_eq!(ambient_envelope("IDFON-UI-ACTION/1\nid=x"), None);
