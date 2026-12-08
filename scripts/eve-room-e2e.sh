@@ -136,20 +136,17 @@ done
   --conversation "$ROOM" --idempotency-key eve-room-b \
   --capability-ticket "$B_TICKET" --retries 2 >/dev/null
 
+# The reply as each peer's message events show it (the daemon's state keeps
+# no message bodies since core's history cap).
+got_reply() {
+  grep -F "\"conversation\":\"$ROOM\"" "$work/$1.events" \
+    | grep -qF '"text":"reply from eve: hello-b"'
+}
 for _ in $(seq 1 250); do
-  if jq -e --arg room "$ROOM" \
-      '[.messages[] | select(.conversation == $room and .content.text == "reply from eve: hello-b")] | length > 0' \
-      "$work/a/state.json" >/dev/null 2>&1 \
-     && jq -e --arg room "$ROOM" \
-      '[.messages[] | select(.conversation == $room and .content.text == "reply from eve: hello-b")] | length > 0' \
-      "$work/b/state.json" >/dev/null 2>&1; then break; fi
+  if got_reply a && got_reply b; then break; fi
   sleep 0.1
 done
 
-jq -e --arg room "$ROOM" \
-  '[.messages[] | select(.conversation == $room and .content.text == "reply from eve: hello-b")] | length > 0' \
-  "$work/a/state.json" >/dev/null
-jq -e --arg room "$ROOM" \
-  '[.messages[] | select(.conversation == $room and .content.text == "reply from eve: hello-b")] | length > 0' \
-  "$work/b/state.json" >/dev/null
+got_reply a
+got_reply b
 echo "PASS: two idfon peers shared one Eve room session and both received the reply"
