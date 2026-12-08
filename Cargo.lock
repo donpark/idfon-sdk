@@ -1131,7 +1131,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.9",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -2074,9 +2074,9 @@ checksum = "5491a308e0214554f07a81d8944abe45f552871c12e3c3c6e7e5d354039a6c4c"
 
 [[package]]
 name = "hickory-proto"
-version = "0.26.3"
+version = "0.26.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12b92608f679a6fa515dd1d15c1ff89443026e391200a2c840c7afcba482893d"
+checksum = "927c672dc4fd1e4b7cfcb7b751fe1d5766638080b8d243b78165ef660c2061e7"
 dependencies = [
  "data-encoding",
  "idna",
@@ -2688,7 +2688,7 @@ checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
 [[package]]
 name = "iroh"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
+source = "git+https://github.com/donpark/iroh?rev=95d8244e3c2c46726282e4d8735e2f5781686b03#95d8244e3c2c46726282e4d8735e2f5781686b03"
 dependencies = [
  "backon",
  "blake3",
@@ -2737,7 +2737,7 @@ dependencies = [
 [[package]]
 name = "iroh-base"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
+source = "git+https://github.com/donpark/iroh?rev=95d8244e3c2c46726282e4d8735e2f5781686b03#95d8244e3c2c46726282e4d8735e2f5781686b03"
 dependencies = [
  "curve25519-dalek",
  "data-encoding",
@@ -2798,7 +2798,7 @@ dependencies = [
 [[package]]
 name = "iroh-dns"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
+source = "git+https://github.com/donpark/iroh?rev=95d8244e3c2c46726282e4d8735e2f5781686b03#95d8244e3c2c46726282e4d8735e2f5781686b03"
 dependencies = [
  "arc-swap",
  "cfg_aliases",
@@ -2810,7 +2810,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.10.3",
  "rustls",
- "simple-dns 0.13.1",
+ "simple-dns",
  "strum",
  "tokio",
  "tracing",
@@ -3014,7 +3014,7 @@ dependencies = [
 [[package]]
 name = "iroh-relay"
 version = "1.6.0"
-source = "git+https://github.com/donpark/iroh?rev=66bcb0f2a322228f1af7408559b8390293eee9a5#66bcb0f2a322228f1af7408559b8390293eee9a5"
+source = "git+https://github.com/donpark/iroh?rev=95d8244e3c2c46726282e4d8735e2f5781686b03#95d8244e3c2c46726282e4d8735e2f5781686b03"
 dependencies = [
  "blake3",
  "bytes",
@@ -4134,9 +4134,9 @@ checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
 name = "n0-dns-resolver"
-version = "0.1.0"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "535c99c9a786bee714155d2ee4fc2477405c2c43536e1bc6a51de09a0d1448f7"
+checksum = "bab01a5201f728edcdbd7cd33120f0e71367d34025074396b836f8a76080c33a"
 dependencies = [
  "derive_more",
  "ipconfig",
@@ -4149,7 +4149,7 @@ dependencies = [
  "reqwest",
  "rustc-hash",
  "rustls",
- "simple-dns 0.12.0",
+ "simple-dns",
  "system-configuration 0.8.0",
  "tokio",
  "tokio-rustls",
@@ -4391,7 +4391,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=bed6d96fed88424f3dfb8720dcc02f54326cac39#bed6d96fed88424f3dfb8720dcc02f54326cac39"
+source = "git+https://github.com/donpark/noq?rev=96d1a77b0bf643d2052a4b2c1c543543ff99aa92#96d1a77b0bf643d2052a4b2c1c543543ff99aa92"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4412,7 +4412,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=bed6d96fed88424f3dfb8720dcc02f54326cac39#bed6d96fed88424f3dfb8720dcc02f54326cac39"
+source = "git+https://github.com/donpark/noq?rev=96d1a77b0bf643d2052a4b2c1c543543ff99aa92#96d1a77b0bf643d2052a4b2c1c543543ff99aa92"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -4440,7 +4440,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.6.0"
-source = "git+https://github.com/donpark/noq?rev=bed6d96fed88424f3dfb8720dcc02f54326cac39#bed6d96fed88424f3dfb8720dcc02f54326cac39"
+source = "git+https://github.com/donpark/noq?rev=96d1a77b0bf643d2052a4b2c1c543543ff99aa92#96d1a77b0bf643d2052a4b2c1c543543ff99aa92"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -5218,9 +5218,9 @@ dependencies = [
 
 [[package]]
 name = "portmapper"
-version = "0.20.2"
+version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d36ce759df600731dd2511cd2d640bd551086b2f7b68bceb9bbcfd8c7ff86053"
+checksum = "22ed50a148a024a1a11b0e3162ac9ddb5fd540fa43f6cc67ec21fb698dbb154a"
 dependencies = [
  "bytes",
  "derive_more",
@@ -6378,15 +6378,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "simple-dns"
-version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6f884fa9a8d48101774bfbd3aeb81e968dd22cffd19a372da69f183db22c1a"
-dependencies = [
- "bitflags 2.13.2",
-]
 
 [[package]]
 name = "simple-dns"
