@@ -11,14 +11,11 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use clap::{Parser, Subcommand};
-use idfon_core::IdentityKey;
 use idfon_core::transport::{IrohTransport, MessageTransport, TransportError};
-use idfon_core::{
-    sign_message, sign_message_with_ticket, verify_message, AuthError, CapabilityTicket, TicketSpec,
-};
+use idfon_core::IdentityKey;
+use idfon_core::{sign_message, sign_message_with_ticket, verify_message, AuthError, CapabilityTicket, TicketSpec};
 use idfon_protocol::{
-    AckStatus, ApiError, Capability, ErrorCode, MessageAck, MessageContent, MessageEnvelope,
-    VoiceMode, VoiceRoute,
+    AckStatus, ApiError, Capability, ErrorCode, MessageAck, MessageContent, MessageEnvelope, VoiceMode, VoiceRoute,
 };
 use iroh::{protocol::Router, Endpoint, EndpointAddr, EndpointId};
 use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, BlobsProtocol, ALPN as BLOBS_ALPN};
@@ -62,17 +59,11 @@ fn next_message_id(prefix: &str) -> String {
         getrandom::rand_core::UnwrapErr(getrandom::SysRng).fill_bytes(&mut bytes);
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     });
-    format!(
-        "{prefix}{token}_{:x}",
-        NEXT_REPLY_ID.fetch_add(1, Ordering::Relaxed)
-    )
+    format!("{prefix}{token}_{:x}", NEXT_REPLY_ID.fetch_add(1, Ordering::Relaxed))
 }
 
 #[derive(Parser)]
-#[command(
-    name = "eve-idfon",
-    about = "idfon ingress channel endpoint holder"
-)]
+#[command(name = "eve-idfon", about = "idfon ingress channel endpoint holder")]
 struct Cli {
     /// Hex Ed25519 key file. `EVE_IDFON_KEY` is used if unset.
     #[arg(long, global = true, value_name = "FILE")]
@@ -313,10 +304,7 @@ pub enum IpcFrame {
         size_bytes: u64,
     },
     #[serde(rename = "blob.put")]
-    BlobPut {
-        request_id: String,
-        bytes_base64: String,
-    },
+    BlobPut { request_id: String, bytes_base64: String },
     #[serde(rename = "blob.put.result")]
     BlobPutResult {
         request_id: String,
@@ -347,10 +335,7 @@ pub enum IpcFrame {
         text: String,
     },
     #[serde(rename = "stream.append.result")]
-    StreamAppendResult {
-        request_id: String,
-        accepted: bool,
-    },
+    StreamAppendResult { request_id: String, accepted: bool },
     /// Agent-produced PCM (s16le base64) for the active call's return leg.
     #[serde(rename = "audio.append")]
     AudioAppend {
@@ -359,10 +344,7 @@ pub enum IpcFrame {
         pcm_base64: String,
     },
     #[serde(rename = "audio.append.result")]
-    AudioAppendResult {
-        request_id: String,
-        accepted: bool,
-    },
+    AudioAppendResult { request_id: String, accepted: bool },
     /// Holder → bridge: one caller PCM frame for the live audio stream
     /// (s16le base64). The bridge fans it out to SSE subscribers.
     #[serde(rename = "audio.frame")]
@@ -527,20 +509,15 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
                     config: bridge::BridgeConfig::from_env(&eve_url)?,
                     port,
                 },
-                (None, None, Some(model)) => Backend::Chat(chat::ChatConfig::new(
-                    model,
-                    chat_instructions_file.as_deref(),
-                    chat_url,
-                    chat_api_key_env,
-                )?
-                .with_forget_after(chat_forget_after.map(Duration::from_secs))),
+                (None, None, Some(model)) => Backend::Chat(
+                    chat::ChatConfig::new(model, chat_instructions_file.as_deref(), chat_url, chat_api_key_env)?
+                        .with_forget_after(chat_forget_after.map(Duration::from_secs)),
+                ),
                 _ => anyhow::bail!("serve takes --eve-url URL --port PORT, or --chat-model MODEL"),
             };
             let blob_dir = blob_dir.unwrap_or_else(|| home.join("blobs"));
             let key = load_key(key_file.as_deref(), ephemeral)?;
-            let reply_ticket = reply_ticket_file
-                .map(|path| load_ticket(&path))
-                .transpose()?;
+            let reply_ticket = reply_ticket_file.map(|path| load_ticket(&path)).transpose()?;
             let live_params = load_live_params(live_config.as_deref())?;
             serve(ServeOptions {
                 backend,
@@ -572,7 +549,12 @@ pub async fn run(live_registry: live::LiveCallRegistry) -> Result<()> {
             let live_params = load_live_params(live_config.as_deref())?;
             let ticket_id = ticket_id.unwrap_or_else(|| format!("eve-ticket-{}", now_seconds()));
             let voice = voice_route_from_live_params(&live_params);
-            if public && !live_params.get("public").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+            if public
+                && !live_params
+                    .get("public")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false)
+            {
                 anyhow::bail!("--public needs \"public\": true in the live config, or the holder rejects it");
             }
             if let (VoiceMode::Delegated, Some(subject)) = (voice.mode, subject.as_deref()) {
@@ -639,11 +621,7 @@ fn admit_caller_to(path: &str, subject: &str) {
     if already {
         return;
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         use std::io::Write as _;
         let _ = writeln!(file, "{subject}");
         tracing::info!(target: "idfon.holder", subject = %subject, path = %path, "admitted voice-delegate caller");
@@ -715,10 +693,7 @@ pub fn voice_info(params: &serde_json::Value, engine: &[serde_json::Value]) -> s
 /// reports the pipeline's current truth (24 kHz mono PCM), not an assumption
 /// from the station's band or source codec.
 fn manifest_audio(params: &serde_json::Value) -> serde_json::Value {
-    if let Some(audio) = params
-        .get("audio")
-        .filter(|value| value.is_object())
-    {
+    if let Some(audio) = params.get("audio").filter(|value| value.is_object()) {
         return audio.clone();
     }
     let route = voice_route_from_live_params(params);
@@ -749,9 +724,7 @@ pub fn idfon_manifest(params: &serde_json::Value, engine: &[serde_json::Value]) 
         // A menu contact exposes its OPML resource (docs/live-radio.md "Menu
         // contact"): served at `/menu.opml`, advertised here so callers render
         // the menu. An agent-supplied `menu` block wins.
-        if !object.contains_key("menu")
-            && params.get("opml").and_then(serde_json::Value::as_str).is_some()
-        {
+        if !object.contains_key("menu") && params.get("opml").and_then(serde_json::Value::as_str).is_some() {
             object.insert("menu".into(), serde_json::json!({ "opml": "/menu.opml" }));
         }
         // The contact's intro: what it is and what the caller should do on open.
@@ -764,9 +737,7 @@ pub fn idfon_manifest(params: &serde_json::Value, engine: &[serde_json::Value]) 
         // The contact's declared output layout. The pipeline is mono 24 kHz
         // today; a live config can override this once the stream backend and
         // the app's renderer carry the layout (FM stereo, 5.1, ...).
-        object
-            .entry("audio")
-            .or_insert_with(|| manifest_audio(params));
+        object.entry("audio").or_insert_with(|| manifest_audio(params));
         if menu {
             if let Some(default) = params
                 .get("default")
@@ -789,10 +760,7 @@ pub fn idfon_manifest(params: &serde_json::Value, engine: &[serde_json::Value]) 
 /// agent-supplied manifest (`params.idfon_manifest.voice.options`, injected by
 /// the serve tooling from the agent's `idfon.json`) merges last, so an agent
 /// can integrate (keep a default) or override (replace an entry) per option.
-pub fn voice_options(
-    params: &serde_json::Value,
-    engine: &[serde_json::Value],
-) -> Vec<serde_json::Value> {
+pub fn voice_options(params: &serde_json::Value, engine: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let agent = params
         .get("idfon_manifest")
         .and_then(|manifest| manifest.get("voice"))
@@ -806,18 +774,16 @@ pub fn voice_options(
 
 /// Merge `overlay` over `base` by `id`: an existing entry is replaced, a new
 /// one appended. Entries without an `id` are ignored.
-pub fn merge_voice_options(
-    base: Vec<serde_json::Value>,
-    overlay: &[serde_json::Value],
-) -> Vec<serde_json::Value> {
+pub fn merge_voice_options(base: Vec<serde_json::Value>, overlay: &[serde_json::Value]) -> Vec<serde_json::Value> {
     let mut options = base;
     for option in overlay {
         let Some(id) = option.get("id").and_then(serde_json::Value::as_str) else {
             continue;
         };
-        match options.iter().position(|existing| {
-            existing.get("id").and_then(serde_json::Value::as_str) == Some(id)
-        }) {
+        match options
+            .iter()
+            .position(|existing| existing.get("id").and_then(serde_json::Value::as_str) == Some(id))
+        {
             Some(index) => options[index] = option.clone(),
             None => options.push(option.clone()),
         }
@@ -912,17 +878,13 @@ fn voice_route_from_live_params(params: &serde_json::Value) -> VoiceRoute {
 }
 
 fn load_ticket(path: &Path) -> Result<CapabilityTicket> {
-    let token = std::fs::read_to_string(path)
-        .with_context(|| format!("read ticket {}", path.display()))?;
+    let token = std::fs::read_to_string(path).with_context(|| format!("read ticket {}", path.display()))?;
     CapabilityTicket::decode(token.trim()).with_context(|| format!("parse ticket {}", path.display()))
 }
 
 fn load_key(path: Option<&Path>, ephemeral: bool) -> Result<IdentityKey> {
     let value = match path {
-        Some(path) => Some(
-            std::fs::read_to_string(path)
-                .with_context(|| format!("read key file {}", path.display()))?,
-        ),
+        Some(path) => Some(std::fs::read_to_string(path).with_context(|| format!("read key file {}", path.display()))?),
         None => std::env::var("EVE_IDFON_KEY").ok(),
     };
     match value.filter(|value| !value.trim().is_empty()) {
@@ -969,10 +931,7 @@ fn blob_key(home: &Path) -> Result<iroh::SecretKey> {
 /// Who answers the holder's turns.
 enum Backend {
     /// The in-process bridge to the agent's Eve server.
-    Eve {
-        config: bridge::BridgeConfig,
-        port: u16,
-    },
+    Eve { config: bridge::BridgeConfig, port: u16 },
     /// The holder's own chat backend (`chat.rs`).
     Chat(chat::ChatConfig),
 }
@@ -1021,7 +980,10 @@ async fn serve(options: ServeOptions) -> Result<()> {
         Backend::Chat(config) => Ready::Chat(chat::ChatBackend::open(config, &home)?),
     };
     let transport = Arc::new(
-        IrohTransport::builder().identity(&key).port_from_config().bind()
+        IrohTransport::builder()
+            .identity(&key)
+            .port_from_config()
+            .bind()
             .await
             .context("bind iroh endpoint")?,
     );
@@ -1035,11 +997,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
         .accept(BLOBS_ALPN, BlobsProtocol::new(blob_store.as_ref(), None))
         .spawn();
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), blob_endpoint.online()).await;
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        transport.endpoint().online(),
-    )
-    .await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), transport.endpoint().online()).await;
     // The agent's `idfon.json` as a resource over `idfon/http3/1`, so
     // `idfon://<holder>/idfon.json` resolves through the gateway and the same
     // object is available to MCP/Web consumers. The holder's own pipeline is
@@ -1103,12 +1061,8 @@ async fn serve(options: ServeOptions) -> Result<()> {
     // Turns and their reply targets survive a restart (journal.rs); timings
     // feed each agent's idle timeout (stats.rs). Both live in the instance's
     // home.
-    let journal: SharedJournal = Arc::new(std::sync::Mutex::new(
-        journal::Journal::open(&home)?,
-    ));
-    let stats: SharedStats = Arc::new(std::sync::Mutex::new(stats::Stats::new(
-        home.join("stats.jsonl"),
-    )));
+    let journal: SharedJournal = Arc::new(std::sync::Mutex::new(journal::Journal::open(&home)?));
+    let stats: SharedStats = Arc::new(std::sync::Mutex::new(stats::Stats::new(home.join("stats.jsonl"))));
     let targets: Targets = Arc::new(Mutex::new(
         locked(&journal)
             .targets()
@@ -1228,8 +1182,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                         telemetry = ?message.telemetry,
                     );
                     idfon_telemetry::set_remote_parent(&span, message.trace.as_deref());
-                    handle_message(message, remote_id.to_string(), inbound.clone())
-                        .instrument(span)
+                    handle_message(message, remote_id.to_string(), inbound.clone()).instrument(span)
                 })
                 .await
         })
@@ -1237,34 +1190,24 @@ async fn serve(options: ServeOptions) -> Result<()> {
 
     while let Some(frame) = reply_rx.recv().await {
         let result = match frame {
-            IpcFrame::TurnAck { message_id, status } => {
-                match status.as_str() {
-                    "accepted" | "rejected" => {
-                        if status == "rejected" {
-                            tracing::warn!(target: "idfon.holder", message_id = %message_id, "Eve refused the turn");
-                        }
-                        locked(&journal)
-                            .delivered(&message_id)
-                            .context("journal delivered turn")
+            IpcFrame::TurnAck { message_id, status } => match status.as_str() {
+                "accepted" | "rejected" => {
+                    if status == "rejected" {
+                        tracing::warn!(target: "idfon.holder", message_id = %message_id, "Eve refused the turn");
                     }
-                    _ => {
-                        tracing::warn!(target: "idfon.holder", message_id = %message_id, status = %status, "turn not delivered; will resend");
-                        Ok(())
-                    }
+                    locked(&journal)
+                        .delivered(&message_id)
+                        .context("journal delivered turn")
                 }
-            }
+                _ => {
+                    tracing::warn!(target: "idfon.holder", message_id = %message_id, status = %status, "turn not delivered; will resend");
+                    Ok(())
+                }
+            },
             IpcFrame::ReplyOut { ref in_reply_to, .. } => {
                 let turn = in_reply_to.split_once('|').map_or(in_reply_to.as_str(), |(key, _)| key);
                 locked(&stats).reply(turn, Instant::now());
-                handle_reply(
-                    frame,
-                    &key,
-                    &transport,
-                    &targets,
-                    reply_ticket.as_ref(),
-                    out_tx.clone(),
-                )
-                .await
+                handle_reply(frame, &key, &transport, &targets, reply_ticket.as_ref(), out_tx.clone()).await
             }
             IpcFrame::StatusOut {
                 request_id,
@@ -1307,16 +1250,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             IpcFrame::BlobPut {
                 request_id,
                 bytes_base64,
-            } => {
-                handle_blob_put(
-                    request_id,
-                    bytes_base64,
-                    &blob_store,
-                    &blob_endpoint,
-                    out_tx.clone(),
-                )
-                .await
-            }
+            } => handle_blob_put(request_id, bytes_base64, &blob_store, &blob_endpoint, out_tx.clone()).await,
             IpcFrame::RecordsDrain {
                 request_id,
                 peer_id,
@@ -1328,10 +1262,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                     .filter_map(|record| serde_json::to_value(record).ok())
                     .collect();
                 out_tx
-                    .send(IpcFrame::RecordsDrainResult {
-                        request_id,
-                        records,
-                    })
+                    .send(IpcFrame::RecordsDrainResult { request_id, records })
                     .await
                     .map_err(|_| anyhow!("turn backend disconnected"))
             }
@@ -1351,12 +1282,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                 if accepted {
                     let routed = peer_id
                         .as_deref()
-                        .map(|peer| {
-                            deltas::route(
-                                peer,
-                                (turn_id.clone(), step_index, sequence, text.clone()),
-                            )
-                        })
+                        .map(|peer| deltas::route(peer, (turn_id.clone(), step_index, sequence, text.clone())))
                         .unwrap_or(false);
                     if !routed {
                         // Client cascade: the calling app owns the mouth —
@@ -1387,10 +1313,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                     }
                 }
                 out_tx
-                    .send(IpcFrame::StreamAppendResult {
-                        request_id,
-                        accepted,
-                    })
+                    .send(IpcFrame::StreamAppendResult { request_id, accepted })
                     .await
                     .map_err(|_| anyhow!("turn backend disconnected"))
             }
@@ -1413,10 +1336,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                     })
                     .unwrap_or(false);
                 out_tx
-                    .send(IpcFrame::AudioAppendResult {
-                        request_id,
-                        accepted,
-                    })
+                    .send(IpcFrame::AudioAppendResult { request_id, accepted })
                     .await
                     .map_err(|_| anyhow!("turn backend disconnected"))
             }
@@ -1640,13 +1560,7 @@ async fn handle_message(
             .get("public")
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
-        match validate_message(
-            &message,
-            &remote_endpoint_id,
-            allow.as_slice(),
-            &holder_peer_id,
-            public,
-        ) {
+        match validate_message(&message, &remote_endpoint_id, allow.as_slice(), &holder_peer_id, public) {
             Ok(ticket) => ticket,
             Err(error) => {
                 tracing::warn!(
@@ -1693,11 +1607,7 @@ async fn handle_message(
         .map(|envelope| (envelope.text, Some(envelope.depth)))
         .unwrap_or((wire_text.clone(), None));
     let text = strip_annotation_envelopes(&text);
-    if a2a_depth.is_some()
-        && !ticket
-            .capabilities()
-            .contains(&Capability::new("agent.receive"))
-    {
+    if a2a_depth.is_some() && !ticket.capabilities().contains(&Capability::new("agent.receive")) {
         let error = HolderError::AgentCapabilityDenied;
         let _ = out_tx
             .send(IpcFrame::Error {
@@ -1724,10 +1634,7 @@ async fn handle_message(
     if let Some(conversation) = &message.conversation {
         rooms::registry().observe(conversation, &message.sender.peer_id);
     }
-    let key = (
-        message.sender.peer_id.clone(),
-        message.idempotency_key.clone(),
-    );
+    let key = (message.sender.peer_id.clone(), message.idempotency_key.clone());
     {
         let mut seen_guard = seen.lock().await;
         if let Some(existing) = seen_guard.get(&key) {
@@ -1834,9 +1741,7 @@ async fn handle_message(
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    return Err(TransportError::Failed(format!(
-                        "live call failed: {error:#}"
-                    )));
+                    return Err(TransportError::Failed(format!("live call failed: {error:#}")));
                 }
             }
         }
@@ -1982,10 +1887,7 @@ async fn handle_message(
 /// prompt additions (the live config's `instructions`; the passive voice
 /// persona), then anything the caller pushed. Injected into the agent's turn
 /// as freeform text.
-fn holder_turn_context(
-    caller_context: Option<&str>,
-    live_params: &serde_json::Value,
-) -> Option<String> {
+fn holder_turn_context(caller_context: Option<&str>, live_params: &serde_json::Value) -> Option<String> {
     let caller = caller_context.filter(|value| !value.is_empty());
     let instructions = live_params
         .get("instructions")
@@ -2033,9 +1935,7 @@ async fn handle_reply(
         IpcFrame::ReplyOut { in_reply_to, .. } => in_reply_to.clone(),
         _ => return Err(anyhow!("expected reply.out frame")),
     };
-    let target_key = in_reply_to
-        .split_once('|')
-        .map_or(in_reply_to.as_str(), |(key, _)| key);
+    let target_key = in_reply_to.split_once('|').map_or(in_reply_to.as_str(), |(key, _)| key);
     let trace = targets
         .lock()
         .await
@@ -2070,9 +1970,7 @@ async fn handle_reply_inner(
     else {
         return Err(anyhow!("expected reply.out frame"));
     };
-    let target_key = in_reply_to
-        .split_once('|')
-        .map_or(in_reply_to.as_str(), |(key, _)| key);
+    let target_key = in_reply_to.split_once('|').map_or(in_reply_to.as_str(), |(key, _)| key);
     let target = targets
         .lock()
         .await
@@ -2098,7 +1996,14 @@ async fn handle_reply_inner(
         let target_addr = EndpointAddr::new(endpoint_id);
         let text = target
             .a2a_depth
-            .map(|depth| encode_a2a_envelope(depth.saturating_add(1), &text, target.trace.as_deref(), Some(idfon_telemetry::mode())))
+            .map(|depth| {
+                encode_a2a_envelope(
+                    depth.saturating_add(1),
+                    &text,
+                    target.trace.as_deref(),
+                    Some(idfon_telemetry::mode()),
+                )
+            })
             .unwrap_or(text);
         let reply_ticket = ticket_for_target(&target.peer_id, reply_ticket.cloned());
         let mut envelope = sign_message_with_ticket(
@@ -2154,7 +2059,10 @@ use idfon_protocol::speech::speak_text;
 #[cfg(test)]
 use idfon_protocol::speech::strip_envelopes;
 
-#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant"
+)]
 async fn handle_status(
     request_id: String,
     in_reply_to: String,
@@ -2178,9 +2086,7 @@ async fn handle_status(
         .parse()
         .map_err(|error| anyhow!("invalid target endpoint ID: {error}"))?;
     let message_id = next_message_id("eve_status_");
-    let reply_ticket = reply_ticket
-        .filter(|ticket| ticket.issuer() == target.peer_id)
-        .cloned();
+    let reply_ticket = reply_ticket.filter(|ticket| ticket.issuer() == target.peer_id).cloned();
     let mut envelope = sign_message_with_ticket(
         key,
         key.peer_id(),
@@ -2226,7 +2132,10 @@ async fn handle_status(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant"
+)]
 async fn handle_input(
     request_id: String,
     target_peer_id: String,
@@ -2281,12 +2190,7 @@ async fn handle_input(
     Ok(())
 }
 
-fn encode_a2a_envelope(
-    depth: u8,
-    text: &str,
-    trace: Option<&str>,
-    telemetry: Option<&str>,
-) -> String {
+fn encode_a2a_envelope(depth: u8, text: &str, trace: Option<&str>, telemetry: Option<&str>) -> String {
     let mut envelope = format!("IDFON-A2A/1\ndepth={depth}\n");
     // Offered to the agent as optional correlation/participation hints; older
     // decoders ignore unknown lines.
@@ -2354,9 +2258,8 @@ fn strip_annotation_envelopes(text: &str) -> String {
 
 /// `key=value`, the key in lowercase letters (an envelope's field line).
 fn is_field_line(line: &str) -> bool {
-    line.split_once('=').is_some_and(|(key, _)| {
-        !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-    })
+    line.split_once('=')
+        .is_some_and(|(key, _)| !key.is_empty() && key.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
 }
 
 #[derive(Debug, PartialEq)]
@@ -2405,10 +2308,7 @@ fn parse_status_envelope(text: &str) -> Option<(String, serde_json::Value)> {
         .find_map(|line| line.strip_prefix("payload="))?;
     let payload = BASE64.decode(encoded).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&payload).ok()?;
-    Some((
-        value.get("event")?.as_str()?.to_owned(),
-        value.get("data")?.clone(),
-    ))
+    Some((value.get("event")?.as_str()?.to_owned(), value.get("data")?.clone()))
 }
 
 fn parse_input_response(text: &str) -> Option<serde_json::Value> {
@@ -2425,14 +2325,14 @@ fn parse_input_response(text: &str) -> Option<serde_json::Value> {
 /// A mismatched ticket is strictly worse than none — receivers like the
 /// phone's daemon reject a foreign-issued ticket outright, while a ticketless
 /// message rides the signature + known-peer gate.
-fn ticket_for_target(
-    target_peer_id: &str,
-    ticket: Option<CapabilityTicket>,
-) -> Option<CapabilityTicket> {
+fn ticket_for_target(target_peer_id: &str, ticket: Option<CapabilityTicket>) -> Option<CapabilityTicket> {
     ticket.filter(|ticket| ticket.issuer() == target_peer_id)
 }
 
-#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant"
+)]
 async fn handle_peer_send(
     request_id: String,
     target_peer_id: String,
@@ -2452,10 +2352,7 @@ async fn handle_peer_send(
     let ticket = if capability_ticket.is_null() {
         None
     } else {
-        Some(
-            serde_json::from_value(capability_ticket)
-                .context("decode outbound capability ticket")?,
-        )
+        Some(serde_json::from_value(capability_ticket).context("decode outbound capability ticket")?)
     };
     // The bridge forwards whatever ticket its caller supplied — e.g. the live
     // engine's per-contact files are this holder's own grants (eve-issued),
@@ -2576,12 +2473,7 @@ async fn handle_blob_fetch(
     Ok(())
 }
 
-async fn fetch_blob_once(
-    ticket: &BlobTicket,
-    endpoint: &Endpoint,
-    store: &FsStore,
-    root: &Path,
-) -> Result<Vec<u8>> {
+async fn fetch_blob_once(ticket: &BlobTicket, endpoint: &Endpoint, store: &FsStore, root: &Path) -> Result<Vec<u8>> {
     tokio::time::timeout(
         std::time::Duration::from_secs(30),
         store
@@ -2594,7 +2486,10 @@ async fn fetch_blob_once(
     Ok(tokio::fs::read(output).await?)
 }
 
-#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant"
+)]
 async fn handle_live_publish(
     request_id: String,
     path: String,
@@ -2614,14 +2509,12 @@ async fn handle_live_publish(
     let path = PathBuf::from(path);
     let (publisher, ticket) = if video {
         let presets = video_presets(quality.as_deref())?;
-        let (publisher, ticket) =
-            idfon_media::video::VideoPublisher::start(&path, &name, relay, presets)
-                .with_context(|| format!("publish live video from {}", path.display()))?;
+        let (publisher, ticket) = idfon_media::video::VideoPublisher::start(&path, &name, relay, presets)
+            .with_context(|| format!("publish live video from {}", path.display()))?;
         (LivePublisherKind::Video(Box::new(publisher)), ticket)
     } else {
-        let (publisher, ticket) =
-            idfon_media::live::LivePublisher::start(&path, loop_playback, &name, relay)
-                .with_context(|| format!("publish live audio from {}", path.display()))?;
+        let (publisher, ticket) = idfon_media::live::LivePublisher::start(&path, loop_playback, &name, relay)
+            .with_context(|| format!("publish live audio from {}", path.display()))?;
         (LivePublisherKind::Audio(publisher), ticket)
     };
     let id = format!("live-{}", NEXT_REPLY_ID.fetch_add(1, Ordering::Relaxed));
@@ -2633,11 +2526,7 @@ async fn handle_live_publish(
         },
     );
     out_tx
-        .send(IpcFrame::LivePublishResult {
-            request_id,
-            id,
-            ticket,
-        })
+        .send(IpcFrame::LivePublishResult { request_id, id, ticket })
         .await
         .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
@@ -2646,11 +2535,7 @@ async fn handle_live_publish(
 fn video_presets(quality: Option<&str>) -> Result<Vec<idfon_media::video::VideoPreset>> {
     use idfon_media::video::VideoPreset;
     match quality {
-        None | Some("all") => Ok(vec![
-            VideoPreset::P180,
-            VideoPreset::P360,
-            VideoPreset::P720,
-        ]),
+        None | Some("all") => Ok(vec![VideoPreset::P180, VideoPreset::P360, VideoPreset::P720]),
         Some("180p") | Some("low") => Ok(vec![VideoPreset::P180]),
         Some("360p") | Some("mid") | Some("medium") => Ok(vec![VideoPreset::P360]),
         Some("720p") | Some("high") => Ok(vec![VideoPreset::P720]),
@@ -2679,10 +2564,7 @@ async fn cleanup_live_publishers(publishers: &LivePublishers) {
 async fn stop_all_live_publishers(publishers: &LivePublishers) {
     let entries = {
         let mut guard = publishers.lock().await;
-        guard
-            .drain()
-            .map(|(_, entry)| entry.publisher)
-            .collect::<Vec<_>>()
+        guard.drain().map(|(_, entry)| entry.publisher).collect::<Vec<_>>()
     };
     for publisher in entries {
         let _ = tokio::task::spawn_blocking(move || publisher.stop()).await;
@@ -2714,7 +2596,10 @@ async fn handle_live_stop(
 /// Mint a subject-bound capability ticket for `subject` with the holder's key
 /// and return it plus the holder's endpoint address. The agent (not a central
 /// agency) signs its own card, freshly per request.
-#[allow(clippy::too_many_arguments, reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one parameter per IpcFrame field plus the holder context; a struct would restate the variant"
+)]
 async fn handle_ticket_issue(
     request_id: String,
     subject: String,
@@ -2822,9 +2707,7 @@ impl HolderError {
     fn code(&self) -> &'static str {
         match self {
             Self::Auth(_) => "unauthorized",
-            Self::CapabilityDenied | Self::ExpiredTicket | Self::AgentCapabilityDenied => {
-                "capability_denied"
-            }
+            Self::CapabilityDenied | Self::ExpiredTicket | Self::AgentCapabilityDenied => "capability_denied",
             Self::Unauthorized => "unauthorized",
             Self::RateLimited => "rate_limited",
             Self::ResourceLimit => "resource_limit",
@@ -2888,10 +2771,7 @@ fn validate_message(
     // The allow list is a second filter, but a public station cannot also
     // require senders to be listed — that is what "public" means. A
     // subject-bound ticket still has to satisfy it.
-    if !allow.is_empty()
-        && !public_admits
-        && !allow.iter().any(|peer| peer == &message.sender.peer_id)
-    {
+    if !allow.is_empty() && !public_admits && !allow.iter().any(|peer| peer == &message.sender.peer_id) {
         return Err(HolderError::Unauthorized);
     }
     if ticket.is_expired(now_seconds()) {
@@ -2899,8 +2779,6 @@ fn validate_message(
     }
     Ok(ticket)
 }
-
-
 
 fn now_seconds() -> u64 {
     SystemTime::now()
@@ -2920,16 +2798,28 @@ mod tests {
     #[test]
     fn refusals_reach_the_sender_as_rejected_acks() {
         let rejected = |error: HolderError| match error.reject("msg-1".into()) {
-            MessageAck { message_id, status: AckStatus::Rejected(error) } => {
+            MessageAck {
+                message_id,
+                status: AckStatus::Rejected(error),
+            } => {
                 assert_eq!(message_id, "msg-1");
                 (error.code, error.retryable)
             }
             other => panic!("expected a rejection, got {other:?}"),
         };
-        assert_eq!(rejected(HolderError::CapabilityDenied), (ErrorCode::CapabilityDenied, false));
-        assert_eq!(rejected(HolderError::ExpiredTicket), (ErrorCode::CapabilityDenied, false));
+        assert_eq!(
+            rejected(HolderError::CapabilityDenied),
+            (ErrorCode::CapabilityDenied, false)
+        );
+        assert_eq!(
+            rejected(HolderError::ExpiredTicket),
+            (ErrorCode::CapabilityDenied, false)
+        );
         assert_eq!(rejected(HolderError::Unauthorized), (ErrorCode::Unauthorized, false));
-        assert_eq!(rejected(HolderError::IdempotencyConflict), (ErrorCode::IdempotencyKeyConflict, false));
+        assert_eq!(
+            rejected(HolderError::IdempotencyConflict),
+            (ErrorCode::IdempotencyKeyConflict, false)
+        );
         assert_eq!(rejected(HolderError::RateLimited), (ErrorCode::RateLimited, true));
         assert_eq!(rejected(HolderError::ResourceLimit), (ErrorCode::Internal, true));
     }
@@ -2957,10 +2847,7 @@ mod tests {
             &[],
         );
         assert_eq!(manifest["default"], "News/Morning");
-        let station = idfon_manifest(
-            &serde_json::json!({ "default": "News/Morning" }),
-            &[],
-        );
+        let station = idfon_manifest(&serde_json::json!({ "default": "News/Morning" }), &[]);
         assert!(station.get("default").is_none());
         // The intro reports the pipeline's actual layout unless the contact
         // declares another one.
@@ -3021,11 +2908,14 @@ mod tests {
         // Full-duplex: the voice model, the orchestrator model from env, codec.
         std::env::set_var("EVE_IDFON_MODEL", "openai/gpt-6-luna");
         // `audio` only inside `voice_route` here, to exercise the fallback.
-        let duplex = voice_info(&serde_json::json!({
-            "backend": "gpt-live",
-            "model": "openai/gpt-live-1",
-            "voice_route": { "mode": "native-duplex", "audio": "pcm24k" }
-        }), &[]);
+        let duplex = voice_info(
+            &serde_json::json!({
+                "backend": "gpt-live",
+                "model": "openai/gpt-live-1",
+                "voice_route": { "mode": "native-duplex", "audio": "pcm24k" }
+            }),
+            &[],
+        );
         assert_eq!(duplex["mode"], "native-duplex");
         assert_eq!(duplex["backend"], "gpt-live");
         assert_eq!(duplex["voice_model"], "openai/gpt-live-1");
@@ -3034,11 +2924,14 @@ mod tests {
         std::env::remove_var("EVE_IDFON_MODEL");
 
         // Server cascade: the engine block passes through for STT/TTS.
-        let cascade = voice_info(&serde_json::json!({
-            "backend": "cascade",
-            "voice_route": { "mode": "server-cascade" },
-            "engine": { "stt": { "provider": "deepgram", "model": "nova-3" } }
-        }), &[]);
+        let cascade = voice_info(
+            &serde_json::json!({
+                "backend": "cascade",
+                "voice_route": { "mode": "server-cascade" },
+                "engine": { "stt": { "provider": "deepgram", "model": "nova-3" } }
+            }),
+            &[],
+        );
         assert_eq!(cascade["mode"], "server-cascade");
         assert_eq!(cascade["engine"]["stt"]["provider"], "deepgram");
 
@@ -3095,7 +2988,8 @@ mod tests {
             ticket_id: "eve-for-phone".into(),
             ..Default::default()
         }
-        .issue(&eve).unwrap();
+        .issue(&eve)
+        .unwrap();
         assert!(ticket_for_target(&phone_id, Some(eve_issued)).is_none());
         // The phone's grant for eve does ride to the phone.
         let phone_issued = TicketSpec {
@@ -3105,7 +2999,8 @@ mod tests {
             ticket_id: "phone-for-eve".into(),
             ..Default::default()
         }
-        .issue(&phone).unwrap();
+        .issue(&phone)
+        .unwrap();
         assert!(ticket_for_target(&phone_id, Some(phone_issued)).is_some());
         assert!(ticket_for_target(&phone_id, None).is_none());
     }
@@ -3130,9 +3025,7 @@ mod tests {
         );
         assert_eq!(
             holder_turn_context(Some("Client STT=Apple"), &live).as_deref(),
-            Some(
-                "Voice agent instructions: Be brief and spoken.\nCaller-provided context: Client STT=Apple"
-            )
+            Some("Voice agent instructions: Be brief and spoken.\nCaller-provided context: Client STT=Apple")
         );
         let none = serde_json::Value::Null;
         assert_eq!(holder_turn_context(Some("x"), &none).as_deref(), Some("x"));
@@ -3206,14 +3099,15 @@ mod tests {
         assert_eq!(duplex[0]["label"], "openai/gpt-live-1 (cloud)");
 
         // The agent manifest overrides by id and adds new options.
-        let merged = voice_options(&serde_json::json!({
-            "engine": { "stt": { "provider": "deepgram", "model": "nova-3" },
-                        "tts": { "provider": "elevenlabs", "model": "eleven_turbo_v2_5" } },
-            "idfon_manifest": { "voice": { "options": [
-                { "id": "deepgram:nova-3", "kind": "stt", "label": "Deepgram (fast)" },
-                { "id": "on-device:nemotron", "kind": "stt", "label": "Nemotron", "side": "client" }
-            ] } }
-        }),
+        let merged = voice_options(
+            &serde_json::json!({
+                "engine": { "stt": { "provider": "deepgram", "model": "nova-3" },
+                            "tts": { "provider": "elevenlabs", "model": "eleven_turbo_v2_5" } },
+                "idfon_manifest": { "voice": { "options": [
+                    { "id": "deepgram:nova-3", "kind": "stt", "label": "Deepgram (fast)" },
+                    { "id": "on-device:nemotron", "kind": "stt", "label": "Nemotron", "side": "client" }
+                ] } }
+            }),
             &[],
         );
         assert_eq!(merged.len(), 3);
@@ -3235,14 +3129,13 @@ mod tests {
             ticket_id: "ticket-1".into(),
             ..Default::default()
         }
-        .issue(&holder).unwrap();
+        .issue(&holder)
+        .unwrap();
         let message = sign_message_with_ticket(
             &sender,
             sender_id.clone(),
             "msg-1",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "key-1",
             None,
             Some(ticket),
@@ -3254,9 +3147,7 @@ mod tests {
             &sender,
             sender_id.clone(),
             "msg-2",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "key-2",
             None,
         )
@@ -3277,14 +3168,13 @@ mod tests {
             ticket_id: "ticket-2".into(),
             ..Default::default()
         }
-        .issue(&holder).unwrap();
+        .issue(&holder)
+        .unwrap();
         let expired_message = sign_message_with_ticket(
             &sender,
             sender_id.clone(),
             "msg-3",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "key-3",
             None,
             Some(expired),
@@ -3304,14 +3194,13 @@ mod tests {
             ticket_id: "ticket-public".into(),
             ..Default::default()
         }
-        .issue(&holder).unwrap();
+        .issue(&holder)
+        .unwrap();
         let public_message = sign_message_with_ticket(
             &sender,
             sender_id.clone(),
             "msg-4",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "key-4",
             None,
             Some(public_ticket.clone()),
@@ -3332,14 +3221,13 @@ mod tests {
             ticket_id: "ticket-public-wide".into(),
             ..Default::default()
         }
-        .issue(&holder).unwrap();
+        .issue(&holder)
+        .unwrap();
         let wide_message = sign_message_with_ticket(
             &sender,
             sender_id.clone(),
             "msg-5",
-            MessageContent::Text {
-                text: "hello".into(),
-            },
+            MessageContent::Text { text: "hello".into() },
             "key-5",
             None,
             Some(public_write),
@@ -3401,10 +3289,7 @@ mod tests {
     #[test]
     fn recording_envelope_extracts_blob_ticket() {
         let text = "IDFON-RECORDING/1\nid=x\ncodec=opus\nchannels=1\nsample_rate=48000\nduration_ms=1200\nsender_id=peer\nticket=blob-rec";
-        assert_eq!(
-            parse_data_envelope(text),
-            Some(("blob-rec".into(), None))
-        );
+        assert_eq!(parse_data_envelope(text), Some(("blob-rec".into(), None)));
     }
 
     #[test]
@@ -3435,15 +3320,10 @@ mod tests {
 
     #[test]
     fn status_envelope_round_trips_and_rejects_plain_text() {
-        let encoded =
-            encode_status_envelope("turn.cancelled", &serde_json::json!({"reason": "user"}))
-                .unwrap();
+        let encoded = encode_status_envelope("turn.cancelled", &serde_json::json!({"reason": "user"})).unwrap();
         assert_eq!(
             parse_status_envelope(&encoded),
-            Some((
-                "turn.cancelled".into(),
-                serde_json::json!({"reason": "user"}),
-            ))
+            Some(("turn.cancelled".into(), serde_json::json!({"reason": "user"}),))
         );
         assert_eq!(parse_status_envelope("hello"), None);
     }
@@ -3531,14 +3411,8 @@ mod tests {
             ambient_envelope("IDFON-PRESENCE/1\nstate=online\n"),
             Some("IDFON-PRESENCE/1")
         );
-        assert_eq!(
-            ambient_envelope("IDFON-TYPING/1\r\nstate=on"),
-            Some("IDFON-TYPING/1")
-        );
-        assert_eq!(
-            ambient_envelope("IDFON-DOORBELL/1\nkey=abc"),
-            Some("IDFON-DOORBELL/1")
-        );
+        assert_eq!(ambient_envelope("IDFON-TYPING/1\r\nstate=on"), Some("IDFON-TYPING/1"));
+        assert_eq!(ambient_envelope("IDFON-DOORBELL/1\nkey=abc"), Some("IDFON-DOORBELL/1"));
         assert_eq!(
             ambient_envelope("IDFON-INTRO/1\nto=abc\nname=Bob"),
             Some("IDFON-INTRO/1")
@@ -3562,9 +3436,13 @@ mod tests {
         );
         let link = "look https://example.com\nIDFON-LINK/1\nurl=https://example.com\ntitle=QQ==\nimage=/9j/4A==";
         assert_eq!(strip_annotation_envelopes(link), "look https://example.com");
-        let both = "@Ann https://a.example\nIDFON-MENTION/1\npayload=x\nIDFON-LINK/1\nurl=https://a.example\ntitle=QQ==";
+        let both =
+            "@Ann https://a.example\nIDFON-MENTION/1\npayload=x\nIDFON-LINK/1\nurl=https://a.example\ntitle=QQ==";
         assert_eq!(strip_annotation_envelopes(both), "@Ann https://a.example");
-        assert_eq!(strip_annotation_envelopes("hi, it's Maya\nIDFON-FROM/1\nname=TWF5YQ=="), "hi, it's Maya");
+        assert_eq!(
+            strip_annotation_envelopes("hi, it's Maya\nIDFON-FROM/1\nname=TWF5YQ=="),
+            "hi, it's Maya"
+        );
         assert_eq!(strip_annotation_envelopes("plain text"), "plain text");
         assert_eq!(
             strip_annotation_envelopes("quoting IDFON-MENTION/1\nnot one"),

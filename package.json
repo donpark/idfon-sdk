@@ -6,6 +6,8 @@
   "scripts": {
     "build": "bash ./scripts/build.sh",
     "clean": "bash ./scripts/build.sh clean",
+    "fmt": "cargo fmt",
+    "lint": "cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings",
     "cli": "pnpm --filter @idfon/cli",
     "eve": "bash ./scripts/eve.sh",
     "voice": "bash ./scripts/voice.sh",

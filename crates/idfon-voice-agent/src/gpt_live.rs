@@ -191,8 +191,7 @@ impl GptLiveBackend {
             let source = config.source.clone();
             tokio::spawn(async move {
                 while let Some(delegation) = delegation_rx.recv().await {
-                    let reply_key =
-                        format!("{peer_id}:live-delegation-{}", delegation.delegation_id);
+                    let reply_key = format!("{peer_id}:live-delegation-{}", delegation.delegation_id);
                     targets.lock().await.insert(
                         reply_key.clone(),
                         ReplyTarget {
@@ -200,10 +199,7 @@ impl GptLiveBackend {
                             endpoint_id: endpoint_id.clone(),
                             conversation: None,
                             a2a_depth: None,
-                            live_commentary: Some((
-                                delegation.delegation_id.clone(),
-                                delegation.reply,
-                            )),
+                            live_commentary: Some((delegation.delegation_id.clone(), delegation.reply)),
                             // Delegated turn keeps its chat reply too.
                             live_only: false,
                             // A live-session delegation has no inbound message
@@ -269,18 +265,12 @@ impl GptLiveBackend {
                             CallSpeaker::Caller => "caller",
                             CallSpeaker::Agent => "agent",
                         };
-                        if speaker == "agent"
-                            && take_delegated_spoken(&delegated_spoken, &transcript.text)
-                        {
+                        if speaker == "agent" && take_delegated_spoken(&delegated_spoken, &transcript.text) {
                             continue;
                         }
                         records::store().append(
                             &caller_peer_id,
-                            records::VoiceRecord::transcript(
-                                &transcript.call_id,
-                                speaker,
-                                &transcript.text,
-                            ),
+                            records::VoiceRecord::transcript(&transcript.call_id, speaker, &transcript.text),
                         );
                     }
                     seq += 1;
@@ -353,10 +343,7 @@ impl GptLiveBackend {
                         tracing::debug!(target: "idfon.voice", output_text_chars, "GPT-Live output transcript delta");
                     }
                     "session.delegation.created" => {
-                        let delegation_id = event["delegation"]["id"]
-                            .as_str()
-                            .unwrap_or_default()
-                            .to_string();
+                        let delegation_id = event["delegation"]["id"].as_str().unwrap_or_default().to_string();
                         if !delegation_id.is_empty() {
                             let said = stream.latest_caller_text();
                             let request = reader_config.delegation_request.replace("{said}", &said);
@@ -369,9 +356,7 @@ impl GptLiveBackend {
                         }
                     }
                     "session.output_audio.delta" => {
-                        if let Some(delta) =
-                            event["delta"].as_str().and_then(|d| BASE64.decode(d).ok())
-                        {
+                        if let Some(delta) = event["delta"].as_str().and_then(|d| BASE64.decode(d).ok()) {
                             output_chunks += 1;
                             output_bytes += delta.len();
                             reader_audio.push_bytes(&delta);
@@ -534,12 +519,7 @@ impl TranscriptStream {
         }
     }
 
-    fn push(
-        &mut self,
-        speaker: CallSpeaker,
-        delta: &str,
-        out: &mpsc::UnboundedSender<CallTranscript>,
-    ) {
+    fn push(&mut self, speaker: CallSpeaker, delta: &str, out: &mpsc::UnboundedSender<CallTranscript>) {
         let now = Instant::now();
         let gap = self
             .last_delta
@@ -583,12 +563,8 @@ impl TranscriptStream {
         }
         let speaker = self.speaker.unwrap_or(CallSpeaker::Caller);
         let transcript = match speaker {
-            CallSpeaker::Caller => {
-                CallTranscript::caller(&self.call_id, &self.turn_id, &self.text, r#final)
-            }
-            CallSpeaker::Agent => {
-                CallTranscript::agent(&self.call_id, &self.turn_id, &self.text, r#final)
-            }
+            CallSpeaker::Caller => CallTranscript::caller(&self.call_id, &self.turn_id, &self.text, r#final),
+            CallSpeaker::Agent => CallTranscript::agent(&self.call_id, &self.turn_id, &self.text, r#final),
         };
         let _ = out.send(transcript);
         self.last_snapshot = Some(Instant::now());
@@ -617,16 +593,12 @@ fn session_instructions(config: &GptLiveConfig) -> String {
 async fn connect_live(
     api_key: &str,
     config: &GptLiveConfig,
-) -> Result<
-    tokio_websockets::WebSocketStream<tokio_websockets::MaybeTlsStream<tokio::net::TcpStream>>,
-> {
+) -> Result<tokio_websockets::WebSocketStream<tokio_websockets::MaybeTlsStream<tokio::net::TcpStream>>> {
     tracing::info!(target: "idfon.voice", "connecting to live session");
     let builder = ClientBuilder::from_uri(config.live_url.parse().context("parse live url")?)
         .add_header(
             "authorization".parse().context("header name")?,
-            format!("Bearer {api_key}")
-                .parse()
-                .context("header value")?,
+            format!("Bearer {api_key}").parse().context("header value")?,
         )
         .context("auth header")?;
     let (mut ws, _response) = builder.connect().await.context("connect live session")?;
@@ -655,8 +627,7 @@ async fn connect_live(
             let Some(text) = message.as_text() else {
                 continue;
             };
-            let event: serde_json::Value =
-                serde_json::from_str(text).context("parse live startup event")?;
+            let event: serde_json::Value = serde_json::from_str(text).context("parse live startup event")?;
             match event["type"].as_str().unwrap_or_default() {
                 "session.started" => return Ok::<(), anyhow::Error>(()),
                 "error" => anyhow::bail!("live session.start rejected: {}", event["error"]),
@@ -811,8 +782,7 @@ mod tests {
 
         // With a manifest: the persona plus the JSON, so the voice model can
         // answer which model/STT/TTS is running.
-        config.pipeline =
-            serde_json::json!({ "mode": "native-duplex", "voice_model": "openai/gpt-live-1" });
+        config.pipeline = serde_json::json!({ "mode": "native-duplex", "voice_model": "openai/gpt-live-1" });
         let instructions = session_instructions(&config);
         assert!(instructions.starts_with("Be brief."));
         assert!(instructions.contains("openai/gpt-live-1"));
@@ -822,10 +792,7 @@ mod tests {
     #[test]
     fn checked_in_channel_config_parses() {
         // Guards the channel-config projection the serve script forwards.
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../agents/gpt-live-1/live.json"
-        );
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../agents/gpt-live-1/live.json");
         let raw = std::fs::read_to_string(path).expect("read live.json");
         let config: GptLiveConfig = serde_json::from_str(&raw).expect("parse live.json");
         assert_eq!(config.model, "openai/gpt-live-1");
@@ -865,14 +832,8 @@ mod tests {
             .any(|t| t.role == CallSpeaker::Agent && t.text == "Hi there" && t.r#final));
         assert!(snapshots.iter().all(|t| t.call_id == "call-0"));
         // The caller turn and agent turn get distinct ids.
-        let caller_turn = snapshots
-            .iter()
-            .find(|t| t.role == CallSpeaker::Caller)
-            .unwrap();
-        let agent_turn = snapshots
-            .iter()
-            .find(|t| t.role == CallSpeaker::Agent)
-            .unwrap();
+        let caller_turn = snapshots.iter().find(|t| t.role == CallSpeaker::Caller).unwrap();
+        let agent_turn = snapshots.iter().find(|t| t.role == CallSpeaker::Agent).unwrap();
         assert_ne!(caller_turn.turn_id, agent_turn.turn_id);
     }
 

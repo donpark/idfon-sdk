@@ -36,10 +36,9 @@ mod ux;
 use idfon_client::{Client, ClientError};
 use idfon_protocol::{
     encode_json,
-    vcf::vcard_contact_tickets,
     rpc::{self, Method},
-    ApiError, DeliveryMode, DeliveryPolicy, ErrorCode, Request, Response,
-    ResponseBody,
+    vcf::vcard_contact_tickets,
+    ApiError, DeliveryMode, DeliveryPolicy, ErrorCode, Request, Response, ResponseBody,
 };
 use serde_json::{json, Value};
 
@@ -1034,7 +1033,9 @@ fn main() {
     // Shared subscriber on stderr; stdout stays reserved for the CLI's output
     // contracts. Conservative default so borrowed iroh/daemon noise stays quiet.
     idfon_telemetry::init("idfon", "warn");
-    let matches = Cli::command().try_get_matches().unwrap_or_else(|error| usage_error(error));
+    let matches = Cli::command()
+        .try_get_matches()
+        .unwrap_or_else(|error| usage_error(error));
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| usage_error(error));
     let mut path = Vec::new();
     let mut level = &matches;
@@ -1101,7 +1102,13 @@ fn failure_envelope(operation: &str, code: ErrorCode, message: String) -> Respon
         ok: false,
         body: ResponseBody::Failure {
             operation: operation.to_owned(),
-            error: ApiError { code, message, retryable: false, retry_after_ms: None, next: Vec::new() },
+            error: ApiError {
+                code,
+                message,
+                retryable: false,
+                retry_after_ms: None,
+                next: Vec::new(),
+            },
         },
     }
 }
@@ -1113,7 +1120,10 @@ fn cli_envelope(result: Value) -> Response {
         version: idfon_protocol::PROTOCOL_VERSION,
         id: "cli".into(),
         ok: true,
-        body: ResponseBody::Success { operation: command_name(), result },
+        body: ResponseBody::Success {
+            operation: command_name(),
+            result,
+        },
     }
 }
 
@@ -1189,9 +1199,7 @@ fn run(cli: Cli) -> io::Result<()> {
     RELAY_ARGS.set(relay_args).expect("run called once");
     let profile = idfon_config::paths::profile(cli.profile.as_deref());
     PROFILE.set(profile.clone()).expect("run called once");
-    let default_socket = idfon_config::paths::socket(profile.as_deref())
-        .display()
-        .to_string();
+    let default_socket = idfon_config::paths::socket(profile.as_deref()).display().to_string();
     let socket: &str = cli.socket.as_deref().unwrap_or(&default_socket);
     let identity = cli.identity.as_deref();
     let json = cli.json;
@@ -1216,9 +1224,7 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Contact(ContactCmd::Export { peer, direct, out }) => {
             cmd_contact_export(socket, identity, peer.as_deref(), direct, out.as_deref(), json)
         }
-        Command::Contact(ContactCmd::Import { file }) => {
-            cmd_contact_import(socket, identity, file.as_deref(), json)
-        }
+        Command::Contact(ContactCmd::Import { file }) => cmd_contact_import(socket, identity, file.as_deref(), json),
         Command::Put(args) => cmd_put(
             socket,
             args.path.or(args.file).as_ref(),
@@ -1229,9 +1235,8 @@ fn run(cli: Cli) -> io::Result<()> {
         ),
         Command::Publish(args) => {
             // The daemon may run with another cwd; hand it an absolute path.
-            let path = std::fs::canonicalize(&args.file).map_err(|error| {
-                io::Error::new(error.kind(), format!("cannot read {}: {error}", args.file))
-            })?;
+            let path = std::fs::canonicalize(&args.file)
+                .map_err(|error| io::Error::new(error.kind(), format!("cannot read {}: {error}", args.file)))?;
             let params = rpc::FilePublish {
                 path: path.display().to_string(),
                 name: args.name,
@@ -1267,21 +1272,12 @@ fn run(cli: Cli) -> io::Result<()> {
             }
         }
         Command::Gateway(GatewayCmd::Start) => cmd_gateway_start(socket, identity, json),
-        Command::Gateway(GatewayCmd::Stop) => finish(
-            call(socket, &rpc::GatewayStop {}, identity, false)?,
-            json,
-        ),
-        Command::Provider(ProviderCmd::Start { root }) => finish(
-            call(socket, &rpc::ProviderStart { root }, identity, false)?,
-            json,
-        ),
-        Command::Provider(ProviderCmd::Stop) => finish(
-            call(socket, &rpc::ProviderStop {}, identity, false)?,
-            json,
-        ),
-        Command::Fetch(args) => {
-            cmd_fetch(socket, &args.url, args.out.as_ref(), identity, &args.prefer, json)
+        Command::Gateway(GatewayCmd::Stop) => finish(call(socket, &rpc::GatewayStop {}, identity, false)?, json),
+        Command::Provider(ProviderCmd::Start { root }) => {
+            finish(call(socket, &rpc::ProviderStart { root }, identity, false)?, json)
         }
+        Command::Provider(ProviderCmd::Stop) => finish(call(socket, &rpc::ProviderStop {}, identity, false)?, json),
+        Command::Fetch(args) => cmd_fetch(socket, &args.url, args.out.as_ref(), identity, &args.prefer, json),
         Command::Web(WebCmd::Open { target }) => cmd_web_open(socket, &target, identity, json),
         Command::Recv(args) => {
             if args.stream {
@@ -1307,23 +1303,12 @@ fn run(cli: Cli) -> io::Result<()> {
                 )
             }
         }
-        Command::Events(args) => cmd_events(
-            socket,
-            args.follow,
-            args.after,
-            args.event_type,
-            json,
-            identity,
-        ),
+        Command::Events(args) => cmd_events(socket, args.follow, args.after, args.event_type, json, identity),
         Command::Wait(args) => cmd_wait(socket, args, json, identity, cli.stdin_json),
-        Command::Operation(OperationCmd::Wait {
-            operation_id,
-            timeout,
-        }) => cmd_operation_wait(socket, operation_id, timeout, json, identity),
-        Command::Status => finish(
-            call(socket, &rpc::DaemonStatus {}, identity, cli.stdin_json)?,
-            json,
-        ),
+        Command::Operation(OperationCmd::Wait { operation_id, timeout }) => {
+            cmd_operation_wait(socket, operation_id, timeout, json, identity)
+        }
+        Command::Status => finish(call(socket, &rpc::DaemonStatus {}, identity, cli.stdin_json)?, json),
         Command::Request(command) => cmd_request(socket, command, identity, json, cli.stdin_json),
         Command::Doctor => cmd_doctor(socket, identity, json, cli.stdin_json),
         Command::Identity(IdentityCmd::List) => {
@@ -1344,14 +1329,30 @@ fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Command::Identity(IdentityCmd::Rename { name }) => finish(
-            call(socket, &rpc::IdentityRename { identity: None, name }, identity, cli.stdin_json)?,
+            call(
+                socket,
+                &rpc::IdentityRename { identity: None, name },
+                identity,
+                cli.stdin_json,
+            )?,
             json,
         ),
         Command::Card(CardCmd::Send(args)) => cmd_card_send(socket, &args, json, identity),
         Command::Card(CardCmd::Wait { peer, card, timeout }) => {
-            let target = peer.as_deref().map(|peer| ux::resolve_peer(socket, identity, peer)).transpose()?;
+            let target = peer
+                .as_deref()
+                .map(|peer| ux::resolve_peer(socket, identity, peer))
+                .transpose()?;
             let baseline = ux::latest_cursor(socket, identity);
-            print_answer(socket, identity, target.as_ref(), card.as_deref(), baseline, timeout, json)
+            print_answer(
+                socket,
+                identity,
+                target.as_ref(),
+                card.as_deref(),
+                baseline,
+                timeout,
+                json,
+            )
         }
         Command::Tag(TagCmd::List) => {
             let response = call(socket, &rpc::TagList {}, identity, cli.stdin_json)?;
@@ -1364,32 +1365,76 @@ fn run(cli: Cli) -> io::Result<()> {
             }
             for tag in tags {
                 let mut hides = Vec::new();
-                if tag["hide_presence"] == true { hides.push("presence"); }
-                if tag["hide_photo"] == true { hides.push("photo"); }
+                if tag["hide_presence"] == true {
+                    hides.push("presence");
+                }
+                if tag["hide_photo"] == true {
+                    hides.push("photo");
+                }
                 println!(
                     "{}  {} contact(s){}",
                     tag["name"].as_str().unwrap_or("?"),
                     tag["count"].as_u64().unwrap_or(0),
-                    if hides.is_empty() { String::new() } else { format!("  hides: {}", hides.join(", ")) }
+                    if hides.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  hides: {}", hides.join(", "))
+                    }
                 );
             }
             Ok(())
         }
         Command::Tag(TagCmd::Add { peer, tag }) => finish(
-            call(socket, &rpc::PeerUpdate { peer, add_tag: Some(tag), ..Default::default() }, identity, cli.stdin_json)?,
+            call(
+                socket,
+                &rpc::PeerUpdate {
+                    peer,
+                    add_tag: Some(tag),
+                    ..Default::default()
+                },
+                identity,
+                cli.stdin_json,
+            )?,
             json,
         ),
         Command::Tag(TagCmd::Remove { peer, tag }) => finish(
-            call(socket, &rpc::PeerUpdate { peer, remove_tag: Some(tag), ..Default::default() }, identity, cli.stdin_json)?,
+            call(
+                socket,
+                &rpc::PeerUpdate {
+                    peer,
+                    remove_tag: Some(tag),
+                    ..Default::default()
+                },
+                identity,
+                cli.stdin_json,
+            )?,
             json,
         ),
-        Command::Tag(TagCmd::Set { name, hide_presence, show_presence, hide_photo, show_photo }) => finish(
+        Command::Tag(TagCmd::Set {
+            name,
+            hide_presence,
+            show_presence,
+            hide_photo,
+            show_photo,
+        }) => finish(
             call(
                 socket,
                 &rpc::TagSet {
                     name,
-                    hide_presence: if hide_presence { Some(true) } else if show_presence { Some(false) } else { None },
-                    hide_photo: if hide_photo { Some(true) } else if show_photo { Some(false) } else { None },
+                    hide_presence: if hide_presence {
+                        Some(true)
+                    } else if show_presence {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    hide_photo: if hide_photo {
+                        Some(true)
+                    } else if show_photo {
+                        Some(false)
+                    } else {
+                        None
+                    },
                 },
                 identity,
                 cli.stdin_json,
@@ -1400,10 +1445,9 @@ fn run(cli: Cli) -> io::Result<()> {
             call(socket, &rpc::TagRename { name, to }, identity, cli.stdin_json)?,
             json,
         ),
-        Command::Tag(TagCmd::Delete { name }) => finish(
-            call(socket, &rpc::TagDelete { name }, identity, cli.stdin_json)?,
-            json,
-        ),
+        Command::Tag(TagCmd::Delete { name }) => {
+            finish(call(socket, &rpc::TagDelete { name }, identity, cli.stdin_json)?, json)
+        }
         Command::Visibility(args) => {
             let response = if args.presence.is_none() && args.photo.is_none() {
                 call(socket, &rpc::VisibilityGet {}, identity, cli.stdin_json)?
@@ -1432,7 +1476,10 @@ fn run(cli: Cli) -> io::Result<()> {
             if json || !response.ok {
                 return finish(response, json);
             }
-            let peers = ux::ok_result(response)?["peers"].as_array().cloned().unwrap_or_default();
+            let peers = ux::ok_result(response)?["peers"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             if peers.is_empty() {
                 eprintln!("no contacts yet (add one with `idfon peer add carol.vcf`)");
             }
@@ -1464,8 +1511,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 return cmd_contact_import(socket, identity, Some(input), json);
             }
             let params = if input.starts_with("idfon://add/") {
-                let ticket =
-                    idfon_protocol::vcf::contact_ticket_from_link(input).map_err(io::Error::other)?;
+                let ticket = idfon_protocol::vcf::contact_ticket_from_link(input).map_err(io::Error::other)?;
                 rpc::PeerAdd {
                     name: name.or_else(|| ticket.label.clone()),
                     contact_ticket: Some(ticket),
@@ -1561,10 +1607,7 @@ fn run(cli: Cli) -> io::Result<()> {
                     identity,
                     cli.stdin_json,
                 )?,
-                PeerDeviceCmd::Remove {
-                    peer_ref,
-                    endpoint_id,
-                } => call(
+                PeerDeviceCmd::Remove { peer_ref, endpoint_id } => call(
                     socket,
                     &rpc::PeerDeviceRemove {
                         peer: peer_ref,
@@ -1593,7 +1636,13 @@ fn run(cli: Cli) -> io::Result<()> {
             json,
         ),
         Command::Room(command) => match command {
-            RoomCmd::Create { room_name, id, name, members, keep_call_open } => {
+            RoomCmd::Create {
+                room_name,
+                id,
+                name,
+                members,
+                keep_call_open,
+            } => {
                 let params = rpc::RoomCreate {
                     id,
                     name: room_name.or(name),
@@ -1613,10 +1662,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 );
                 Ok(())
             }
-            RoomCmd::List => finish(
-                call(socket, &rpc::RoomList {}, identity, cli.stdin_json)?,
-                json,
-            ),
+            RoomCmd::List => finish(call(socket, &rpc::RoomList {}, identity, cli.stdin_json)?, json),
             RoomCmd::Send {
                 room,
                 message,
@@ -1638,8 +1684,8 @@ fn run(cli: Cli) -> io::Result<()> {
                     )
                 });
                 {
-                let room_ref = room.clone();
-                let response = call(
+                    let room_ref = room.clone();
+                    let response = call(
                         socket,
                         &rpc::RoomSend {
                             room: ux::resolve_room(socket, identity, &room)?,
@@ -1652,38 +1698,45 @@ fn run(cli: Cli) -> io::Result<()> {
                         identity,
                         cli.stdin_json,
                     )?;
-                if json || !response.ok {
-                    return finish(response, json);
-                }
-                let result = ux::ok_result(response)?;
-                let failures = result["failures"].as_array().map_or(0, Vec::len);
-                println!(
-                    "sent to {room_ref} ({} delivered{})",
-                    result["operation_ids"].as_array().map_or(0, Vec::len),
-                    if failures > 0 { format!(", {failures} failed") } else { String::new() }
-                );
-                Ok(())
+                    if json || !response.ok {
+                        return finish(response, json);
+                    }
+                    let result = ux::ok_result(response)?;
+                    let failures = result["failures"].as_array().map_or(0, Vec::len);
+                    println!(
+                        "sent to {room_ref} ({} delivered{})",
+                        result["operation_ids"].as_array().map_or(0, Vec::len),
+                        if failures > 0 {
+                            format!(", {failures} failed")
+                        } else {
+                            String::new()
+                        }
+                    );
+                    Ok(())
                 }
             }
-            RoomCmd::Leave { room } => finish(
-                call(socket, &rpc::RoomLeave { room }, identity, cli.stdin_json)?,
-                json,
-            ),
+            RoomCmd::Leave { room } => finish(call(socket, &rpc::RoomLeave { room }, identity, cli.stdin_json)?, json),
             RoomCmd::Call { command } => {
                 let stdin_json = cli.stdin_json;
                 let response = match command {
-                    RoomCallCmd::Join { room, ticket, addr, audio_codec } => call(
+                    RoomCallCmd::Join {
+                        room,
+                        ticket,
+                        addr,
+                        audio_codec,
+                    } => call(
                         socket,
-                        &rpc::RoomCallJoin { room, ticket, addr, audio_codec },
+                        &rpc::RoomCallJoin {
+                            room,
+                            ticket,
+                            addr,
+                            audio_codec,
+                        },
                         identity,
                         stdin_json,
                     )?,
-                    RoomCallCmd::Leave { room } => {
-                        call(socket, &rpc::RoomCallLeave { room }, identity, stdin_json)?
-                    }
-                    RoomCallCmd::Status { room } => {
-                        call(socket, &rpc::RoomCallStatus { room }, identity, stdin_json)?
-                    }
+                    RoomCallCmd::Leave { room } => call(socket, &rpc::RoomCallLeave { room }, identity, stdin_json)?,
+                    RoomCallCmd::Status { room } => call(socket, &rpc::RoomCallStatus { room }, identity, stdin_json)?,
                 };
                 finish(response, json)
             }
@@ -1712,31 +1765,21 @@ fn run(cli: Cli) -> io::Result<()> {
                             return Err(request_error(&response));
                         }
                         if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string(&response).map_err(io::Error::other)?
-                            );
+                            println!("{}", serde_json::to_string(&response).map_err(io::Error::other)?);
                         } else {
                             let held = result_str(&response, "held_ms");
                             println!("streamed to {peer} for {held} ms");
                         }
                         Ok(())
                     }
-                    (None, true, _) => finish(
-                        call(socket, &rpc::LiveList {}, identity, cli.stdin_json)?,
-                        json,
-                    ),
+                    (None, true, _) => finish(call(socket, &rpc::LiveList {}, identity, cli.stdin_json)?, json),
                     (None, false, Some(id)) => {
-                        let response =
-                            call_plain(socket, &rpc::LiveStop { id: id.to_owned() }, identity)?;
+                        let response = call_plain(socket, &rpc::LiveStop { id: id.to_owned() }, identity)?;
                         if !response.ok {
                             return Err(request_error(&response));
                         }
                         if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string(&response).map_err(io::Error::other)?
-                            );
+                            println!("{}", serde_json::to_string(&response).map_err(io::Error::other)?);
                         } else {
                             println!("stopped {}", result_str(&response, "id"));
                         }
@@ -1758,10 +1801,7 @@ fn run(cli: Cli) -> io::Result<()> {
                                 return Err(request_error(&response));
                             }
                             if json {
-                                println!(
-                                    "{}",
-                                    serde_json::to_string(&response).map_err(io::Error::other)?
-                                );
+                                println!("{}", serde_json::to_string(&response).map_err(io::Error::other)?);
                                 return Ok(());
                             }
                             println!("{}", result_str(&response, "ticket"));
@@ -1780,18 +1820,13 @@ fn run(cli: Cli) -> io::Result<()> {
                             return Err(request_error(&response));
                         }
                         if json {
-                            println!(
-                                "{}",
-                                serde_json::to_string(&response).map_err(io::Error::other)?
-                            );
+                            println!("{}", serde_json::to_string(&response).map_err(io::Error::other)?);
                             return Ok(());
                         }
                         println!("{}", result_str(&response, "ticket"));
                         Ok(())
                     }
-                    _ => Err(io::Error::other(
-                        "--list/--stop cannot be combined with a PEER",
-                    )),
+                    _ => Err(io::Error::other("--list/--stop cannot be combined with a PEER")),
                 }
             } else {
                 let Some(peer) = args.peer.as_deref() else {
@@ -1815,12 +1850,7 @@ fn run(cli: Cli) -> io::Result<()> {
             json,
         ),
         Command::Operation(OperationCmd::Cancel { operation_id }) => finish(
-            call(
-                socket,
-                &rpc::OperationCancel { operation_id },
-                identity,
-                cli.stdin_json,
-            )?,
+            call(socket, &rpc::OperationCancel { operation_id }, identity, cli.stdin_json)?,
             json,
         ),
         Command::Access(AccessCmd::Check {
@@ -1832,9 +1862,7 @@ fn run(cli: Cli) -> io::Result<()> {
             let reference = peer
                 .or(subject)
                 .ok_or_else(|| io::Error::other("usage: idfon access check PEER [CAPABILITY]"))?;
-            let capability = capability
-                .or(capability_flag)
-                .unwrap_or_else(|| "message.send".into());
+            let capability = capability.or(capability_flag).unwrap_or_else(|| "message.send".into());
             let response = call(
                 socket,
                 &rpc::AccessCheck {
@@ -1865,8 +1893,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 .or(subject)
                 .ok_or_else(|| io::Error::other("usage: idfon access grant PEER [CAPABILITY...]"))?;
             let key = ux::peer_key(socket, identity, &reference)?;
-            let mut capabilities: Vec<String> =
-                capabilities.into_iter().chain(capability_flag).collect();
+            let mut capabilities: Vec<String> = capabilities.into_iter().chain(capability_flag).collect();
             if capabilities.is_empty() {
                 capabilities = vec!["message.send".into(), "message.receive".into()];
             }
@@ -1928,10 +1955,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("usage: idfon access ticket PEER [--expires 30d]"))?;
             let params = rpc::AccessTicket {
                 peer: ux::peer_key(socket, identity, &reference)?,
-                capabilities: vec![args
-                    .capability
-                    .clone()
-                    .unwrap_or_else(|| "message.receive".into())],
+                capabilities: vec![args.capability.clone().unwrap_or_else(|| "message.receive".into())],
                 expires_at: args.expires,
                 conversation: args.conversation,
                 path_scope: args.path_scope,
@@ -1972,7 +1996,9 @@ fn run(cli: Cli) -> io::Result<()> {
             let setting = idfon_config::find(&key).expect("set validated the key");
             note_config_overrides(setting);
             if json {
-                return print_result(json!({"key": setting.key, "env": setting.env, "file": path.display().to_string()}));
+                return print_result(
+                    json!({"key": setting.key, "env": setting.env, "file": path.display().to_string()}),
+                );
             }
             println!("set {} in {}", setting.key, path.display());
             Ok(())
@@ -1982,7 +2008,9 @@ fn run(cli: Cli) -> io::Result<()> {
             let setting = idfon_config::find(&key).expect("unset validated the key");
             note_config_overrides(setting);
             if json {
-                return print_result(json!({"key": setting.key, "env": setting.env, "file": path.display().to_string()}));
+                return print_result(
+                    json!({"key": setting.key, "env": setting.env, "file": path.display().to_string()}),
+                );
             }
             println!("removed {} from {}", setting.key, path.display());
             Ok(())
@@ -2012,16 +2040,25 @@ fn run(cli: Cli) -> io::Result<()> {
                     .collect();
                 print_result(json!({"settings": list}))?;
             } else {
-                println!("# {}  (env vars override it)", idfon_config::paths::config_file().display());
+                println!(
+                    "# {}  (env vars override it)",
+                    idfon_config::paths::config_file().display()
+                );
                 for (setting, shown, source) in rows {
                     println!("{:<22} {:<28} {:<6} {}", setting.key, shown, source, setting.env);
                 }
             }
             Ok(())
         }
-        Command::Inbox(args) => {
-            ux::cmd_inbox(socket, identity, args.from.as_deref(), args.limit, args.follow, args.new, json)
-        }
+        Command::Inbox(args) => ux::cmd_inbox(
+            socket,
+            identity,
+            args.from.as_deref(),
+            args.limit,
+            args.follow,
+            args.new,
+            json,
+        ),
         Command::Live(command) => match command {
             LiveCmd::Publish {
                 file,
@@ -2136,22 +2173,14 @@ fn run(cli: Cli) -> io::Result<()> {
                 params,
             };
             if let (Some(identity), Some(object)) = (identity, request.params.as_object_mut()) {
-                object
-                    .entry("identity")
-                    .or_insert(Value::String(identity.into()));
+                object.entry("identity").or_insert(Value::String(identity.into()));
             }
             let mut client = connect_or_start_daemon(socket)?;
-            let response = read_json(
-                &mut client,
-                &encode_json(&request).map_err(io::Error::other)?,
-            )?;
+            let response = read_json(&mut client, &encode_json(&request).map_err(io::Error::other)?)?;
             if json || !response.ok {
                 return finish(response, json);
             }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&response).map_err(io::Error::other)?
-            );
+            println!("{}", serde_json::to_string_pretty(&response).map_err(io::Error::other)?);
             Ok(())
         }
     }
@@ -2168,7 +2197,10 @@ fn cmd_contact_export(
     out: Option<&str>,
     json: bool,
 ) -> io::Result<()> {
-    let method = rpc::ContactExport { peer: peer_ref.map(str::to_owned), direct };
+    let method = rpc::ContactExport {
+        peer: peer_ref.map(str::to_owned),
+        direct,
+    };
     let result = ux::ok_result(call(socket, &method, identity, false)?)?;
     let vcard = result["vcard"]
         .as_str()
@@ -2189,14 +2221,11 @@ fn cmd_contact_export(
 }
 
 /// Imports every idfon card in a vCard file as a peer (`peer.add` per card).
-fn cmd_contact_import(
-    socket: &str,
-    identity: Option<&str>,
-    file: Option<&str>,
-    json: bool,
-) -> io::Result<()> {
+fn cmd_contact_import(socket: &str, identity: Option<&str>, file: Option<&str>, json: bool) -> io::Result<()> {
     let text = match file {
-        None | Some("-") => String::from_utf8(read_stdin()?).map_err(|_| io::Error::other("stdin is not a vCard (not UTF-8)"))?,
+        None | Some("-") => {
+            String::from_utf8(read_stdin()?).map_err(|_| io::Error::other("stdin is not a vCard (not UTF-8)"))?
+        }
         Some(path) => std::fs::read_to_string(path).map_err(|error| cannot("read", path, error))?,
     };
     // One envelope for the whole file under --json: `peer` is the first
@@ -2227,7 +2256,10 @@ fn cmd_contact_import(
 /// After a config change: who still wins over the file, and when it applies.
 fn note_config_overrides(setting: &idfon_config::Setting) {
     if std::env::var(setting.env).is_ok_and(|value| !value.trim().is_empty()) {
-        eprintln!("note: {} is set in your environment and overrides the file", setting.env);
+        eprintln!(
+            "note: {} is set in your environment and overrides the file",
+            setting.env
+        );
     }
     eprintln!("a running daemon reads the file at start: `idfon shutdown` to apply");
 }
@@ -2238,10 +2270,7 @@ fn print_added(response: Response, json: bool) -> io::Result<()> {
         return finish(response, json);
     }
     let result = ux::ok_result(response)?;
-    println!(
-        "added {}",
-        result["peer"]["name"].as_str().unwrap_or("contact")
-    );
+    println!("added {}", result["peer"]["name"].as_str().unwrap_or("contact"));
     Ok(())
 }
 
@@ -2260,7 +2289,10 @@ fn cmd_request(
             if json || !response.ok {
                 return finish(response, json);
             }
-            let requests = ux::ok_result(response)?["requests"].as_array().cloned().unwrap_or_default();
+            let requests = ux::ok_result(response)?["requests"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
             if requests.is_empty() {
                 eprintln!("no contact requests");
             }
@@ -2286,13 +2318,20 @@ fn cmd_request(
             }
             Ok(())
         }
-        RequestCmd::Accept { request_id, name, conversation } => {
+        RequestCmd::Accept {
+            request_id,
+            name,
+            conversation,
+        } => {
             // A room name works as well as its id.
-            let conversation = conversation
-                .map(|room| ux::resolve_room(socket, identity, &room).unwrap_or(room));
+            let conversation = conversation.map(|room| ux::resolve_room(socket, identity, &room).unwrap_or(room));
             let response = call(
                 socket,
-                &rpc::RequestAccept { request_id, name, conversation },
+                &rpc::RequestAccept {
+                    request_id,
+                    name,
+                    conversation,
+                },
                 identity,
                 stdin_json,
             )?;
@@ -2329,13 +2368,7 @@ fn cmd_request(
 
 /// `idfon wait`: the daemon caps one `event.wait` (30 s by default, 5 min at
 /// most) and then answers with no events, so wait in rounds until --timeout.
-fn cmd_wait(
-    socket: &str,
-    args: WaitArgs,
-    json: bool,
-    identity: Option<&str>,
-    stdin_json: bool,
-) -> io::Result<()> {
+fn cmd_wait(socket: &str, args: WaitArgs, json: bool, identity: Option<&str>, stdin_json: bool) -> io::Result<()> {
     // Default: only events newer than now (an old match would return at once
     // and look like a fresh one).
     let after = args.after.or_else(|| ux::latest_cursor(socket, identity));
@@ -2511,10 +2544,7 @@ fn cmd_web_open(socket: &str, target: &str, identity: Option<&str>, json: bool) 
     if reference.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing ref"));
     }
-    let params = rpc::WebUrl {
-        peer: reference,
-        path,
-    };
+    let params = rpc::WebUrl { peer: reference, path };
     let response = call(socket, &params, identity, false)?;
     if json || !response.ok {
         return finish(response, json);
@@ -2525,21 +2555,15 @@ fn cmd_web_open(socket: &str, target: &str, identity: Option<&str>, json: bool) 
 
 /// Splits `idfon://<account>/<path>` into the account and a leading-slash path.
 fn split_idfon_url(url: &str) -> io::Result<(String, String)> {
-    let rest = url.strip_prefix("idfon://").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected idfon://<account>/<path>",
-        )
-    })?;
+    let rest = url
+        .strip_prefix("idfon://")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected idfon://<account>/<path>"))?;
     let (account, path) = match rest.split_once('/') {
         Some((account, path)) => (account, format!("/{path}")),
         None => (rest, "/".to_string()),
     };
     if account.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "missing account",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "missing account"));
     }
     Ok((account.to_string(), path))
 }
@@ -2550,9 +2574,8 @@ fn http_get(addr: &str, path: &str, token: &str) -> io::Result<(u16, Vec<u8>)> {
     use std::io::{Read, Write};
 
     let mut stream = std::net::TcpStream::connect(addr)?;
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
-    );
+    let request =
+        format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes())?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
@@ -2575,9 +2598,7 @@ fn http_get(addr: &str, path: &str, token: &str) -> io::Result<(u16, Vec<u8>)> {
 fn params_for<M: Method>(method: &M, identity: Option<&str>) -> Value {
     let mut params = serde_json::to_value(method).unwrap_or_else(|_| json!({}));
     if let (Some(identity), Some(object)) = (identity, params.as_object_mut()) {
-        object
-            .entry("identity")
-            .or_insert(Value::String(identity.into()));
+        object.entry("identity").or_insert(Value::String(identity.into()));
     }
     params
 }
@@ -2591,26 +2612,16 @@ fn request_for<M: Method>(method: &M, identity: Option<&str>) -> Request {
 
 /// One RPC round trip with typed params, `--identity`, and the
 /// `--stdin-json` escape hatch (replaces the params with stdin's JSON).
-fn call<M: Method>(
-    socket: &str,
-    method: &M,
-    identity: Option<&str>,
-    stdin_json: bool,
-) -> io::Result<Response> {
+fn call<M: Method>(socket: &str, method: &M, identity: Option<&str>, stdin_json: bool) -> io::Result<Response> {
     let mut request = request_for(method, identity);
     if stdin_json {
         request.params = serde_json::from_reader(std::io::stdin()).map_err(io::Error::other)?;
         if let (Some(identity), Some(object)) = (identity, request.params.as_object_mut()) {
-            object
-                .entry("identity")
-                .or_insert(Value::String(identity.into()));
+            object.entry("identity").or_insert(Value::String(identity.into()));
         }
     }
     let mut client = connect_or_start_daemon(socket)?;
-    read_json(
-        &mut client,
-        &encode_json(&request).map_err(io::Error::other)?,
-    )
+    read_json(&mut client, &encode_json(&request).map_err(io::Error::other)?)
 }
 
 /// What to do next after a daemon error, for people and agents: one line
@@ -2638,35 +2649,23 @@ fn hint_for(method: &str, code: &ErrorCode, message: &str) -> Option<String> {
              as a contact and ask it"
                 .into()
         }
-        ErrorCode::AmbiguousPeer => {
-            "more than one contact matches; use the id from `idfon peer list`".into()
-        }
-        ErrorCode::PeerOffline => {
-            "the contact isn't reachable right now; `idfon peer status PEER` shows their \
+        ErrorCode::AmbiguousPeer => "more than one contact matches; use the id from `idfon peer list`".into(),
+        ErrorCode::PeerOffline => "the contact isn't reachable right now; `idfon peer status PEER` shows their \
              connection, or try again later"
-                .into()
-        }
+            .into(),
         ErrorCode::CursorTooOld => "that cursor is older than the kept history; run it again without --after".into(),
         _ => return None,
     })
 }
 
 /// `call` without `--stdin-json`, for internal steps of a command.
-fn call_plain<M: Method>(
-    socket: &str,
-    method: &M,
-    identity: Option<&str>,
-) -> io::Result<Response> {
+fn call_plain<M: Method>(socket: &str, method: &M, identity: Option<&str>) -> io::Result<Response> {
     call(socket, method, identity, false)
 }
 
 /// Builds a delivery policy from the `--delivery`, `--endpoint-id` and
 /// `--device-class` flags (clap restricts `mode` to the three values).
-fn delivery_policy(
-    mode: &str,
-    endpoint_ids: Vec<String>,
-    device_class: Option<String>,
-) -> DeliveryPolicy {
+fn delivery_policy(mode: &str, endpoint_ids: Vec<String>, device_class: Option<String>) -> DeliveryPolicy {
     DeliveryPolicy {
         mode: match mode {
             "one" => DeliveryMode::One,
@@ -2695,12 +2694,7 @@ fn out_path(out: Option<&String>, tag: &str, ext: &str) -> String {
     }
 }
 
-fn cmd_doctor(
-    socket: &str,
-    identity: Option<&str>,
-    json: bool,
-    stdin_json: bool,
-) -> io::Result<()> {
+fn cmd_doctor(socket: &str, identity: Option<&str>, json: bool, stdin_json: bool) -> io::Result<()> {
     let status_result = &ux::ok_result(call(socket, &rpc::DaemonStatus {}, identity, stdin_json)?)?;
     let peers_result = &ux::ok_result(call(socket, &rpc::PeerList {}, identity, stdin_json)?)?;
     let local = status_result
@@ -2717,20 +2711,14 @@ fn cmd_doctor(
     {
         let name = peer.get("name").and_then(Value::as_str).unwrap_or("?");
         let id = peer.get("id").and_then(Value::as_str).unwrap_or("");
-        let endpoint = peer
-            .get("endpoint_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let endpoint = peer.get("endpoint_id").and_then(Value::as_str).unwrap_or("");
         checks.push(json!({"name": name, "peer_id": id, "endpoint_id": endpoint, "matches_peer_id": !id.is_empty() && id == endpoint}));
     }
     let result = json!({"local_endpoint_id": local, "peers": checks});
     if json {
         print_result(result)?;
     } else {
-        println!(
-            "local endpoint: {}",
-            if local.is_empty() { "(missing)" } else { local }
-        );
+        println!("local endpoint: {}", if local.is_empty() { "(missing)" } else { local });
         for check in &checks {
             println!(
                 "channel {}: endpoint={} peer_id={} {}",
@@ -2793,10 +2781,7 @@ fn print_events(response: &Response) -> io::Result<()> {
     if let idfon_protocol::ResponseBody::Success { result, .. } = &response.body {
         if let Some(events) = result.get("events").and_then(Value::as_array) {
             for event in events {
-                println!(
-                    "{}",
-                    serde_json::to_string(event).map_err(io::Error::other)?
-                );
+                println!("{}", serde_json::to_string(event).map_err(io::Error::other)?);
             }
         }
     }
@@ -2823,10 +2808,7 @@ fn print_human(response: &Response) {
             identity
         );
     } else {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(result).unwrap_or_default()
-        );
+        println!("{}", serde_json::to_string_pretty(result).unwrap_or_default());
     }
 }
 
@@ -2959,86 +2941,85 @@ fn start_daemon(socket: &str) -> io::Result<Client> {
         return Ok(client);
     }
     {
-            match find_daemon_binary() {
-                Some(daemon) => {
-                    let run_dir = Path::new(socket)
-                        .parent()
-                        .map(|dir| dir.to_path_buf())
-                        .unwrap_or_default();
-                    let _ = std::fs::create_dir_all(&run_dir);
-                    // The profile's own socket: idfond picks the profile's
-                    // durable data dir (the one the apps use too). A custom
-                    // --socket keeps its data next to it, as before.
-                    let profile = PROFILE.get().cloned().flatten();
-                    let profile_socket = idfon_config::paths::socket(profile.as_deref());
-                    let location: Vec<String> = if Path::new(socket) == profile_socket {
-                        match profile {
-                            Some(name) => vec!["--profile".into(), name],
-                            None => vec![],
-                        }
-                    } else {
-                        vec![
-                            "--socket".into(),
-                            socket.into(),
-                            "--data-dir".into(),
-                            run_dir.to_string_lossy().into_owned(),
-                        ]
-                    };
-                    // Capture the daemon's stderr (its eprintln diagnostics and
-                    // the shared subscriber's stderr sink) so a CLI-spawned
-                    // daemon is not a logging black hole.
-                    let daemon_log = run_dir.join("idfond.log");
-                    // Two attempts: a just-killed daemon may still be dying
-                    // (lock/socket still held), so the first spawn can lose.
-                    let mut last_error = None;
-                    for _ in 0..2 {
-                        let stderr = std::fs::File::create(&daemon_log)
-                            .map(Stdio::from)
-                            .unwrap_or_else(|_| Stdio::null());
-                        let spawned = StdCommand::new(&daemon)
-                            .args(&location)
-                            .args(RELAY_ARGS.get().map_or(&[][..], Vec::as_slice))
-                            // Marks it disposable: `restart_if_stale` may
-                            // restart it after a rebuild.
-                            .env("IDFON_AUTOSTARTED", "1")
-                            .env(
-                                "IDFON_IDLE_EXIT_SECS",
-                                if *KEEP_ALIVE.get().unwrap_or(&false) {
-                                    "0".to_string()
-                                } else {
-                                    idfon_config::get("IDFON_IDLE_EXIT_SECS")
-                                        .unwrap_or_else(|| DAEMON_IDLE_EXIT_SECS.into())
-                                },
-                            )
-                            .stdin(Stdio::null())
-                            .stdout(Stdio::null())
-                            .stderr(stderr)
-                            .spawn();
-                        match spawned {
-                            Err(error) => {
-                                return Err(io::Error::other(format!(
-                                    "failed to start daemon at {}: {error}",
-                                    daemon.display()
-                                )));
-                            }
-                            Ok(_) => match Client::connect_with_retry(socket, DAEMON_START_TIMEOUT)
-                            {
-                                Ok(client) => return Ok(client),
-                                Err(error) => last_error = Some(error),
-                            },
-                        }
+        match find_daemon_binary() {
+            Some(daemon) => {
+                let run_dir = Path::new(socket)
+                    .parent()
+                    .map(|dir| dir.to_path_buf())
+                    .unwrap_or_default();
+                let _ = std::fs::create_dir_all(&run_dir);
+                // The profile's own socket: idfond picks the profile's
+                // durable data dir (the one the apps use too). A custom
+                // --socket keeps its data next to it, as before.
+                let profile = PROFILE.get().cloned().flatten();
+                let profile_socket = idfon_config::paths::socket(profile.as_deref());
+                let location: Vec<String> = if Path::new(socket) == profile_socket {
+                    match profile {
+                        Some(name) => vec!["--profile".into(), name],
+                        None => vec![],
                     }
-                    Err(io::Error::other(format!(
-                        "daemon unavailable; tried to start idfond automatically: {}{}",
-                        last_error.expect("at least one connect attempt"),
-                        daemon_log_reason(&daemon_log)
-                    )))
+                } else {
+                    vec![
+                        "--socket".into(),
+                        socket.into(),
+                        "--data-dir".into(),
+                        run_dir.to_string_lossy().into_owned(),
+                    ]
+                };
+                // Capture the daemon's stderr (its eprintln diagnostics and
+                // the shared subscriber's stderr sink) so a CLI-spawned
+                // daemon is not a logging black hole.
+                let daemon_log = run_dir.join("idfond.log");
+                // Two attempts: a just-killed daemon may still be dying
+                // (lock/socket still held), so the first spawn can lose.
+                let mut last_error = None;
+                for _ in 0..2 {
+                    let stderr = std::fs::File::create(&daemon_log)
+                        .map(Stdio::from)
+                        .unwrap_or_else(|_| Stdio::null());
+                    let spawned = StdCommand::new(&daemon)
+                        .args(&location)
+                        .args(RELAY_ARGS.get().map_or(&[][..], Vec::as_slice))
+                        // Marks it disposable: `restart_if_stale` may
+                        // restart it after a rebuild.
+                        .env("IDFON_AUTOSTARTED", "1")
+                        .env(
+                            "IDFON_IDLE_EXIT_SECS",
+                            if *KEEP_ALIVE.get().unwrap_or(&false) {
+                                "0".to_string()
+                            } else {
+                                idfon_config::get("IDFON_IDLE_EXIT_SECS")
+                                    .unwrap_or_else(|| DAEMON_IDLE_EXIT_SECS.into())
+                            },
+                        )
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(stderr)
+                        .spawn();
+                    match spawned {
+                        Err(error) => {
+                            return Err(io::Error::other(format!(
+                                "failed to start daemon at {}: {error}",
+                                daemon.display()
+                            )));
+                        }
+                        Ok(_) => match Client::connect_with_retry(socket, DAEMON_START_TIMEOUT) {
+                            Ok(client) => return Ok(client),
+                            Err(error) => last_error = Some(error),
+                        },
+                    }
                 }
-                None => Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "daemon unavailable and idfond not found (install it or add it to PATH)",
-                )),
+                Err(io::Error::other(format!(
+                    "daemon unavailable; tried to start idfond automatically: {}{}",
+                    last_error.expect("at least one connect attempt"),
+                    daemon_log_reason(&daemon_log)
+                )))
             }
+            None => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "daemon unavailable and idfond not found (install it or add it to PATH)",
+            )),
+        }
     }
 }
 
@@ -3061,10 +3042,7 @@ fn daemon_log_reason(log: &std::path::Path) -> String {
 
 /// Infers a mime type from the file extension for common audio/video types.
 fn guess_mime(path: &str) -> Option<String> {
-    let ext = std::path::Path::new(path)
-        .extension()?
-        .to_str()?
-        .to_ascii_lowercase();
+    let ext = std::path::Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
     Some(
         match ext.as_str() {
             "mp4" | "m4v" | "cmfv" => "video/mp4",
@@ -3111,9 +3089,7 @@ fn put_data(
         None => read_stdin()?,
     };
     let resource_id = resource_id.unwrap_or_else(generated_resource_id);
-    let mime = mime
-        .cloned()
-        .or_else(|| file.and_then(|path| guess_mime(path)));
+    let mime = mime.cloned().or_else(|| file.and_then(|path| guess_mime(path)));
     let put = |chunk: &[u8], append: bool, finish: bool| {
         let params = rpc::BlobPut {
             resource_id: resource_id.clone(),
@@ -3158,10 +3134,9 @@ fn result_str(response: &Response, key: &str) -> String {
 
 fn result_usize(response: &Response, key: &str) -> usize {
     match &response.body {
-        ResponseBody::Success { result, .. } => result
-            .get(key)
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0) as usize,
+        ResponseBody::Success { result, .. } => {
+            result.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize
+        }
         _ => 0,
     }
 }
@@ -3181,10 +3156,7 @@ fn cmd_put(
 ) -> io::Result<()> {
     let response = put_data(socket, file, resource_id, mime, identity)?;
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&response).map_err(io::Error::other)?
-        );
+        println!("{}", serde_json::to_string(&response).map_err(io::Error::other)?);
         return Ok(());
     }
     println!("{}", result_str(&response, "blob_ticket"));
@@ -3193,13 +3165,7 @@ fn cmd_put(
 
 /// `idfon get TICKET`: streams the blob to stdout (or --out FILE) in chunks.
 /// With `--json` and no --out it goes to a temp file the envelope names.
-fn cmd_get(
-    socket: &str,
-    ticket: &str,
-    out: Option<&String>,
-    json: bool,
-    identity: Option<&str>,
-) -> io::Result<()> {
+fn cmd_get(socket: &str, ticket: &str, out: Option<&String>, json: bool, identity: Option<&str>) -> io::Result<()> {
     let spill = (json && out.is_none()).then(|| out_path(None, "get", "bin"));
     let out = out.or(spill.as_ref());
     let bytes = fetch_to(socket, ticket, out, identity)?;
@@ -3210,12 +3176,7 @@ fn cmd_get(
 }
 
 /// Streams the blob to stdout or a file in slices; returns bytes written.
-fn fetch_to(
-    socket: &str,
-    ticket: &str,
-    out: Option<&String>,
-    identity: Option<&str>,
-) -> io::Result<usize> {
+fn fetch_to(socket: &str, ticket: &str, out: Option<&String>, identity: Option<&str>) -> io::Result<usize> {
     let resource_id = generated_resource_id();
     let mut writer: Box<dyn std::io::Write> = match out {
         Some(path) => Box::new(std::io::BufWriter::new(
@@ -3375,10 +3336,15 @@ fn print_answer(
             (Some(peer), Some(card)) => format!("; keep waiting with `idfon card wait {} --card {card}`", peer.name),
             _ => String::new(),
         };
-        return Err(timed_out(format!("no answer within {}{keep_waiting}", ux::human_duration(timeout))));
+        return Err(timed_out(format!(
+            "no answer within {}{keep_waiting}",
+            ux::human_duration(timeout)
+        )));
     };
     if json {
-        return print_result(json!({"peer": peer, "card": answer.card, "action": answer.action, "values": answer.values}));
+        return print_result(
+            json!({"peer": peer, "card": answer.card, "action": answer.action, "values": answer.values}),
+        );
     }
     let who = target.map(|peer| peer.name.clone()).unwrap_or(peer);
     println!("{who} chose {} (card {})", answer.action, answer.card);
@@ -3450,7 +3416,11 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
     let operation_id = result_str(&response, "operation_id");
     let rang = ring_if_waiting(socket, identity, &target, &operation_id, json);
     if !json {
-        eprintln!("asked {}; waiting up to {}...", target.name, ux::human_duration(args.timeout));
+        eprintln!(
+            "asked {}; waiting up to {}...",
+            target.name,
+            ux::human_duration(args.timeout)
+        );
     }
     let answer = wait_answer(socket, identity, Some(&target), Some(&id), baseline, args.timeout)?;
     let allowed = answer.as_ref().is_some_and(|(_, answer)| answer.action == "allow");
@@ -3458,17 +3428,33 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
         // A card their phone never got is called off, so it can't turn up
         // later asking for an answer nobody waits for; one it got is marked
         // expired (the phone removes its notification).
-        let delivered = call_plain(socket, &rpc::OperationGet { operation_id: operation_id.clone(), timeout_ms: None }, identity)
-            .ok()
-            .and_then(|response| ux::ok_result(response).ok())
-            .is_some_and(|result| result["operation"]["status"] == "delivered");
+        let delivered = call_plain(
+            socket,
+            &rpc::OperationGet {
+                operation_id: operation_id.clone(),
+                timeout_ms: None,
+            },
+            identity,
+        )
+        .ok()
+        .and_then(|response| ux::ok_result(response).ok())
+        .is_some_and(|result| result["operation"]["status"] == "delivered");
         let called_off = !delivered
-            && call_plain(socket, &rpc::OperationCancel { operation_id: operation_id.clone() }, identity)
-                .is_ok_and(|response| response.ok);
+            && call_plain(
+                socket,
+                &rpc::OperationCancel {
+                    operation_id: operation_id.clone(),
+                },
+                identity,
+            )
+            .is_ok_and(|response| response.ok);
         if !called_off {
             let mut expired = body.clone();
             expired.as_object_mut().expect("card is an object").remove("actions");
-            expired["subtitle"] = json!(format!("Expired: no answer within {}", ux::human_duration(args.timeout)));
+            expired["subtitle"] = json!(format!(
+                "Expired: no answer within {}",
+                ux::human_duration(args.timeout)
+            ));
             let _ = send(&expired, "expired");
         }
     }
@@ -3510,7 +3496,10 @@ fn ring_if_waiting(
     while std::time::Instant::now() < deadline {
         let status = call_plain(
             socket,
-            &rpc::OperationGet { operation_id: operation_id.to_owned(), timeout_ms: None },
+            &rpc::OperationGet {
+                operation_id: operation_id.to_owned(),
+                timeout_ms: None,
+            },
             identity,
         )
         .ok()
@@ -3521,20 +3510,37 @@ fn ring_if_waiting(
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let response = call_plain(socket, &rpc::PeerDoorbell { peer: target.id.clone() }, identity);
+    let response = call_plain(
+        socket,
+        &rpc::PeerDoorbell {
+            peer: target.id.clone(),
+        },
+        identity,
+    );
     let note = match response {
         Ok(response) => match ux::ok_result(response) {
-            Ok(result) if result["skipped"].is_string() => Some(format!("{}'s phone was rung a moment ago", target.name)),
+            Ok(result) if result["skipped"].is_string() => {
+                Some(format!("{}'s phone was rung a moment ago", target.name))
+            }
             Ok(result) if result["rung"].as_u64().unwrap_or(0) > 0 => {
                 if !json {
                     eprintln!("{} isn't online; rang their phone", target.name);
                 }
                 return true;
             }
-            Ok(_) => Some(format!("{} isn't online, and their phone has no push registered", target.name)),
-            Err(error) => Some(format!("{} isn't online, and their phone couldn't be rung: {error}", target.name)),
+            Ok(_) => Some(format!(
+                "{} isn't online, and their phone has no push registered",
+                target.name
+            )),
+            Err(error) => Some(format!(
+                "{} isn't online, and their phone couldn't be rung: {error}",
+                target.name
+            )),
         },
-        Err(error) => Some(format!("{} isn't online, and their phone couldn't be rung: {error}", target.name)),
+        Err(error) => Some(format!(
+            "{} isn't online, and their phone couldn't be rung: {error}",
+            target.name
+        )),
     };
     if let (Some(note), false) = (note, json) {
         eprintln!("{note}");
@@ -3757,8 +3763,7 @@ fn cmd_recv(
         }
     };
     let data = &event["data"];
-    let (ticket, declared_size) =
-        ux::data_envelope(data["text"].as_str().unwrap_or("")).expect("filtered to files");
+    let (ticket, declared_size) = ux::data_envelope(data["text"].as_str().unwrap_or("")).expect("filtered to files");
     // With --json, stdout carries the envelope: no --out saves to a temp file.
     let spill = (json && out.is_none()).then(|| out_path(None, "recv", "bin"));
     let out = out.or(spill.as_ref());
@@ -3803,7 +3808,10 @@ fn read_stdin() -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     std::io::Read::read_to_end(&mut std::io::stdin(), &mut data)?;
     if data.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "no data on stdin; pass FILE"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no data on stdin; pass FILE",
+        ));
     }
     Ok(data)
 }
@@ -3869,10 +3877,7 @@ fn cmd_listen(
         return print_envelope(&response);
     }
     if out.is_none() {
-        std::io::copy(
-            &mut std::fs::File::open(&written_path)?,
-            &mut std::io::stdout().lock(),
-        )?;
+        std::io::copy(&mut std::fs::File::open(&written_path)?, &mut std::io::stdout().lock())?;
         let _ = std::fs::remove_file(&written_path);
     }
     if video {
@@ -3895,12 +3900,7 @@ fn cmd_listen(
 /// `idfon answer`: waits for an inbound 1:1 call and records it to --out
 /// (default: a temp file copied to stdout). With --video, records the
 /// selected rendition's encoded H.264 (Annex B).
-fn cmd_answer(
-    socket: &str,
-    args: &AnswerArgs,
-    json: bool,
-    identity: Option<&str>,
-) -> io::Result<()> {
+fn cmd_answer(socket: &str, args: &AnswerArgs, json: bool, identity: Option<&str>) -> io::Result<()> {
     let out = args.out.as_ref();
     let ext = if args.video { "h264" } else { "wav" };
     let params = rpc::LiveAnswer {
@@ -3929,10 +3929,7 @@ fn cmd_answer(
         return print_envelope(&response);
     }
     if out.is_none() {
-        std::io::copy(
-            &mut std::fs::File::open(&written_path)?,
-            &mut std::io::stdout().lock(),
-        )?;
+        std::io::copy(&mut std::fs::File::open(&written_path)?, &mut std::io::stdout().lock())?;
         let _ = std::fs::remove_file(&written_path);
     }
     eprintln!(
@@ -3959,7 +3956,10 @@ mod tests {
         let daemon = failure_envelope("message.send", ErrorCode::InvalidRequest, "peer not found".into());
         let error = request_error(&daemon);
         assert_eq!(error.to_string(), "InvalidRequest: peer not found");
-        assert!(error.get_ref().and_then(|inner| inner.downcast_ref::<Failure>()).is_some());
+        assert!(error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Failure>())
+            .is_some());
     }
 
     #[test]
@@ -3986,9 +3986,7 @@ mod tests {
             let mut request = [0u8; 1024];
             let _ = stream.read(&mut request);
             stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
-                )
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
                 .unwrap();
         });
         let (status, body) = http_get(&addr, "/x", "tok").unwrap();
@@ -3996,5 +3994,4 @@ mod tests {
         assert_eq!(body, b"hello");
         server.join().unwrap();
     }
-
 }

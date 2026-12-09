@@ -38,10 +38,7 @@ pub fn unregister(peer_id: &str, sink: &Sink) {
 /// Push one chunk of agent PCM to the peer's return leg. Returns false when no
 /// call is listening.
 pub fn append(peer_id: &str, samples: Vec<i16>) -> bool {
-    let sink = sinks()
-        .lock()
-        .ok()
-        .and_then(|sinks| sinks.get(peer_id).cloned());
+    let sink = sinks().lock().ok().and_then(|sinks| sinks.get(peer_id).cloned());
     sink.map(|sink| sink.send(samples).is_ok()).unwrap_or(false)
 }
 

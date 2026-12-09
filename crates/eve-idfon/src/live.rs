@@ -112,11 +112,7 @@ mod tests {
             "IDFON-LIVE/1\naction=stop\nmedia=video-call\nticket=t",
             "IDFON-LIVE/1\naction=text\ntext_b64=aGk=",
         ] {
-            assert_eq!(
-                capability_for_control(audio),
-                Some(AUDIO_PUBLISH),
-                "{audio}"
-            );
+            assert_eq!(capability_for_control(audio), Some(AUDIO_PUBLISH), "{audio}");
         }
         assert_eq!(
             capability_for_control("IDFON-LIVE/1\naction=start\nmedia=video\nticket=t"),

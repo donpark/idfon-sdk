@@ -53,10 +53,9 @@ pub struct ProgrammeConfig {
 impl ProgrammeConfig {
     /// Read `programme.json`; relative paths resolve against the file.
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes =
-            std::fs::read(path).with_context(|| format!("read programme {}", path.display()))?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse programme {}", path.display()))?;
+        let bytes = std::fs::read(path).with_context(|| format!("read programme {}", path.display()))?;
+        let value: Value =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse programme {}", path.display()))?;
         Self::parse(&value, path.parent().unwrap_or(Path::new(".")))
     }
 
@@ -303,9 +302,7 @@ impl Programme {
         match Schedule::load(path) {
             Ok(schedule) => {
                 self.modified = Some(modified);
-                log(Event::Schedule {
-                    slots: schedule.len(),
-                });
+                log(Event::Schedule { slots: schedule.len() });
                 self.schedule = Some(schedule);
             }
             // An editor may be mid-write; keep playing the last good schedule.
@@ -361,8 +358,7 @@ mod tests {
     }
 
     fn temp(name: &str, bytes: &[u8]) -> PathBuf {
-        let path = std::env::temp_dir()
-            .join(format!("idfon-radio-{}-{name}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!("idfon-radio-{}-{name}.wav", std::process::id()));
         std::fs::write(&path, bytes).expect("write fixture");
         path
     }

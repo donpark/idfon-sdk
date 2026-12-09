@@ -27,8 +27,8 @@ use eve_idfon::{
 use idfon_core::transport::{IrohTransport, MessageTransport};
 use idfon_core::IdentityKey;
 use idfon_live_media::{
-    control_return_addr, control_ticket, parse_audio_profile, rand_suffix, send_control,
-    subscribe_caller, AudioProfile, AudioQueue, CallSession,
+    control_return_addr, control_ticket, parse_audio_profile, rand_suffix, send_control, subscribe_caller,
+    AudioProfile, AudioQueue, CallSession,
 };
 use idfon_protocol::live_control::{LiveAction, LiveControl};
 use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent, VoiceHalf};
@@ -148,11 +148,7 @@ pub async fn send_call_transcript(
             return;
         }
     };
-    if let Err(error) = platform
-        .transport
-        .send(&platform.caller_addr, &envelope)
-        .await
-    {
+    if let Err(error) = platform.transport.send(&platform.caller_addr, &envelope).await {
         tracing::warn!(target: "idfon.voice", error = %error, "call transcript send failed");
     }
 }
@@ -301,9 +297,9 @@ impl VoiceAgentConfig {
     pub fn from_params(params: &Value) -> Self {
         // Hybrid ownership comes from the signed `voice_route` block; absent,
         // the holder does both halves (the original server-cascade).
-        let route = params.get("voice_route").and_then(|value| {
-            serde_json::from_value::<idfon_protocol::VoiceRoute>(value.clone()).ok()
-        });
+        let route = params
+            .get("voice_route")
+            .and_then(|value| serde_json::from_value::<idfon_protocol::VoiceRoute>(value.clone()).ok());
         let (stt_server, tts_server) = match route {
             Some(route) => (
                 route.stt_side() == idfon_protocol::VoiceHalf::Server,
@@ -425,19 +421,13 @@ fn apply_voice_selection(
     };
     // No selected id is in the catalog and no explicit ownership override:
     // keep the config defaults untouched.
-    if ![stt, tts]
-        .into_iter()
-        .flatten()
-        .any(|id| option(id).is_some())
-        && stt_side.is_none()
-        && tts_side.is_none()
-    {
+    if ![stt, tts].into_iter().flatten().any(|id| option(id).is_some()) && stt_side.is_none() && tts_side.is_none() {
         return params.clone();
     }
     // Full-duplex: either slot selecting one pins the backend and both halves.
     for id in [stt, tts].into_iter().flatten() {
-        let Some(option) = option(id)
-            .filter(|option| option.get("kind").and_then(Value::as_str) == Some("full-duplex"))
+        let Some(option) =
+            option(id).filter(|option| option.get("kind").and_then(Value::as_str) == Some("full-duplex"))
         else {
             continue;
         };
@@ -469,10 +459,7 @@ fn apply_voice_selection(
     for (kind, id) in [("stt", stt), ("tts", tts)] {
         let Some(id) = id else { continue };
         let Some(option) = option(id) else { continue };
-        let side = option
-            .get("side")
-            .and_then(Value::as_str)
-            .unwrap_or("server");
+        let side = option.get("side").and_then(Value::as_str).unwrap_or("server");
         route.insert(kind.into(), Value::from(side));
         if side == "server" {
             let engine = option_engine(params, kind, id);
@@ -518,11 +505,7 @@ fn option_engine(params: &Value, kind: &str, id: &str) -> Option<Value> {
 
 /// Overlay selected engine halves on the config's default engine. A missing
 /// half falls back to the other (one provider can serve both).
-fn override_engine(
-    default: Option<&Value>,
-    stt: Option<Value>,
-    tts: Option<Value>,
-) -> Option<Value> {
+fn override_engine(default: Option<&Value>, stt: Option<Value>, tts: Option<Value>) -> Option<Value> {
     if stt.is_none() && tts.is_none() {
         return default.cloned();
     }
@@ -548,11 +531,7 @@ fn override_engine(
 /// holder's resolved pipeline for *this* call (accurate, unlike the startup
 /// `/voice/info` snapshot), and anything the caller pushed on the invite.
 /// Injected into the agent's turn as freeform text.
-fn live_call_context(
-    pipeline: &Value,
-    caller: Option<&str>,
-    instructions: Option<&str>,
-) -> Option<String> {
+fn live_call_context(pipeline: &Value, caller: Option<&str>, instructions: Option<&str>) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
     // The voice agent's prompt additions. It connects to the wrapped agent and
     // passes these so a plain text agent answers as a voice agent would.
@@ -638,8 +617,7 @@ async fn handle_call(
         }
     };
     let profile = parse_audio_profile(invite.audio_codec.as_deref(), invite.audio_sample_rate)?;
-    let ticket = control_ticket(&invite)
-        .ok_or_else(|| anyhow!("live call start is missing its media ticket"))?;
+    let ticket = control_ticket(&invite).ok_or_else(|| anyhow!("live call start is missing its media ticket"))?;
     let endpoint_id = ctx
         .sender_endpoint_id
         .parse::<EndpointId>()
@@ -674,10 +652,7 @@ async fn handle_call(
     // caller runs it on-device and sends text over a live control, so we keep
     // an idle channel (with its sender alive) instead of subscribing.
     let (caller, caller_keepalive) = if config.stt_server {
-        (
-            subscribe_caller(ticket, profile, Arc::clone(&stop)).await?,
-            None,
-        )
+        (subscribe_caller(ticket, profile, Arc::clone(&stop)).await?, None)
     } else {
         let (tx, rx) = mpsc::channel(1);
         (rx, Some(tx))
@@ -753,17 +728,7 @@ async fn handle_call(
             let mut stop = LiveControl::new(LiveAction::Stop);
             stop.call_id = Some(call_id);
             stop.ticket = Some(own_ticket);
-            if let Err(error) = send_control(
-                &transport,
-                &key,
-                &holder,
-                &caller_addr,
-                &call_peer,
-                &stop,
-                2,
-            )
-            .await
-            {
+            if let Err(error) = send_control(&transport, &key, &holder, &caller_addr, &call_peer, &stop, 2).await {
                 tracing::warn!(target: "idfon.voice", error = %error, "hang-up not delivered");
             }
         }
@@ -838,9 +803,7 @@ fn caller_text_sender(calls: &Calls, peer: &str) -> Option<mpsc::UnboundedSender
 /// it did, i.e. whether the call ended on this side.
 fn clear_if_current(calls: &Calls, peer: &str, stop: &Arc<AtomicBool>) -> bool {
     let mut calls = calls.lock().expect("calls mutex poisoned");
-    let current = calls
-        .get(peer)
-        .is_some_and(|call| Arc::ptr_eq(&call.stop, stop));
+    let current = calls.get(peer).is_some_and(|call| Arc::ptr_eq(&call.stop, stop));
     if current {
         calls.remove(peer);
     }
@@ -913,9 +876,7 @@ mod tests {
         );
         // Blocks join like speak_text does.
         assert_eq!(
-            speak_text_partial(
-                "IDFON-SPEAK/1\n{\"text\": \"One moment.\"}\nIDFON-SPEAK/1\n{\"text\": \"The time in"
-            ),
+            speak_text_partial("IDFON-SPEAK/1\n{\"text\": \"One moment.\"}\nIDFON-SPEAK/1\n{\"text\": \"The time in"),
             "One moment. The time in"
         );
         // Prefix consistency: on a complete message the two agree.
@@ -934,8 +895,7 @@ mod tests {
 
     #[test]
     fn speak_text_prefers_the_speak_envelope() {
-        let reply =
-            "Here you go.\nIDFON-SPEAK/1\n{\"text\":\"All set.\"}\nIDFON-ARTIFACT/1\n{\"a\":1}";
+        let reply = "Here you go.\nIDFON-SPEAK/1\n{\"text\":\"All set.\"}\nIDFON-ARTIFACT/1\n{\"a\":1}";
         assert_eq!(speak_text(reply), "All set.");
         // No speak envelope: fall back to the stripped reply.
         assert_eq!(speak_text("Just text."), "Just text.");
@@ -965,11 +925,7 @@ mod tests {
         let (alice, alice_stop, _alice_rx) = handle("a1");
         let (bob, bob_stop, _bob_rx) = handle("b1");
         assert_eq!(insert_call(&calls, "alice", alice), 1);
-        assert_eq!(
-            insert_call(&calls, "bob", bob),
-            2,
-            "Bob's call does not end Alice's"
-        );
+        assert_eq!(insert_call(&calls, "bob", bob), 2, "Bob's call does not end Alice's");
         assert!(!alice_stop.load(Ordering::Relaxed));
         // Bob's newer start replaces only his own call.
         replace_call(&calls, "bob");
@@ -1014,11 +970,7 @@ mod tests {
         let calls = Calls::default();
         let (alice, stop, _rx) = handle("a1");
         insert_call(&calls, "alice", alice);
-        assert!(!clear_if_current(
-            &calls,
-            "alice",
-            &Arc::new(AtomicBool::new(false))
-        ));
+        assert!(!clear_if_current(&calls, "alice", &Arc::new(AtomicBool::new(false))));
         assert!(
             calls.lock().unwrap().contains_key("alice"),
             "a replaced call's end leaves the newer entry"
@@ -1065,10 +1017,7 @@ mod tests {
             ]
         });
         // No selection: unchanged.
-        assert_eq!(
-            apply_voice_selection(&params, None, None, None, None),
-            params
-        );
+        assert_eq!(apply_voice_selection(&params, None, None, None, None), params);
         // The explicit STT option overrides that half; the other keeps default.
         let chosen = apply_voice_selection(&params, Some("groq:whisper"), None, None, None);
         assert_eq!(chosen["engine"]["stt"]["provider"], "openai-compatible");
@@ -1081,20 +1030,11 @@ mod tests {
         assert_eq!(duplex["voice_route"]["mode"], "native-duplex");
         // A per-call client-side override makes that half caller-owned (hybrid),
         // even though the selected catalog option is a server one.
-        let hybrid = apply_voice_selection(
-            &params,
-            Some("groq:whisper"),
-            None,
-            Some(VoiceHalf::Client),
-            None,
-        );
+        let hybrid = apply_voice_selection(&params, Some("groq:whisper"), None, Some(VoiceHalf::Client), None);
         assert_eq!(hybrid["voice_route"]["stt"], "client");
         // The unselected TTS half is absent, so it keeps the mode's server default.
         assert!(hybrid["voice_route"].get("tts").is_none());
         // An unknown id falls back to the config defaults.
-        assert_eq!(
-            apply_voice_selection(&params, Some("nope"), None, None, None),
-            params
-        );
+        assert_eq!(apply_voice_selection(&params, Some("nope"), None, None, None), params);
     }
 }

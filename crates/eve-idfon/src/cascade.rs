@@ -17,8 +17,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use idfon_core::IdentityKey;
 use idfon_core::transport::{IrohTransport, MessageTransport};
+use idfon_core::IdentityKey;
 use idfon_core::{sign_message_with_ticket, CapabilityTicket};
 use idfon_protocol::{encode_call_transcript, CallTranscript, MessageContent};
 use idfon_voice::stream::EnvelopeStripper;
@@ -48,10 +48,7 @@ pub fn remember_peer(peer_id: &str, route: PeerRoute) {
 }
 
 fn route_for(peer_id: &str) -> Option<PeerRoute> {
-    routes()
-        .lock()
-        .ok()
-        .and_then(|routes| routes.get(peer_id).cloned())
+    routes().lock().ok().and_then(|routes| routes.get(peer_id).cloned())
 }
 
 /// Minimum spacing between snapshots for one peer.
@@ -104,10 +101,7 @@ fn push_at(
     }
     emitter.last_emit = Some(now);
     emitter.emitted_len = emitter.text.len();
-    Some((
-        emitter.text.clone(),
-        (turn_id.to_string(), step_index, sequence),
-    ))
+    Some((emitter.text.clone(), (turn_id.to_string(), step_index, sequence)))
 }
 
 /// Feed one delta and send the snapshot when due. Fail-open: a send failure
@@ -127,32 +121,13 @@ pub async fn push_and_send(
     sequence: u64,
     text: &str,
 ) {
-    let Some((snapshot, (turn, step, seq))) = push_at(
-        peer,
-        turn_id,
-        step_index,
-        sequence,
-        text,
-        Instant::now(),
-    ) else {
+    let Some((snapshot, (turn, step, seq))) = push_at(peer, turn_id, step_index, sequence, text, Instant::now()) else {
         return;
     };
     let Some(route) = route_for(peer) else {
         return;
     };
-    if let Err(error) = send_snapshot(
-        key,
-        transport,
-        reply_ticket,
-        peer,
-        &route,
-        &turn,
-        step,
-        seq,
-        &snapshot,
-    )
-    .await
-    {
+    if let Err(error) = send_snapshot(key, transport, reply_ticket, peer, &route, &turn, step, seq, &snapshot).await {
         tracing::warn!(
             target: "idfon.holder",
             peer_id = %peer,
@@ -200,14 +175,7 @@ async fn send_snapshot(
 mod tests {
     use super::*;
 
-    fn push(
-        peer: &str,
-        turn: &str,
-        step: u64,
-        seq: u64,
-        text: &str,
-        at: Instant,
-    ) -> Option<String> {
+    fn push(peer: &str, turn: &str, step: u64, seq: u64, text: &str, at: Instant) -> Option<String> {
         push_at(peer, turn, step, seq, text, at).map(|(snapshot, _)| snapshot)
     }
 
@@ -246,9 +214,6 @@ mod tests {
         let t = Instant::now();
         assert!(push("p-newturn", "t1", 0, 0, "First.", t).is_some());
         let late = t + MIN_INTERVAL;
-        assert_eq!(
-            push("p-newturn", "t2", 0, 0, "Second.", late),
-            Some("Second.".into())
-        );
+        assert_eq!(push("p-newturn", "t2", 0, 0, "Second.", late), Some("Second.".into()));
     }
 }

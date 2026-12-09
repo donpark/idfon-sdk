@@ -171,11 +171,7 @@ fn show_from(params: &Value) -> Option<String> {
 /// non-negative decimal next to `show=`. Missing or invalid is the top.
 fn position_from(params: &Value) -> f64 {
     caller_line(params, "position=")
-        .filter(|value| {
-            value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
-        })
+        .filter(|value| value.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.'))
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|seconds| seconds.is_finite())
         .unwrap_or(0.0)
@@ -287,14 +283,7 @@ impl VoiceBackend for StreamBackend {
                         ("backend", Value::from("stream")),
                     ],
                 );
-                let result = run_call(
-                    programme,
-                    &media.audio,
-                    &media.stop,
-                    &mut media.caller,
-                    &mut record,
-                )
-                .await;
+                let result = run_call(programme, &media.audio, &media.stop, &mut media.caller, &mut record).await;
                 record.event("stop", []);
                 result
             }),
@@ -371,24 +360,16 @@ async fn run_call(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let late = last
-            .elapsed()
-            .saturating_sub(Duration::from_millis(FRAME_MS as u64));
+        let late = last.elapsed().saturating_sub(Duration::from_millis(FRAME_MS as u64));
         if late.as_millis() > LATE_MS {
             record.event("gap", [("late_ms", Value::from(late.as_millis() as u64))]);
         }
         last = Instant::now();
         programme.sync(Local::now().naive_local(), |event| record.note(event));
         let mut frames = 0;
-        while programme.has_programme()
-            && audio.queued_samples() < TARGET_SAMPLES
-            && frames < MAX_FRAMES_PER_TICK
-        {
+        while programme.has_programme() && audio.queued_samples() < TARGET_SAMPLES && frames < MAX_FRAMES_PER_TICK {
             if !programme.frame(&mut frame) {
-                record.event(
-                    "eof",
-                    [("sent_s", Value::from(sent / programme.rate() as u64))],
-                );
+                record.event("eof", [("sent_s", Value::from(sent / programme.rate() as u64))]);
                 return Ok(());
             }
             audio.push_samples(&frame);
@@ -474,16 +455,9 @@ async fn run_rotation(
                 retries = 0;
                 dead = 0;
                 head = 0.0;
-                index = next_station(
-                    &mut stations,
-                    index,
-                    &source,
-                    search_root,
-                    &mut last_search,
-                    record,
-                )
-                .await
-                .0;
+                index = next_station(&mut stations, index, &source, search_root, &mut last_search, record)
+                    .await
+                    .0;
             }
             Outcome::Failed(message) => {
                 record.event("error", [("message", Value::from(message))]);
@@ -494,15 +468,8 @@ async fn run_rotation(
                     retries = 0;
                     dead += 1;
                     head = 0.0;
-                    let (next, fresh) = next_station(
-                        &mut stations,
-                        index,
-                        &source,
-                        search_root,
-                        &mut last_search,
-                        record,
-                    )
-                    .await;
+                    let (next, fresh) =
+                        next_station(&mut stations, index, &source, search_root, &mut last_search, record).await;
                     // A directory station is a fresh start, not a menu pass.
                     if fresh {
                         dead = 0;
@@ -554,9 +521,7 @@ async fn search_station(root: &Path, skip: &str) -> Option<(String, Source)> {
         SEARCH_TIMEOUT,
         tokio::process::Command::new("node")
             .arg(&script)
-            .args([
-                "--json", "--limit", "3", "--order", "random", "--tag", "talk",
-            ])
+            .args(["--json", "--limit", "3", "--order", "random", "--tag", "talk"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .output(),
@@ -591,11 +556,7 @@ fn probed() -> &'static Mutex<HashMap<String, Option<f64>>> {
 /// radio, live HLS) or a source that does not answer in time. Only a probe
 /// that answered is remembered; a failure is asked again next time.
 async fn probe_duration(url: &str) -> Option<f64> {
-    if let Some(known) = probed()
-        .lock()
-        .ok()
-        .and_then(|known| known.get(url).copied())
-    {
+    if let Some(known) = probed().lock().ok().and_then(|known| known.get(url).copied()) {
         return known;
     }
     let output = tokio::time::timeout(
@@ -631,9 +592,7 @@ fn probe_seconds(text: &str) -> Option<f64> {
 /// ffmpeg's arguments for a far-end source: decode to the station's 24 kHz
 /// mono s16 on stdout, from `start` seconds in (an input seek) when non-zero.
 fn ffmpeg_args(url: &str, start: f64) -> Vec<String> {
-    let mut args: Vec<String> = ["-loglevel", "error", "-nostdin"]
-        .map(String::from)
-        .to_vec();
+    let mut args: Vec<String> = ["-loglevel", "error", "-nostdin"].map(String::from).to_vec();
     if start > 0.0 {
         args.extend(["-ss".to_owned(), start.to_string()]);
     }
@@ -808,10 +767,7 @@ impl Recorder {
             return;
         };
         let mut object = serde_json::Map::new();
-        object.insert(
-            "t_ms".into(),
-            (self.started.elapsed().as_millis() as u64).into(),
-        );
+        object.insert("t_ms".into(), (self.started.elapsed().as_millis() as u64).into());
         object.insert("event".into(), event.into());
         if let Some(topic) = &self.topic {
             object.insert("topic".into(), topic.as_str().into());
@@ -850,8 +806,7 @@ mod tests {
     }
 
     fn temp(name: &str, bytes: &[u8]) -> PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("idfon-stream-{}-{name}.wav", std::process::id()));
+        let path = std::env::temp_dir().join(format!("idfon-stream-{}-{name}.wav", std::process::id()));
         std::fs::write(&path, bytes).expect("write fixture");
         path
     }
@@ -884,26 +839,21 @@ mod tests {
     #[test]
     fn factory_accepts_the_shipped_radio_config() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/radio");
-        let params: Value = serde_json::from_slice(
-            &std::fs::read(dir.join("live.json")).expect("agents/radio/live.json"),
-        )
-        .expect("live.json is JSON");
+        let params: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("live.json")).expect("agents/radio/live.json"))
+                .expect("live.json is JSON");
         let route: idfon_protocol::VoiceRoute =
             serde_json::from_value(params["voice_route"].clone()).expect("voice_route");
         assert_eq!(route.mode, idfon_protocol::VoiceMode::Broadcast);
         assert_eq!(route.audio.as_deref(), Some("pcm24k"));
         // The shipped programme parses; its fallback is the operator's own clip,
         // so it is not opened here.
-        let programme = idfon_radio::ProgrammeConfig::load(&dir.join("programme.json"))
-            .expect("shipped programme");
+        let programme = idfon_radio::ProgrammeConfig::load(&dir.join("programme.json")).expect("shipped programme");
         assert_eq!(programme.topic.as_deref(), Some("talk radio"));
 
         // The adapter builds around a programme whose clips exist.
         let clip = temp("config", &wav(&[0; FRAME_SAMPLES], 24_000));
-        let programme_path = std::env::temp_dir().join(format!(
-            "idfon-stream-{}-programme.json",
-            std::process::id()
-        ));
+        let programme_path = std::env::temp_dir().join(format!("idfon-stream-{}-programme.json", std::process::id()));
         std::fs::write(
             &programme_path,
             serde_json::json!({
@@ -1005,10 +955,7 @@ mod tests {
         );
         let params = serde_json::json!({ "opml": opml.to_str().expect("utf8") });
         let (play, _) = show_play(&params, "News/Evening").expect("show");
-        let Play::Rotation {
-            stations, start, ..
-        } = play
-        else {
+        let Play::Rotation { stations, start, .. } = play else {
             panic!("a menu pick is a rotation");
         };
         let titles: Vec<&str> = stations.iter().map(|(title, _)| title.as_str()).collect();
@@ -1058,10 +1005,7 @@ mod tests {
                 "{position}"
             );
         }
-        assert_eq!(
-            start(1794.9, Some(1800.0)).map(|s| s.position),
-            Some(1794.9)
-        );
+        assert_eq!(start(1794.9, Some(1800.0)).map(|s| s.position), Some(1794.9));
         // A live source (no length) has no start to report.
         assert_eq!(start(754.2, None), None);
         assert_eq!(start(754.2, Some(f64::INFINITY)), None);
@@ -1075,8 +1019,7 @@ mod tests {
             duration: 1800.0,
         }
         .answer();
-        let profile =
-            idfon_live_media::parse_audio_profile(Some("pcm"), Some(24_000)).expect("pcm");
+        let profile = idfon_live_media::parse_audio_profile(Some("pcm"), Some(24_000)).expect("pcm");
         let text = idfon_live_media::return_start("c1", "ilv1:t", profile, answer).encode();
         assert_eq!(
             text,
@@ -1167,11 +1110,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_far_end_file_has_a_length_and_seeks() {
-        if std::process::Command::new("ffprobe")
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("ffprobe").arg("-version").output().is_err() {
             eprintln!("skip: ffmpeg not installed");
             return;
         }
@@ -1189,11 +1128,7 @@ mod tests {
         let mut record = Recorder::new(None, None);
         let outcome = run_stream(&url, 1.0, &audio, &stop, &mut caller, &mut record).await;
         assert!(matches!(outcome, Outcome::Ended));
-        assert_eq!(
-            audio.queued_samples(),
-            FRAME_SAMPLES * 2,
-            "only the tail past the seek"
-        );
+        assert_eq!(audio.queued_samples(), FRAME_SAMPLES * 2, "only the tail past the seek");
         let mut frame = vec![0i16; FRAME_SAMPLES];
         audio.fill(&mut frame);
         assert!(
@@ -1226,19 +1161,9 @@ mod tests {
             stopper.store(true, Ordering::Relaxed);
         });
         let mut record = Recorder::new(None, None);
-        run_rotation(
-            stations,
-            0,
-            1.0,
-            false,
-            None,
-            &audio,
-            &stop,
-            &mut caller,
-            &mut record,
-        )
-        .await
-        .expect("rotation");
+        run_rotation(stations, 0, 1.0, false, None, &audio, &stop, &mut caller, &mut record)
+            .await
+            .expect("rotation");
         let mut frame = vec![0i16; FRAME_SAMPLES];
         audio.fill(&mut frame);
         assert!(
@@ -1258,11 +1183,7 @@ mod tests {
 
     #[tokio::test]
     async fn pumps_a_far_end_source_into_the_queue() {
-        if std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if std::process::Command::new("ffmpeg").arg("-version").output().is_err() {
             eprintln!("skip: ffmpeg not installed");
             return;
         }
@@ -1330,24 +1251,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             stopper.store(true, Ordering::Relaxed);
         });
-        let log = std::env::temp_dir().join(format!(
-            "idfon-stream-{}-rotation.jsonl",
-            std::process::id()
-        ));
+        let log = std::env::temp_dir().join(format!("idfon-stream-{}-rotation.jsonl", std::process::id()));
         let mut record = Recorder::new(Some(log.clone()), None);
-        run_rotation(
-            stations,
-            0,
-            0.0,
-            false,
-            None,
-            &audio,
-            &stop,
-            &mut caller,
-            &mut record,
-        )
-        .await
-        .expect("rotation");
+        run_rotation(stations, 0, 0.0, false, None, &audio, &stop, &mut caller, &mut record)
+            .await
+            .expect("rotation");
         let text = std::fs::read_to_string(&log).expect("log");
         assert!(text.contains("\"name\":\"First\""), "{text}");
         assert!(text.contains("\"name\":\"Second\""), "{text}");
