@@ -1368,7 +1368,7 @@ dependencies = [
 
 [[package]]
 name = "eve-idfon"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2212,7 +2212,7 @@ checksum = "dfdd7caa900436d8f13b2346fe10257e0c05c1f1f9e351f4f5d57c03bd5f45da"
 
 [[package]]
 name = "idfon-cli"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "clap",
  "idfon-client",
@@ -2297,7 +2297,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-live-media"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2353,7 +2353,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-radio"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2391,7 +2391,7 @@ dependencies = [
 
 [[package]]
 name = "idfon-voice-agent"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
