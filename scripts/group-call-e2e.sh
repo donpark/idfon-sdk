@@ -8,7 +8,8 @@
 # 2. One leaves mid-call: the other two still hear each other, and its tone
 #    is gone from their mix.
 # 3. One crashes (its member and its daemon killed, no leave): the other two
-#    drop it by expiry and still hear each other.
+#    drop it when its media link stays down (room.call.peer_lost; refreshes
+#    come only every 2 min, idfon-home #128) and still hear each other.
 # 4. One member's daemon restarts mid-call (the mac app runs it as its own
 #    process): the member re-joins with the same broadcast; nobody loses anyone.
 #
@@ -142,10 +143,13 @@ member c 990 --seconds 60 --expect 440 --expect-absent 660 --expect-members 1; p
 sleep 8
 kill -9 "$pb" 2>/dev/null || true
 pkill -9 -f "idfond --socket $work/b/idfond.sock" 2>/dev/null || true
-echo "(b crashed at ~10 s; expiry should drop it within ~35 s)"
+echo "(b crashed at ~10 s; its dead media link should drop it within ~40 s)"
 wait $pa $pc || true
 for f in "$work/a-440.json" "$work/c-990.json"; do
   judge "$f" "after b crashed, $(basename "$f" .json):"
+  [ "$(jq -r .lost_reported "$f" 2>/dev/null)" -ge 1 ] 2>/dev/null \
+    && echo "ok: $(basename "$f" .json) reported b's link lost" \
+    || { echo "FAIL: $(basename "$f" .json) never reported b lost" >&2; status=1; }
 done
 
 # Bring b's daemon back for scenario 4.
@@ -158,7 +162,7 @@ done
 sleep 2
 
 # 4. a's daemon restarts at ~10 s; member a keeps running and must re-join.
-#    The run outlasts expiry (35 s), so a member that failed to re-join is dropped.
+#    Its media never stops, so nobody reports it lost; `rejoins` checks it.
 member a 440 --seconds 62 --expect 660,990 --expect-members 2; pa=$!
 sleep 1
 member b 660 --seconds 61 --expect 440,990 --expect-members 2; pb=$!
