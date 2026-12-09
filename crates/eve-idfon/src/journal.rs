@@ -97,8 +97,7 @@ impl Journal {
     /// Opens (or creates) the journal in `home`. Every open turn is due at
     /// once, so the first [`Journal::due`] replays it.
     pub fn open(home: &Path) -> Result<Self> {
-        std::fs::create_dir_all(home)
-            .with_context(|| format!("create holder home {}", home.display()))?;
+        std::fs::create_dir_all(home).with_context(|| format!("create holder home {}", home.display()))?;
         let log_path = home.join("turns.jsonl");
         let open_dir = home.join("turns-open");
         // Open turns hold message text: owner only, also for a directory an
@@ -209,8 +208,7 @@ impl Journal {
             }
             out.sync_all()?;
         }
-        std::fs::rename(&temp, &self.log_path)
-            .with_context(|| format!("replace {}", self.log_path.display()))?;
+        std::fs::rename(&temp, &self.log_path).with_context(|| format!("replace {}", self.log_path.display()))?;
         self.log = Self::open_append(&self.log_path)?;
         self.appended = 0;
         Ok(())
@@ -251,8 +249,7 @@ impl Journal {
         std::fs::rename(&temp, &path).with_context(|| format!("replace {}", path.display()))?;
         self.targets.insert(key.to_owned(), target);
         self.pending.insert(key.to_owned(), frame);
-        self.due
-            .insert(key.to_owned(), (1, Instant::now() + backoff(1)));
+        self.due.insert(key.to_owned(), (1, Instant::now() + backoff(1)));
         Ok(())
     }
 
@@ -280,10 +277,7 @@ impl Journal {
     /// Drops the oldest target whose turn Eve already took, and returns its
     /// key; `None` when every journaled turn is still open.
     pub fn evict_oldest(&mut self) -> Option<String> {
-        let index = self
-            .order
-            .iter()
-            .position(|key| !self.pending.contains_key(key))?;
+        let index = self.order.iter().position(|key| !self.pending.contains_key(key))?;
         let key = self.order.remove(index)?;
         self.targets.remove(&key);
         if let Err(error) = self.append(&Entry::Forget { key: key.clone() }) {
@@ -326,10 +320,7 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!(
-            "eve-idfon-journal-{name}-{}-{nanos}",
-            std::process::id()
-        ))
+        std::env::temp_dir().join(format!("eve-idfon-journal-{name}-{}-{nanos}", std::process::id()))
     }
 
     fn target(peer: &str) -> SavedTarget {
@@ -418,9 +409,15 @@ mod tests {
         journal.record_turn("a", target("p"), turn("a")).unwrap();
         // Sent once by the caller: nothing due before the first backoff.
         assert!(journal.due(start).is_empty());
-        assert_eq!(keys(&journal.due(start + Duration::from_secs(11))), vec!["a".to_string()]);
+        assert_eq!(
+            keys(&journal.due(start + Duration::from_secs(11))),
+            vec!["a".to_string()]
+        );
         assert!(journal.due(start + Duration::from_secs(12)).is_empty());
-        assert_eq!(keys(&journal.due(start + Duration::from_secs(32))), vec!["a".to_string()]);
+        assert_eq!(
+            keys(&journal.due(start + Duration::from_secs(32))),
+            vec!["a".to_string()]
+        );
         journal.delivered("a").unwrap();
         assert!(journal.due(start + Duration::from_secs(600)).is_empty());
     }

@@ -44,10 +44,7 @@ pub fn unregister(peer_id: &str, sink: &Sink) {
 /// Route one delta to the peer's sink. Returns false when nobody is listening
 /// (no active call, or the call's receiver dropped).
 pub fn route(peer_id: &str, delta: Delta) -> bool {
-    let sink = sinks()
-        .lock()
-        .ok()
-        .and_then(|sinks| sinks.get(peer_id).cloned());
+    let sink = sinks().lock().ok().and_then(|sinks| sinks.get(peer_id).cloned());
     sink.map(|sink| sink.send(delta).is_ok()).unwrap_or(false)
 }
 
@@ -63,7 +60,10 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().3, "hi");
         assert!(!route("peer-b", ("t".into(), 0, 1, "yo".into())));
         unregister("peer-a", &tokio::sync::mpsc::unbounded_channel().0);
-        assert!(route("peer-a", ("t".into(), 0, 2, "kept".into())), "another sink's unregister keeps it");
+        assert!(
+            route("peer-a", ("t".into(), 0, 2, "kept".into())),
+            "another sink's unregister keeps it"
+        );
         assert_eq!(rx.try_recv().unwrap().3, "kept");
     }
 

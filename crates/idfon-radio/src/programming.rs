@@ -38,10 +38,9 @@ pub struct Schedule {
 
 impl Schedule {
     pub fn load(path: &Path) -> Result<Self> {
-        let bytes =
-            std::fs::read(path).with_context(|| format!("read schedule {}", path.display()))?;
-        let value: Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse schedule {}", path.display()))?;
+        let bytes = std::fs::read(path).with_context(|| format!("read schedule {}", path.display()))?;
+        let value: Value =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse schedule {}", path.display()))?;
         // Slot `file` paths are relative to the schedule, so a content folder
         // beside it works wherever the repo is checked out.
         Self::parse(&value, path.parent().unwrap_or(Path::new(".")))
@@ -54,10 +53,7 @@ impl Schedule {
             .context("schedule has no `slots` array")?;
         let mut slots = Vec::with_capacity(entries.len());
         for entry in entries {
-            let at = entry
-                .get("at")
-                .and_then(Value::as_str)
-                .context("slot has no `at`")?;
+            let at = entry.get("at").and_then(Value::as_str).context("slot has no `at`")?;
             let at = NaiveTime::parse_from_str(at.trim(), "%H:%M")
                 .with_context(|| format!("slot `at` must be HH:MM, got {at:?}"))?;
             let clip = entry
@@ -131,9 +127,7 @@ impl Slot {
     /// `days` gates the *start*, so a slot that starts Monday 23:00 is still
     /// the active programme on Tuesday 00:30.
     fn starts_on(&self, date: NaiveDate) -> bool {
-        self.days
-            .as_ref()
-            .is_none_or(|days| days.contains(&date.weekday()))
+        self.days.as_ref().is_none_or(|days| days.contains(&date.weekday()))
     }
 }
 
@@ -145,9 +139,11 @@ fn days(value: Option<&Value>) -> Result<Option<Vec<Weekday>>> {
             let mut days = Vec::with_capacity(values.len());
             for value in values {
                 days.push(
-                    weekday(value.as_str().with_context(|| {
-                        format!("slot `days` entries must be strings, got {value}")
-                    })?)
+                    weekday(
+                        value
+                            .as_str()
+                            .with_context(|| format!("slot `days` entries must be strings, got {value}"))?,
+                    )
                     .with_context(|| format!("unknown weekday in slot `days`: {value}"))?,
                 );
             }
@@ -212,10 +208,14 @@ mod tests {
     #[test]
     fn the_latest_started_slot_wins() {
         let schedule = schedule();
-        assert_eq!(schedule.active(at(2, 8, 0)).map(|(slot, _)| slot.clip.clone()),
-                   Some(PathBuf::from("/content/a.wav")));
-        assert_eq!(schedule.active(at(2, 20, 0)).map(|(slot, _)| slot.clip.clone()),
-                   Some(PathBuf::from("/content/b.wav")));
+        assert_eq!(
+            schedule.active(at(2, 8, 0)).map(|(slot, _)| slot.clip.clone()),
+            Some(PathBuf::from("/content/a.wav"))
+        );
+        assert_eq!(
+            schedule.active(at(2, 20, 0)).map(|(slot, _)| slot.clip.clone()),
+            Some(PathBuf::from("/content/b.wav"))
+        );
     }
 
     #[test]
@@ -223,8 +223,10 @@ mod tests {
         let schedule = schedule();
         // Before Monday 07:00 there is nothing yet on Monday, and Sunday's
         // every-day 19:30 slot still holds the air.
-        assert_eq!(schedule.active(at(2, 6, 0)).map(|(slot, _)| slot.clip.clone()),
-                   Some(PathBuf::from("/content/b.wav")));
+        assert_eq!(
+            schedule.active(at(2, 6, 0)).map(|(slot, _)| slot.clip.clone()),
+            Some(PathBuf::from("/content/b.wav"))
+        );
     }
 
     #[test]
@@ -232,8 +234,10 @@ mod tests {
         let schedule = schedule();
         // Monday 23:00 started on Monday, so it is still the programme at
         // Tuesday 00:30 even though Tuesday is not in `days`.
-        assert_eq!(schedule.active(at(3, 0, 30)).map(|(slot, _)| slot.clip.clone()),
-                   Some(PathBuf::from("/content/c.wav")));
+        assert_eq!(
+            schedule.active(at(3, 0, 30)).map(|(slot, _)| slot.clip.clone()),
+            Some(PathBuf::from("/content/c.wav"))
+        );
         // An empty programme on a day with no start and no carry-over.
         let weekdays_only = Schedule::parse(
             &serde_json::json!({ "slots": [{ "at": "07:00", "days": ["mon"], "file": "a.wav" }] }),

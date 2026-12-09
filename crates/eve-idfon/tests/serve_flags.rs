@@ -76,7 +76,16 @@ fn serve_takes_a_home_and_exactly_one_backend() {
         // None.
         &["--home", home_arg],
         // Both.
-        &["--home", home_arg, "--eve-url", "http://127.0.0.1:9", "--port", "1", "--chat-model", "openai/x"],
+        &[
+            "--home",
+            home_arg,
+            "--eve-url",
+            "http://127.0.0.1:9",
+            "--port",
+            "1",
+            "--chat-model",
+            "openai/x",
+        ],
         &["--home", home_arg, "--chat-model", "openai/x", "--port", "1"],
         // No home.
         &["--eve-url", "http://127.0.0.1:9", "--port", "1"],
@@ -84,17 +93,40 @@ fn serve_takes_a_home_and_exactly_one_backend() {
         // Half a backend.
         &["--home", home_arg, "--eve-url", "http://127.0.0.1:9"],
         &["--home", home_arg, "--chat-instructions-file", "/dev/null"],
-        &["--home", home_arg, "--eve-url", "http://127.0.0.1:9", "--port", "1", "--chat-url", "http://127.0.0.1:9"],
+        &[
+            "--home",
+            home_arg,
+            "--eve-url",
+            "http://127.0.0.1:9",
+            "--port",
+            "1",
+            "--chat-url",
+            "http://127.0.0.1:9",
+        ],
         &["--home", home_arg, "--chat-forget-after", "86400"],
         // A zero limit.
-        &["--home", home_arg, "--chat-model", "openai/x", "--chat-api-key-env", KEY_ENV, "--chat-forget-after", "0"],
+        &[
+            "--home",
+            home_arg,
+            "--chat-model",
+            "openai/x",
+            "--chat-api-key-env",
+            KEY_ENV,
+            "--chat-forget-after",
+            "0",
+        ],
         // The external socket client is gone.
         &["--home", home_arg, "--ipc-socket", "/tmp/x.sock"],
     ];
     for args in cases {
         let output = serve(args, Some("s"), Some("k"));
         assert!(!output.status.success(), "accepted {args:?}");
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
     assert!(!home.exists());
 }

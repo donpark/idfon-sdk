@@ -10,9 +10,8 @@ const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwx
 pub fn b64_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
-        let n = (chunk[0] as u32) << 16
-            | (*chunk.get(1).unwrap_or(&0) as u32) << 8
-            | *chunk.get(2).unwrap_or(&0) as u32;
+        let n =
+            (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
         for i in 0..4 {
             if i <= chunk.len() {
                 out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
@@ -87,7 +86,11 @@ pub fn parse_answer(text: &str) -> Option<Answer> {
             _ => {}
         }
     }
-    Some(Answer { card: card?, action: action?, values })
+    Some(Answer {
+        card: card?,
+        action: action?,
+        values,
+    })
 }
 
 /// `ID=TITLE` (an action) or `ID=LABEL` (a field).
@@ -114,16 +117,18 @@ mod tests {
     fn a_card_round_trips() {
         let card = serde_json::json!({"kind": "poll", "id": "p1", "title": "Lunch?"});
         assert_eq!(parse_card(&card_envelope(&card)).unwrap(), card);
-        assert!(parse_card("IDFON-UI/1\npayload=e30=").is_none(), "kind and id are required");
+        assert!(
+            parse_card("IDFON-UI/1\npayload=e30=").is_none(),
+            "kind and id are required"
+        );
     }
 
     #[test]
     fn reads_what_the_phone_sends_back() {
         // The iPhone's answer to a booking form (idfon-ios CardSheetTests).
-        let answer = parse_answer(
-            "IDFON-UI-ACTION/1\ncard=book-1\naction=book\nvalues=eyJuYW1lIjoiQW5uIiwicGVvcGxlIjoiMiJ9",
-        )
-        .unwrap();
+        let answer =
+            parse_answer("IDFON-UI-ACTION/1\ncard=book-1\naction=book\nvalues=eyJuYW1lIjoiQW5uIiwicGVvcGxlIjoiMiJ9")
+                .unwrap();
         assert_eq!(answer.card, "book-1");
         assert_eq!(answer.action, "book");
         assert_eq!(answer.values["name"], "Ann");
@@ -135,7 +140,10 @@ mod tests {
 
     #[test]
     fn pairs_need_both_halves() {
-        assert_eq!(split_pair("yes=Sounds good").unwrap(), ("yes".into(), "Sounds good".into()));
+        assert_eq!(
+            split_pair("yes=Sounds good").unwrap(),
+            ("yes".into(), "Sounds good".into())
+        );
         assert!(split_pair("yes").is_err());
         assert!(split_pair("=x").is_err());
     }

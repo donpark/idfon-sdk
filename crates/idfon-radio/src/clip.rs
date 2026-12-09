@@ -46,8 +46,14 @@ pub fn clip_seconds(path: &Path) -> Result<f64> {
             let of_channels = u16::from_le_bytes(fmt[2..4].try_into()?);
             let rate = u32::from_le_bytes(fmt[4..8].try_into()?);
             let bits = u16::from_le_bytes(fmt[14..16].try_into()?);
-            ensure!(kind == 1 && bits == 16 && of_channels >= 1, "only 16-bit PCM WAV is supported");
-            ensure!(rate == OUTPUT_RATE, "resample to {OUTPUT_RATE} Hz first (got {rate} Hz)");
+            ensure!(
+                kind == 1 && bits == 16 && of_channels >= 1,
+                "only 16-bit PCM WAV is supported"
+            );
+            ensure!(
+                rate == OUTPUT_RATE,
+                "resample to {OUTPUT_RATE} Hz first (got {rate} Hz)"
+            );
             channels = Some(u64::from(of_channels));
             file.seek(SeekFrom::Current((size - 16 + (size & 1)) as i64))?;
         } else if &header[0..4] == b"data" {
@@ -122,7 +128,6 @@ pub(crate) fn read_wav(path: &Path) -> Result<Vec<i16>> {
     Ok(pcm)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,10 +152,7 @@ mod tests {
     }
 
     pub(crate) fn temp(name: &str, bytes: &[u8]) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "idfon-radio-{}-{name}.wav",
-            std::process::id()
-        ));
+        let path = std::env::temp_dir().join(format!("idfon-radio-{}-{name}.wav", std::process::id()));
         std::fs::write(&path, bytes).expect("write fixture");
         path
     }

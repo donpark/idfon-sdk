@@ -18,16 +18,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use idfon_voice::{
-    is_cancellable, normalize_for_speech, AudioFormat, AudioSink, BargeInController,
-    EchoSuppressor, EndpointEvent, MessageDelta, PcmChunk, StreamingSpeaker, VoiceEngine,
+    is_cancellable, normalize_for_speech, AudioFormat, AudioSink, BargeInController, EchoSuppressor, EndpointEvent,
+    MessageDelta, PcmChunk, StreamingSpeaker, VoiceEngine,
 };
 use serde_json::Value;
 use tokio::time::MissedTickBehavior;
 
 use crate::metrics::TurnMetrics;
 use crate::{
-    send_call_transcript, speak_text, speak_text_partial, BackendFuture, VoiceBackend,
-    VoiceBackendFactory, VoiceMedia,
+    send_call_transcript, speak_text, speak_text_partial, BackendFuture, VoiceBackend, VoiceBackendFactory, VoiceMedia,
 };
 use idfon_protocol::CallSpeaker;
 
@@ -87,8 +86,7 @@ impl CascadeBackend {
                     .lock()
                     .map(|started| started.elapsed().as_millis() as u64)
                     .unwrap_or(0);
-                let _ =
-                    first.compare_exchange(0, elapsed.max(1), Ordering::Relaxed, Ordering::Relaxed);
+                let _ = first.compare_exchange(0, elapsed.max(1), Ordering::Relaxed, Ordering::Relaxed);
                 audio.fetch_add(samples_ms(&chunk, format), Ordering::Relaxed);
                 queue.push_samples(&chunk.samples);
             })
@@ -338,8 +336,7 @@ fn emit(chunks: Vec<PcmChunk>, sink: &AudioSink) {
 }
 
 fn samples_ms(chunk: &PcmChunk, format: AudioFormat) -> u64 {
-    (chunk.samples.len() as u64 * 1000)
-        / (format.sample_rate as u64 * format.channels.max(1) as u64)
+    (chunk.samples.len() as u64 * 1000) / (format.sample_rate as u64 * format.channels.max(1) as u64)
 }
 
 /// Builds a [`CascadeBackend`] from the live config.
@@ -353,9 +350,9 @@ impl VoiceBackendFactory for CascadeFactory {
     fn create(&self, params: &Value) -> Result<Box<dyn VoiceBackend>> {
         // Hybrid ownership from the signed `voice_route` block; absent = both
         // halves on the holder (the original server-cascade).
-        let route = params.get("voice_route").and_then(|value| {
-            serde_json::from_value::<idfon_protocol::VoiceRoute>(value.clone()).ok()
-        });
+        let route = params
+            .get("voice_route")
+            .and_then(|value| serde_json::from_value::<idfon_protocol::VoiceRoute>(value.clone()).ok());
         let (stt_server, tts_server) = match route {
             Some(route) => (
                 route.stt_side() == idfon_protocol::VoiceHalf::Server,
@@ -454,10 +451,7 @@ impl UnitStream {
         if spoken.is_empty() || Some(&spoken) == self.emitted.get(turn_id) {
             return None;
         }
-        let last = self
-            .last
-            .entry(turn_id.to_string())
-            .or_insert_with(Instant::now);
+        let last = self.last.entry(turn_id.to_string()).or_insert_with(Instant::now);
         if !sentence_closed(&spoken) && last.elapsed() < Duration::from_millis(250) {
             return None;
         }
@@ -476,10 +470,7 @@ impl UnitStream {
 }
 
 fn sentence_closed(text: &str) -> bool {
-    matches!(
-        text.trim_end().chars().last(),
-        Some('.') | Some('!') | Some('?')
-    )
+    matches!(text.trim_end().chars().last(), Some('.') | Some('!') | Some('?'))
 }
 
 #[cfg(test)]
@@ -488,35 +479,20 @@ mod tests {
 
     #[test]
     fn cancellable_speech_during_playback_cancels_and_queues() {
-        assert_eq!(
-            caller_decision("stop that", true, false),
-            CallerDecision::Queue
-        );
+        assert_eq!(caller_decision("stop that", true, false), CallerDecision::Queue);
     }
 
     #[test]
     fn backchannel_and_sub_minimum_are_ignored_while_playing() {
-        assert_eq!(
-            caller_decision("uh-huh", true, false),
-            CallerDecision::Ignore
-        );
+        assert_eq!(caller_decision("uh-huh", true, false), CallerDecision::Ignore);
         assert_eq!(caller_decision("x", true, false), CallerDecision::Ignore);
-        assert_eq!(
-            caller_decision("stop that", true, true),
-            CallerDecision::Ignore
-        );
+        assert_eq!(caller_decision("stop that", true, true), CallerDecision::Ignore);
     }
 
     #[test]
     fn pre_playback_speech_steers_without_cancelling() {
-        assert_eq!(
-            caller_decision("hello there", false, false),
-            CallerDecision::Steer
-        );
-        assert_eq!(
-            caller_decision("uh-huh", false, false),
-            CallerDecision::Steer
-        );
+        assert_eq!(caller_decision("hello there", false, false), CallerDecision::Steer);
+        assert_eq!(caller_decision("uh-huh", false, false), CallerDecision::Steer);
     }
 
     #[test]
@@ -544,12 +520,7 @@ mod tests {
     fn unit_stream_streams_the_spoken_form_not_the_raw_message() {
         let mut units = UnitStream::new();
         assert_eq!(
-            units.push(
-                "t",
-                0,
-                1,
-                "One moment.\nIDFON-SPEAK/1\n{\"text\": \"The time in"
-            ),
+            units.push("t", 0, 1, "One moment.\nIDFON-SPEAK/1\n{\"text\": \"The time in"),
             None
         );
         // A sentence close in the speak envelope's text is due; what streams

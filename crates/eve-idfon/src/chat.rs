@@ -90,7 +90,9 @@ impl ChatConfig {
         url: Option<String>,
         api_key_env: Option<String>,
     ) -> Result<Self> {
-        Self::build(model, instructions_file, url, api_key_env, |name| std::env::var(name).ok())
+        Self::build(model, instructions_file, url, api_key_env, |name| {
+            std::env::var(name).ok()
+        })
     }
 
     fn build(
@@ -345,11 +347,7 @@ impl ChatBackend {
 
     /// Starts answering: frames from the holder on `from_holder`, acks and
     /// replies back on `to_holder`, for the life of the process.
-    pub fn spawn(
-        self,
-        from_holder: mpsc::Receiver<IpcFrame>,
-        to_holder: mpsc::Sender<IpcFrame>,
-    ) -> Result<()> {
+    pub fn spawn(self, from_holder: mpsc::Receiver<IpcFrame>, to_holder: mpsc::Sender<IpcFrame>) -> Result<()> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
@@ -761,7 +759,10 @@ mod tests {
                 .map(|pair| {
                     assert_eq!(pair[0]["role"], "user");
                     assert_eq!(pair[1]["role"], "assistant");
-                    (pair[0]["content"].as_str().unwrap().to_owned(), pair[1]["content"].as_str().unwrap().to_owned())
+                    (
+                        pair[0]["content"].as_str().unwrap().to_owned(),
+                        pair[1]["content"].as_str().unwrap().to_owned(),
+                    )
                 })
                 .collect()
         }
@@ -795,7 +796,10 @@ mod tests {
         };
         let (to_chat, from_holder) = mpsc::channel(64);
         let (to_holder, from_chat) = mpsc::channel(64);
-        ChatBackend::open(config, home).unwrap().spawn(from_holder, to_holder).unwrap();
+        ChatBackend::open(config, home)
+            .unwrap()
+            .spawn(from_holder, to_holder)
+            .unwrap();
         Holder { to_chat, from_chat }
     }
 
@@ -891,7 +895,10 @@ mod tests {
         {
             let mut holder = start(&model, &home);
             holder.send(turn("p1", Some("c"), "m1", "hello")).await;
-            assert_eq!(holder.ack_and_reply("p1:m1").await, ("accepted".into(), "re: hello".into()));
+            assert_eq!(
+                holder.ack_and_reply("p1:m1").await,
+                ("accepted".into(), "re: hello".into())
+            );
             let request = model.next_request().await;
             assert_eq!(request["model"], "test/model");
             assert_eq!(request["max_tokens"], MAX_REPLY_TOKENS);
@@ -901,7 +908,10 @@ mod tests {
         // A fresh backend on the same home reads the history back.
         let mut holder = start(&model, &home);
         holder.send(turn("p1", Some("c"), "m2", "again")).await;
-        assert_eq!(holder.ack_and_reply("p1:m2").await, ("accepted".into(), "re: again".into()));
+        assert_eq!(
+            holder.ack_and_reply("p1:m2").await,
+            ("accepted".into(), "re: again".into())
+        );
         let request = model.next_request().await;
         assert_eq!(FakeModel::context(&request), vec![("hello".into(), "re: hello".into())]);
         // Other conversations and peers start empty.
@@ -953,8 +963,15 @@ mod tests {
             peer_id: "p".into(),
             conversation: "c".into(),
             turns: vec![
-                Turn::Answered { id: "p:m1".into(), text: "hi".into(), reply: "hello".into() },
-                Turn::Open { id: "p:m2".into(), text: "still there?".into() },
+                Turn::Answered {
+                    id: "p:m1".into(),
+                    text: "hi".into(),
+                    reply: "hello".into(),
+                },
+                Turn::Open {
+                    id: "p:m2".into(),
+                    text: "still there?".into(),
+                },
             ],
         };
         write_history(&dir.join(file_name("p", "c")), &saved).unwrap();
@@ -1011,11 +1028,18 @@ mod tests {
         // Both conversations are at the model at once; a's second turn waits.
         let mut texts = [model.next_request().await, model.next_request().await]
             .iter()
-            .map(|request| request["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_owned())
+            .map(|request| {
+                request["messages"].as_array().unwrap().last().unwrap()["content"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
             .collect::<Vec<_>>();
         texts.sort();
         assert_eq!(texts, vec!["first a", "first b"]);
-        assert!(tokio::time::timeout(Duration::from_millis(200), model.requests.recv()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(200), model.requests.recv())
+            .await
+            .is_err());
         model.gate.add_permits(2);
         let mut replies = [holder.next().await, holder.next().await]
             .into_iter()
@@ -1027,7 +1051,10 @@ mod tests {
         replies.sort();
         assert_eq!(replies, vec!["p:a1", "p:b1"]);
         let second = model.next_request().await;
-        assert_eq!(FakeModel::context(&second), vec![("first a".into(), "re: first a".into())]);
+        assert_eq!(
+            FakeModel::context(&second),
+            vec![("first a".into(), "re: first a".into())]
+        );
         model.gate.add_permits(1);
         assert_eq!(holder.reply("p:a2").await, "re: second a");
     }
@@ -1039,7 +1066,10 @@ mod tests {
         let mut holder = start(&model, &home);
         model.status.store(500, Ordering::Relaxed);
         holder.send(turn("p", None, "m1", "secret question")).await;
-        assert_eq!(holder.ack_and_reply("p:m1").await, ("accepted".into(), FALLBACK_REPLY.into()));
+        assert_eq!(
+            holder.ack_and_reply("p:m1").await,
+            ("accepted".into(), FALLBACK_REPLY.into())
+        );
         model.next_request().await;
         // The failed turn is kept by id only, and the model never sees it.
         let saved = history(&home, "p", "");
@@ -1052,8 +1082,13 @@ mod tests {
         assert!(FakeModel::context(&model.next_request().await).is_empty());
         // A turn with no text is answered without the model.
         holder.send(turn("p", None, "m3", "  ")).await;
-        assert_eq!(holder.ack_and_reply("p:m3").await, ("accepted".into(), NON_TEXT_REPLY.into()));
-        assert!(tokio::time::timeout(Duration::from_millis(200), model.requests.recv()).await.is_err());
+        assert_eq!(
+            holder.ack_and_reply("p:m3").await,
+            ("accepted".into(), NON_TEXT_REPLY.into())
+        );
+        assert!(tokio::time::timeout(Duration::from_millis(200), model.requests.recv())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -1066,7 +1101,11 @@ mod tests {
             *source = Some("voice".into());
         }
         holder.send(injected).await;
-        holder.send(IpcFrame::VoiceInfo { info: json!({ "mode": "client-cascade" }) }).await;
+        holder
+            .send(IpcFrame::VoiceInfo {
+                info: json!({ "mode": "client-cascade" }),
+            })
+            .await;
         holder
             .send(IpcFrame::StatusIn {
                 message_id: "p:s1".into(),
@@ -1106,7 +1145,10 @@ mod tests {
         fs::remove_dir(home.join("chat").join(file_name("p", ""))).unwrap();
         // The journal's resend then goes in.
         holder.send(turn("p", None, "m1", "hello")).await;
-        assert_eq!(holder.ack_and_reply("p:m1").await, ("accepted".into(), "re: hello".into()));
+        assert_eq!(
+            holder.ack_and_reply("p:m1").await,
+            ("accepted".into(), "re: hello".into())
+        );
         model.next_request().await;
     }
 
@@ -1120,8 +1162,15 @@ mod tests {
             peer_id: "p".into(),
             conversation: "c".into(),
             turns: vec![
-                Turn::Answered { id: "p:m1".into(), text: "hi".into(), reply: "hello".into() },
-                Turn::Open { id: "p:m2".into(), text: "still there?".into() },
+                Turn::Answered {
+                    id: "p:m1".into(),
+                    text: "hi".into(),
+                    reply: "hello".into(),
+                },
+                Turn::Open {
+                    id: "p:m2".into(),
+                    text: "still there?".into(),
+                },
             ],
         };
         write_history(&dir.join(file_name("p", "c")), &stale).unwrap();
@@ -1130,8 +1179,15 @@ mod tests {
             peer_id: "q".into(),
             conversation: String::new(),
             turns: vec![
-                Turn::Answered { id: "q:m1".into(), text: "hey".into(), reply: "hi there".into() },
-                Turn::Open { id: "q:m2".into(), text: "and you?".into() },
+                Turn::Answered {
+                    id: "q:m1".into(),
+                    text: "hey".into(),
+                    reply: "hi there".into(),
+                },
+                Turn::Open {
+                    id: "q:m2".into(),
+                    text: "and you?".into(),
+                },
             ],
         };
         write_history(&dir.join(file_name("q", "")), &fresh).unwrap();
@@ -1139,7 +1195,10 @@ mod tests {
         let mut holder = start_with(&model, &home, Some(DAY));
         // Only the fresh one's open turn is answered, with its history.
         assert_eq!(holder.reply("q:m2").await, "re: and you?");
-        assert_eq!(FakeModel::context(&model.next_request().await), vec![("hey".into(), "hi there".into())]);
+        assert_eq!(
+            FakeModel::context(&model.next_request().await),
+            vec![("hey".into(), "hi there".into())]
+        );
         holder.quiet().await;
         assert!(!dir.join(file_name("p", "c")).exists());
         // The stale one's next message starts with no context.
@@ -1165,7 +1224,10 @@ mod tests {
             let mut holder = start(&model, &home);
             holder.send(turn("p", None, "m2", "again")).await;
             holder.ack_and_reply("p:m2").await;
-            assert_eq!(FakeModel::context(&model.next_request().await), vec![("hello".into(), "re: hello".into())]);
+            assert_eq!(
+                FakeModel::context(&model.next_request().await),
+                vec![("hello".into(), "re: hello".into())]
+            );
         }
         // Written just now, so kept; then stale while in memory, with the
         // first sweep a minute away.
@@ -1175,11 +1237,18 @@ mod tests {
         assert_eq!(FakeModel::context(&model.next_request().await).len(), 2);
         backdate(&home, "p", "", DAY);
         holder.send(turn("p", None, "m4", "anyone?")).await;
-        assert_eq!(holder.ack_and_reply("p:m4").await, ("accepted".into(), "re: anyone?".into()));
+        assert_eq!(
+            holder.ack_and_reply("p:m4").await,
+            ("accepted".into(), "re: anyone?".into())
+        );
         assert!(FakeModel::context(&model.next_request().await).is_empty());
         assert_eq!(
             history(&home, "p", "").turns,
-            vec![Turn::Answered { id: "p:m4".into(), text: "anyone?".into(), reply: "re: anyone?".into() }]
+            vec![Turn::Answered {
+                id: "p:m4".into(),
+                text: "anyone?".into(),
+                reply: "re: anyone?".into()
+            }]
         );
     }
 
@@ -1205,7 +1274,10 @@ mod tests {
         // Answered, then idle past the limit: the file goes, and memory with it.
         eventually("the file is deleted", || !path.exists()).await;
         holder.send(turn("p", None, "m2", "again")).await;
-        assert_eq!(holder.ack_and_reply("p:m2").await, ("accepted".into(), "re: again".into()));
+        assert_eq!(
+            holder.ack_and_reply("p:m2").await,
+            ("accepted".into(), "re: again".into())
+        );
         assert!(FakeModel::context(&model.next_request().await).is_empty());
         assert!(model.requests.try_recv().is_err());
     }
@@ -1231,7 +1303,11 @@ mod tests {
         holder.send(turn("p", None, "m1", "hello")).await;
         holder.ack_and_reply("p:m1").await;
         assert_eq!(mode(&home.join("chat")), 0o700);
-        let files: Vec<_> = fs::read_dir(home.join("chat")).unwrap().flatten().map(|entry| entry.path()).collect();
+        let files: Vec<_> = fs::read_dir(home.join("chat"))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .collect();
         assert_eq!(files.len(), 1);
         assert_eq!(mode(&files[0]), 0o600);
     }
@@ -1240,14 +1316,22 @@ mod tests {
     fn config_needs_the_key_in_the_environment() {
         let env = |name: &str| (name == "MY_KEY").then(|| "k".to_owned());
         for missing in [None, Some("OTHER_KEY".to_owned())] {
-            let error = ChatConfig::build("m".into(), None, None, missing.clone(), env).err().unwrap();
+            let error = ChatConfig::build("m".into(), None, None, missing.clone(), env)
+                .err()
+                .unwrap();
             let name = missing.unwrap_or_else(|| DEFAULT_API_KEY_ENV.into());
             assert!(error.to_string().contains(&name), "{error}");
         }
         let empty = |_: &str| Some(String::new());
         assert!(ChatConfig::build("m".into(), None, None, None, empty).is_err());
-        let config =
-            ChatConfig::build("m".into(), None, Some("https://g.test/v1/".into()), Some("MY_KEY".into()), env).unwrap();
+        let config = ChatConfig::build(
+            "m".into(),
+            None,
+            Some("https://g.test/v1/".into()),
+            Some("MY_KEY".into()),
+            env,
+        )
+        .unwrap();
         assert_eq!(config.url, "https://g.test/v1");
         assert_eq!(config.api_key, "k");
         assert_eq!(config.instructions, DEFAULT_INSTRUCTIONS);

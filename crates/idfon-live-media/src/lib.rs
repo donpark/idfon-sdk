@@ -122,11 +122,7 @@ impl AudioQueue {
         let Ok(mut samples) = self.samples.lock() else {
             return;
         };
-        let mut trailing = self
-            .trailing_byte
-            .lock()
-            .map(|mut t| t.take())
-            .unwrap_or(None);
+        let mut trailing = self.trailing_byte.lock().map(|mut t| t.take()).unwrap_or(None);
         let mut offset = 0;
         if let Some(previous) = trailing.take() {
             if let Some(&first) = bytes.first() {
@@ -174,19 +170,13 @@ impl AudioQueue {
 
     /// Whether the return-leg queue has drained (playback finished).
     pub fn is_empty(&self) -> bool {
-        self.samples
-            .lock()
-            .map(|samples| samples.is_empty())
-            .unwrap_or(true)
+        self.samples.lock().map(|samples| samples.is_empty()).unwrap_or(true)
     }
 
     /// Samples waiting for the encoder; a source tops up against this rather
     /// than a wall clock, so it cannot drift from the publisher's cadence.
     pub fn queued_samples(&self) -> usize {
-        self.samples
-            .lock()
-            .map(|samples| samples.len())
-            .unwrap_or(0)
+        self.samples.lock().map(|samples| samples.len()).unwrap_or(0)
     }
 
     /// Take the next `output.len()` samples, zero-padding a shortfall (the
@@ -223,12 +213,7 @@ pub struct CallSession {
 /// `call_id`, naming its leg and audio profile, on top of what the backend
 /// reports in `answer` (the stream backend's on-demand `position`/`duration`,
 /// see `docs/live-radio.md`).
-pub fn return_start(
-    call_id: &str,
-    own_ticket: &str,
-    profile: AudioProfile,
-    mut answer: LiveControl,
-) -> LiveControl {
+pub fn return_start(call_id: &str, own_ticket: &str, profile: AudioProfile, mut answer: LiveControl) -> LiveControl {
     answer.action = LiveAction::Start;
     answer.call_id = Some(call_id.to_owned());
     answer.ticket = Some(own_ticket.to_owned());
@@ -259,9 +244,7 @@ pub async fn send_control(
         key,
         holder_endpoint_id.to_string(),
         format!("eve_call_{label}_{nonce}"),
-        MessageContent::Text {
-            text: control.encode(),
-        },
+        MessageContent::Text { text: control.encode() },
         format!("eve-call-{caller_peer_id}-{label}-{nonce}"),
         None,
     )
@@ -339,20 +322,10 @@ impl CallSession {
         let layout = LiveLayout::default();
         let node = Node::new(endpoint.clone(), layout.config());
         let router = node.mount(Router::builder(endpoint)).spawn();
-        let (broadcast_name, broadcast) = publish_call(
-            &node,
-            &layout,
-            broadcast_name,
-            BTreeSet::from([caller_media]),
-        )?;
+        let (broadcast_name, broadcast) = publish_call(&node, &layout, broadcast_name, BTreeSet::from([caller_media]))?;
         let audio = AudioQueue::new();
         let stop = Arc::new(AtomicBool::new(false));
-        let publisher = tokio::spawn(publish_audio(
-            broadcast,
-            audio.clone(),
-            Arc::clone(&stop),
-            profile,
-        ));
+        let publisher = tokio::spawn(publish_audio(broadcast, audio.clone(), Arc::clone(&stop), profile));
         let own_ticket = layout
             .ticket(node.id(), &broadcast_name)
             .context("call ticket")?
@@ -408,9 +381,7 @@ pub async fn subscribe_caller(
         }
         // Relay selection at bind time (docs/relay-config.md), like every
         // other endpoint — the caller may be relay-only behind enterprise NAT.
-        let endpoint = bind_call_endpoint()
-            .await
-            .context("caller subscribe endpoint")?;
+        let endpoint = bind_call_endpoint().await.context("caller subscribe endpoint")?;
         // A viewer only dials: no router, no layout.
         let node = Node::new(endpoint.clone(), NodeConfig::default());
         match tokio::time::timeout(Duration::from_secs(8), node.subscribe_ticket(&ticket)).await {
@@ -449,8 +420,7 @@ pub async fn subscribe_caller(
         .or_else(|| catalog.audio.ranked().next())
         .ok_or_else(|| anyhow!("caller broadcast has no audio track"))?;
     let (name, config) = (name.clone(), config.clone());
-    let actual_profile =
-        parse_audio_profile(Some(&config.codec.to_string()), Some(config.sample_rate))?;
+    let actual_profile = parse_audio_profile(Some(&config.codec.to_string()), Some(config.sample_rate))?;
     anyhow::ensure!(
         actual_profile == expected_profile,
         "caller invite requested {expected_profile:?}, but media catalog advertises {actual_profile:?}"
@@ -465,8 +435,7 @@ pub async fn subscribe_caller(
     // (or DRED), concealing what neither covers; recordings and downloads must
     // show holes as-is.
     decode.recover = Some(true);
-    let mut consumer =
-        moq_audio::decode::Consumer::new(&subscription.broadcast(), &config, &name, decode).await?;
+    let mut consumer = moq_audio::decode::Consumer::new(&subscription.broadcast(), &config, &name, decode).await?;
     let (frame_tx, frame_rx) = mpsc::channel(8);
     tokio::spawn(async move {
         let mut pacer = CallerPacer::new();
@@ -584,11 +553,8 @@ impl CallerPacer {
             ));
         }
         let cursor_after_gap = self.sent_samples + self.dropped_samples + self.input.len() as u64;
-        let late_samples = cursor_after_gap
-            .saturating_sub(target)
-            .min(data.len() as u64);
-        self.input
-            .extend(data.iter().skip(late_samples as usize).copied());
+        let late_samples = cursor_after_gap.saturating_sub(target).min(data.len() as u64);
+        self.input.extend(data.iter().skip(late_samples as usize).copied());
         while self.input.len() > MAX_INPUT_BUFFER {
             self.input.pop_front();
             self.dropped_samples += 1;
@@ -598,12 +564,7 @@ impl CallerPacer {
 }
 
 /// Publishes one 20 ms frame per clock tick; underflow is silence.
-pub async fn publish_audio(
-    broadcast: LocalBroadcast,
-    audio: AudioQueue,
-    stop: Arc<AtomicBool>,
-    profile: AudioProfile,
-) {
+pub async fn publish_audio(broadcast: LocalBroadcast, audio: AudioQueue, stop: Arc<AtomicBool>, profile: AudioProfile) {
     let (sender, source) = AudioSource::push(AudioFormat {
         sample_rate: 24_000,
         layout: moq_audio::Layout::Mono,
@@ -636,8 +597,7 @@ pub async fn publish_audio(
     // One 20 ms frame per moq group, as idfon-core's call tracks
     // (`idfon_media::live::AUDIO_GROUP_SPAN`): a loss stalls only the rest of
     // its group. moq-audio's default is 100 ms since moq-dev/moq#9561.
-    let encoding = iroh_live::media::AudioEncoding::from(config)
-        .with_group_span(std::time::Duration::from_millis(20));
+    let encoding = iroh_live::media::AudioEncoding::from(config).with_group_span(std::time::Duration::from_millis(20));
     if let Err(error) = broadcast.set_audio(source, encoding) {
         eprintln!("[live-media] return-leg audio refused: {error:#}");
         return;
@@ -716,14 +676,7 @@ mod tests {
         let server = bind_call_endpoint().await.expect("server");
         server.set_alpns(vec![ALPN.to_vec()]);
         let client = bind_call_endpoint().await.expect("client");
-        let accept = async {
-            server
-                .accept()
-                .await
-                .expect("incoming")
-                .await
-                .expect("accepted")
-        };
+        let accept = async { server.accept().await.expect("incoming").await.expect("accepted") };
         let (dialed, accepted) = tokio::join!(client.connect(loopback(&server), ALPN), accept);
         let group = |conn: &iroh::endpoint::Connection| {
             conn.handshake_data()?
@@ -732,11 +685,7 @@ mod tests {
                 .negotiated_key_exchange_group
         };
         let hybrid = Some(rustls::NamedGroup::X25519MLKEM768);
-        assert_eq!(
-            group(&dialed.expect("connected")),
-            hybrid,
-            "the caller side is hybrid"
-        );
+        assert_eq!(group(&dialed.expect("connected")), hybrid, "the caller side is hybrid");
         assert_eq!(group(&accepted), hybrid, "the agent side is hybrid");
     }
 
@@ -755,8 +704,7 @@ mod tests {
             Node::new(endpoint.clone(), LiveLayout::default().config())
         };
         let (caller, stranger) = (listener().await, listener().await);
-        let (name, broadcast) =
-            publish_call(&node, &layout, "voice", BTreeSet::from([caller.id()])).expect("publish");
+        let (name, broadcast) = publish_call(&node, &layout, "voice", BTreeSet::from([caller.id()])).expect("publish");
         assert!(
             name.starts_with("voice-") && name.len() == "voice-".len() + 16,
             "random name: {name}"
@@ -778,10 +726,7 @@ mod tests {
         let subscribe = |listener: Node, wait: u64| {
             let (path, addr) = (path.clone(), addr.clone());
             async move {
-                let _session = listener
-                    .connect(addr.clone())
-                    .await
-                    .expect("dial the agent");
+                let _session = listener.connect(addr.clone()).await.expect("dial the agent");
                 tokio::time::timeout(
                     Duration::from_secs(wait),
                     listener.subscribe(path, iroh_live::Reach::Direct(addr.id)),
@@ -803,14 +748,9 @@ mod tests {
 
     #[test]
     fn profile_parsing_legacy_and_pcm() {
+        assert_eq!(parse_audio_profile(None, None).unwrap(), AudioProfile::default());
         assert_eq!(
-            parse_audio_profile(None, None).unwrap(),
-            AudioProfile::default()
-        );
-        assert_eq!(
-            parse_audio_profile(Some("pcm"), Some(24_000))
-                .unwrap()
-                .codec,
+            parse_audio_profile(Some("pcm"), Some(24_000)).unwrap().codec,
             AudioCodec::Pcm
         );
         assert!(parse_audio_profile(Some("pcm"), Some(48_000)).is_err());
@@ -818,13 +758,11 @@ mod tests {
 
     #[test]
     fn invite_fields_feed_the_audio_profile() {
-        let opus = LiveControl::decode(
-            "IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=opus\naudio_sample_rate=24000",
-        )
-        .expect("opus 24k invite");
+        let opus =
+            LiveControl::decode("IDFON-LIVE/1\naction=start\nticket=abc\naudio_codec=opus\naudio_sample_rate=24000")
+                .expect("opus 24k invite");
         assert_eq!(
-            parse_audio_profile(opus.audio_codec.as_deref(), opus.audio_sample_rate)
-                .expect("agent-plane opus"),
+            parse_audio_profile(opus.audio_codec.as_deref(), opus.audio_sample_rate).expect("agent-plane opus"),
             AudioProfile {
                 codec: AudioCodec::Opus,
                 sample_rate: 24_000,

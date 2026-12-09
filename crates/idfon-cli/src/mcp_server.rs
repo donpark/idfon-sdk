@@ -101,7 +101,9 @@ fn collect(command: &clap::Command, path: &mut Vec<String>, out: &mut Vec<Tool>)
             continue;
         }
         path.push(sub.get_name().to_owned());
-        let excluded = EXCLUDED.iter().any(|prefix| path.starts_with(&prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        let excluded = EXCLUDED
+            .iter()
+            .any(|prefix| path.starts_with(&prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
         if !excluded {
             if sub.has_subcommands() {
                 collect(sub, path, out);
@@ -126,7 +128,11 @@ fn tool(command: &clap::Command, path: &[String]) -> Tool {
             _ => Kind::Value,
         };
         let default = (kind == Kind::Value)
-            .then(|| arg.get_default_values().first().map(|value| value.to_string_lossy().into_owned()))
+            .then(|| {
+                arg.get_default_values()
+                    .first()
+                    .map(|value| value.to_string_lossy().into_owned())
+            })
             .flatten();
         let long = arg.get_long().map(str::to_owned);
         let mut name = if arg.is_positional() {
@@ -179,7 +185,11 @@ impl Tool {
                 property["description"] = json!(param.help);
             }
             if !param.choices.is_empty() {
-                let target = if param.kind == Kind::List { &mut property["items"] } else { &mut property };
+                let target = if param.kind == Kind::List {
+                    &mut property["items"]
+                } else {
+                    &mut property
+                };
                 target["enum"] = json!(param.choices);
             }
             if let Some(default) = &param.default {
@@ -227,7 +237,10 @@ impl Tool {
                     other => vec![other.clone()],
                 });
             for value in named {
-                if let Some(capability) = value.as_str().filter(|text| REFUSED_CAPABILITIES.contains(&text.trim())) {
+                if let Some(capability) = value
+                    .as_str()
+                    .filter(|text| REFUSED_CAPABILITIES.contains(&text.trim()))
+                {
                     return Err(format!(
                         "{capability} cannot be granted from a tool call; the user grants it in a terminal \
                          (`idfon access grant <peer> {capability}`)"
@@ -264,7 +277,11 @@ impl Tool {
                 (None, Some(long)) => {
                     for value in values {
                         // An empty value is the bare flag (`--file` reads stdin).
-                        argv.push(if value.is_empty() { format!("--{long}") } else { format!("--{long}={value}") });
+                        argv.push(if value.is_empty() {
+                            format!("--{long}")
+                        } else {
+                            format!("--{long}={value}")
+                        });
                     }
                 }
                 (None, None) => return Err(format!("{} has no flag form", param.name)),
@@ -315,7 +332,10 @@ pub fn serve(globals: Vec<String>) -> io::Result<()> {
         let request: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
             Err(error) => {
-                write(&stdout, &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": error.to_string()}}));
+                write(
+                    &stdout,
+                    &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": error.to_string()}}),
+                );
                 continue;
             }
         };
@@ -327,7 +347,10 @@ pub fn serve(globals: Vec<String>) -> io::Result<()> {
         if method == "initialize" {
             legacy = true;
             let asked = request["params"]["protocolVersion"].as_str().unwrap_or_default();
-            let version = LEGACY_PROTOCOLS.iter().find(|v| **v == asked).unwrap_or(&LEGACY_PROTOCOLS[0]);
+            let version = LEGACY_PROTOCOLS
+                .iter()
+                .find(|v| **v == asked)
+                .unwrap_or(&LEGACY_PROTOCOLS[0]);
             write(
                 &stdout,
                 &json!({"jsonrpc": "2.0", "id": id, "result": {
@@ -409,7 +432,12 @@ fn run(globals: &[String], argv: &[String]) -> (String, bool) {
         Ok(exe) => exe,
         Err(error) => return (format!("cannot find the idfon binary: {error}"), true),
     };
-    let output = match StdCommand::new(exe).args(globals).args(argv).stdin(Stdio::null()).output() {
+    let output = match StdCommand::new(exe)
+        .args(globals)
+        .args(argv)
+        .stdin(Stdio::null())
+        .output()
+    {
         Ok(output) => output,
         Err(error) => return (format!("cannot run idfon: {error}"), true),
     };
@@ -426,7 +454,11 @@ fn run(globals: &[String], argv: &[String]) -> (String, bool) {
     }
     let failed = !output.status.success();
     if text.trim().is_empty() {
-        text = if failed { format!("failed ({})", output.status) } else { "done".into() };
+        text = if failed {
+            format!("failed ({})", output.status)
+        } else {
+            "done".into()
+        };
     }
     (text.trim_end().to_owned(), failed)
 }
@@ -482,18 +514,43 @@ mod tests {
     use super::*;
 
     fn find(name: &str) -> Tool {
-        tools().into_iter().find(|tool| tool.name == name).unwrap_or_else(|| panic!("no tool {name}"))
+        tools()
+            .into_iter()
+            .find(|tool| tool.name == name)
+            .unwrap_or_else(|| panic!("no tool {name}"))
     }
 
     #[test]
     fn every_command_is_a_tool_except_the_excluded() {
         let names: Vec<String> = tools().into_iter().map(|tool| tool.name).collect();
-        for name in ["send", "inbox", "peer_add", "card_send", "card_wait", "request_accept", "ask", "room_call_join", "access_grant", "config_show", "config_path"] {
+        for name in [
+            "send",
+            "inbox",
+            "peer_add",
+            "card_send",
+            "card_wait",
+            "request_accept",
+            "ask",
+            "room_call_join",
+            "access_grant",
+            "config_show",
+            "config_path",
+        ] {
             assert!(names.contains(&name.to_owned()), "{name} missing from {names:?}");
         }
         for name in [
-            "mcp_server", "mcp_listen", "mcp_configure", "shutdown", "skill", "rpc", "config_set", "config_unset",
-            "provider_start", "provider_stop", "gateway_start", "gateway_stop",
+            "mcp_server",
+            "mcp_listen",
+            "mcp_configure",
+            "shutdown",
+            "skill",
+            "rpc",
+            "config_set",
+            "config_unset",
+            "provider_start",
+            "provider_stop",
+            "gateway_start",
+            "gateway_stop",
         ] {
             assert!(!names.contains(&name.to_owned()), "{name} should not be a tool");
         }
@@ -502,12 +559,22 @@ mod tests {
     #[test]
     fn tools_cannot_grant_mcp_transport() {
         let grant = find("access_grant");
-        assert!(grant.argv(&json!({"peer": "bob", "capabilities": ["message.send", "mcp.transport"]})).is_err());
-        assert!(grant.argv(&json!({"peer": "bob", "capabilities": [" mcp.transport "]})).is_err());
-        assert!(grant.argv(&json!({"peer": "bob", "capabilities": ["message.send"]})).is_ok());
+        assert!(grant
+            .argv(&json!({"peer": "bob", "capabilities": ["message.send", "mcp.transport"]}))
+            .is_err());
+        assert!(grant
+            .argv(&json!({"peer": "bob", "capabilities": [" mcp.transport "]}))
+            .is_err());
+        assert!(grant
+            .argv(&json!({"peer": "bob", "capabilities": ["message.send"]}))
+            .is_ok());
         let ticket = find("access_ticket");
-        assert!(ticket.argv(&json!({"peer": "bob", "capability": "mcp.transport"})).is_err());
-        assert!(ticket.argv(&json!({"peer": "bob", "capability": "message.receive"})).is_ok());
+        assert!(ticket
+            .argv(&json!({"peer": "bob", "capability": "mcp.transport"}))
+            .is_err());
+        assert!(ticket
+            .argv(&json!({"peer": "bob", "capability": "message.receive"}))
+            .is_ok());
     }
 
     #[test]
@@ -517,7 +584,10 @@ mod tests {
         assert_eq!(inbox["properties"]["new"]["type"], "boolean");
         let send = find("send").schema();
         assert_eq!(send["properties"]["peer"]["type"], "string");
-        assert_eq!(send["properties"]["delivery"]["enum"], json!(["failover", "one", "all"]));
+        assert_eq!(
+            send["properties"]["delivery"]["enum"],
+            json!(["failover", "one", "all"])
+        );
         assert!(send["properties"].get("stream").is_none(), "hidden flags stay hidden");
         let card = find("card_send").schema();
         assert_eq!(card["properties"]["action"]["type"], "array");
@@ -527,27 +597,54 @@ mod tests {
     #[test]
     fn wait_tools_always_have_a_deadline() {
         assert_eq!(find("wait").schema()["properties"]["timeout"]["default"], "30s");
-        assert_eq!(find("operation_wait").schema()["properties"]["timeout"]["default"], "60s");
-        let argv = find("operation_wait").argv(&json!({"operation_id": "op_1", "timeout": "2m"})).unwrap();
+        assert_eq!(
+            find("operation_wait").schema()["properties"]["timeout"]["default"],
+            "60s"
+        );
+        let argv = find("operation_wait")
+            .argv(&json!({"operation_id": "op_1", "timeout": "2m"}))
+            .unwrap();
         assert_eq!(argv, ["operation", "wait", "--timeout=2m", "--", "op_1"]);
         // A call that leaves timeout out still gets the CLI's default.
         let argv = find("wait").argv(&json!({"type": "contact.request"})).unwrap();
-        let cli = <crate::Cli as clap::Parser>::try_parse_from(std::iter::once("idfon".to_owned()).chain(argv)).unwrap();
-        let crate::Command::Wait(args) = cli.command else { panic!("not wait") };
+        let cli =
+            <crate::Cli as clap::Parser>::try_parse_from(std::iter::once("idfon".to_owned()).chain(argv)).unwrap();
+        let crate::Command::Wait(args) = cli.command else {
+            panic!("not wait")
+        };
         assert_eq!(args.timeout, std::time::Duration::from_secs(30));
     }
 
     #[test]
     fn argv_puts_positionals_after_the_flags() {
-        let argv = find("send").argv(&json!({"peer": "bob", "message": "-5 degrees", "wait": true, "timeout": "30s"})).unwrap();
+        let argv = find("send")
+            .argv(&json!({"peer": "bob", "message": "-5 degrees", "wait": true, "timeout": "30s"}))
+            .unwrap();
         assert_eq!(argv, ["send", "--wait", "--timeout=30s", "--", "bob", "-5 degrees"]);
         let argv = find("card_send")
             .argv(&json!({"peer": "bob", "title": "Lunch?", "action": ["yes=Yes", "no=No"], "json": true}))
             .unwrap();
-        assert_eq!(argv, ["--json", "card", "send", "--action=yes=Yes", "--action=no=No", "--", "bob", "Lunch?"]);
-        let argv = find("access_grant").argv(&json!({"peer": "bob", "capabilities": ["message.send"]})).unwrap();
+        assert_eq!(
+            argv,
+            [
+                "--json",
+                "card",
+                "send",
+                "--action=yes=Yes",
+                "--action=no=No",
+                "--",
+                "bob",
+                "Lunch?"
+            ]
+        );
+        let argv = find("access_grant")
+            .argv(&json!({"peer": "bob", "capabilities": ["message.send"]}))
+            .unwrap();
         assert_eq!(argv, ["access", "grant", "--", "bob", "message.send"]);
         assert!(find("send").argv(&json!({"peer": "bob", "bogus": 1})).is_err());
-        assert!(find("card_send").argv(&json!({"peer": "bob"})).is_err(), "title is required");
+        assert!(
+            find("card_send").argv(&json!({"peer": "bob"})).is_err(),
+            "title is required"
+        );
     }
 }

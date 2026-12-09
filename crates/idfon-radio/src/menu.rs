@@ -58,8 +58,7 @@ pub enum Source {
 impl Menu {
     /// Read an OPML document from disk; relative sources resolve against its folder.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("read OPML {}", path.display()))?;
+        let text = std::fs::read_to_string(path).with_context(|| format!("read OPML {}", path.display()))?;
         Self::parse(&text, path.parent().unwrap_or(Path::new(".")))
     }
 
@@ -129,7 +128,10 @@ impl Menu {
             let entry = match titled.as_slice() {
                 [entry] => *entry,
                 [] => {
-                    let index: usize = segment.parse().ok().filter(|n| *n >= 1 && *n <= items.len())
+                    let index: usize = segment
+                        .parse()
+                        .ok()
+                        .filter(|n| *n >= 1 && *n <= items.len())
                         .with_context(|| format!("no menu entry at {walked}/{segment}"))?;
                     &items[index - 1]
                 }
@@ -294,8 +296,14 @@ mod tests {
         };
         assert_eq!(item.source().unwrap(), Source::Local(cached));
         // Cache gone: the far end serves it.
-        let item = Item { local: Some(dir.join("gone.wav")), ..item };
-        assert_eq!(item.source().unwrap(), Source::Remote("https://example.com/morning.m3u8".into()));
+        let item = Item {
+            local: Some(dir.join("gone.wav")),
+            ..item
+        };
+        assert_eq!(
+            item.source().unwrap(),
+            Source::Remote("https://example.com/morning.m3u8".into())
+        );
         // Cache-only and gone: nothing plays.
         let item = Item { remote: None, ..item };
         assert!(format!("{}", item.source().unwrap_err()).contains("no cached copy"));
@@ -307,8 +315,7 @@ mod tests {
 
     #[test]
     fn rejects_unterminated_outlines() {
-        let error = Menu::parse(r#"<opml><body><outline text="News">"#, Path::new("."))
-            .expect_err("unterminated");
+        let error = Menu::parse(r#"<opml><body><outline text="News">"#, Path::new(".")).expect_err("unterminated");
         assert!(format!("{error}").contains("unterminated"));
     }
 }

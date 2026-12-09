@@ -247,9 +247,7 @@ impl Bridge {
     async fn dispatch(self: Arc<Self>, mut from_holder: mpsc::Receiver<IpcFrame>) {
         while let Some(frame) = from_holder.recv().await {
             match frame {
-                IpcFrame::TurnIn { .. } | IpcFrame::InputIn { .. } | IpcFrame::StatusIn { .. } => {
-                    self.forward(frame)
-                }
+                IpcFrame::TurnIn { .. } | IpcFrame::InputIn { .. } | IpcFrame::StatusIn { .. } => self.forward(frame),
                 IpcFrame::AudioFrameOut { .. } => {
                     // No subscriber is not an error: frames between readers drop.
                     let _ = self
@@ -443,9 +441,7 @@ impl Bridge {
     async fn request(&self, key: &str, frame: IpcFrame) -> Outcome<IpcFrame> {
         let (id, rx) = self.pending.add(key);
         let outcome = match self.to_holder.send(frame).await {
-            Ok(()) => rx
-                .await
-                .unwrap_or_else(|_| Err("Error: request superseded".into())),
+            Ok(()) => rx.await.unwrap_or_else(|_| Err("Error: request superseded".into())),
             Err(_) => Err("Error: holder stopped".into()),
         };
         if outcome.is_err() {
@@ -1495,7 +1491,11 @@ mod tests {
         let health = api.client.get(format!("{}/health", api.url)).send().await.unwrap();
         assert_eq!(health.status().as_u16(), 200);
         assert_eq!(health.text().await.unwrap(), "ok\n");
-        for (secret, expected) in [(None, 401), (Some("wrong"), 401), (Some("test-secret, test-secret"), 401)] {
+        for (secret, expected) in [
+            (None, 401),
+            (Some("wrong"), 401),
+            (Some("test-secret, test-secret"), 401),
+        ] {
             let mut request = api.client.post(format!("{}/reply", api.url)).body("{}");
             if let Some(secret) = secret {
                 request = request.header(SECRET_HEADER, secret);
@@ -1508,7 +1508,13 @@ mod tests {
         assert_eq!(stream.status().as_u16(), 401);
         let unknown = api.post("/nope", "{}").send().await.unwrap();
         assert_eq!(unknown.status().as_u16(), 404);
-        let wrong_method = api.client.get(format!("{}/reply", api.url)).header(SECRET_HEADER, SECRET).send().await.unwrap();
+        let wrong_method = api
+            .client
+            .get(format!("{}/reply", api.url))
+            .header(SECRET_HEADER, SECRET)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(wrong_method.status().as_u16(), 404);
     }
 
@@ -1516,7 +1522,11 @@ mod tests {
     async fn bodies_over_8_mb_are_refused() {
         let h = harness().await;
         let api = h.api.clone();
-        let response = api.post("/blob/put", vec![b' '; MAX_BODY_BYTES + 1]).send().await.unwrap();
+        let response = api
+            .post("/blob/put", vec![b' '; MAX_BODY_BYTES + 1])
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status().as_u16(), 413);
         assert_eq!(response.text().await.unwrap(), "request too large\n");
     }
@@ -1525,32 +1535,85 @@ mod tests {
     async fn bad_bodies_are_400() {
         let h = harness().await;
         let api = h.api.clone();
-        let (status, text) = api.post("/reply", "not json").send().await.map(|r| (r.status().as_u16(), r)).unwrap();
+        let (status, text) = api
+            .post("/reply", "not json")
+            .send()
+            .await
+            .map(|r| (r.status().as_u16(), r))
+            .unwrap();
         assert_eq!(status, 400);
         assert_eq!(text.text().await.unwrap(), "invalid JSON\n");
         let cases = [
             ("/reply", json!({ "text": "hi" }), "invalid reply\n"),
             ("/reply", json!({ "in_reply_to": 7, "text": "hi" }), "invalid reply\n"),
-            ("/send", json!({ "peer_id": "p", "endpoint_id": "e", "text": "" }), "invalid peer send\n"),
-            ("/send", json!({ "peer_id": "p", "endpoint_id": "e", "text": "t", "capability_ticket": [1] }), "invalid peer send\n"),
-            ("/send", json!({ "peer_id": "p", "endpoint_id": "e", "text": "t", "a2a_depth": 300 }), "invalid peer send\n"),
-            ("/send", json!({ "peer_id": "p", "endpoint_id": "e", "text": "t", "await_reply": true }), "reply_to is required with await_reply\n"),
+            (
+                "/send",
+                json!({ "peer_id": "p", "endpoint_id": "e", "text": "" }),
+                "invalid peer send\n",
+            ),
+            (
+                "/send",
+                json!({ "peer_id": "p", "endpoint_id": "e", "text": "t", "capability_ticket": [1] }),
+                "invalid peer send\n",
+            ),
+            (
+                "/send",
+                json!({ "peer_id": "p", "endpoint_id": "e", "text": "t", "a2a_depth": 300 }),
+                "invalid peer send\n",
+            ),
+            (
+                "/send",
+                json!({ "peer_id": "p", "endpoint_id": "e", "text": "t", "await_reply": true }),
+                "reply_to is required with await_reply\n",
+            ),
             ("/card", json!({ "subject": "" }), "invalid card request\n"),
-            ("/card", json!({ "subject": "s", "capabilities": [1] }), "invalid card request\n"),
-            ("/live/publish", json!({ "path": "a.wav" }), "invalid live publish request\n"),
-            ("/live/publish", json!({ "path": "a.wav", "name": "n", "video": "yes" }), "invalid live publish request\n"),
+            (
+                "/card",
+                json!({ "subject": "s", "capabilities": [1] }),
+                "invalid card request\n",
+            ),
+            (
+                "/live/publish",
+                json!({ "path": "a.wav" }),
+                "invalid live publish request\n",
+            ),
+            (
+                "/live/publish",
+                json!({ "path": "a.wav", "name": "n", "video": "yes" }),
+                "invalid live publish request\n",
+            ),
             ("/live/stop", json!({}), "invalid live stop request\n"),
-            ("/status", json!({ "in_reply_to": "m", "event": "e" }), "invalid status\n"),
-            ("/input", json!({ "request_id": "r", "peer_id": "p", "endpoint_id": "e", "requests": {} }), "invalid input request\n"),
+            (
+                "/status",
+                json!({ "in_reply_to": "m", "event": "e" }),
+                "invalid status\n",
+            ),
+            (
+                "/input",
+                json!({ "request_id": "r", "peer_id": "p", "endpoint_id": "e", "requests": {} }),
+                "invalid input request\n",
+            ),
             ("/blob/put", json!({ "bytes_base64": "" }), "invalid blob data\n"),
-            ("/stream/append", json!({ "turn_id": "t", "step_index": 1, "sequence": -1, "text": "x" }), "invalid stream append\n"),
+            (
+                "/stream/append",
+                json!({ "turn_id": "t", "step_index": 1, "sequence": -1, "text": "x" }),
+                "invalid stream append\n",
+            ),
             ("/live/audio", json!({ "peer_id": "p" }), "invalid audio append\n"),
-            ("/records/drain", json!({ "peer_id": "", "turn_id": "t" }), "invalid records drain request\n"),
+            (
+                "/records/drain",
+                json!({ "peer_id": "", "turn_id": "t" }),
+                "invalid records drain request\n",
+            ),
             ("/blob", json!({ "ticket": 5 }), "invalid blob request\n"),
             ("/reply", json!(null), "invalid reply\n"),
         ];
         for (path, body, expected) in cases {
-            assert_eq!(api.post_json(path, body.clone()).await, (400, expected.to_owned()), "{path} {body}");
+            assert_eq!(
+                api.post_json(path, body.clone()).await,
+                (400, expected.to_owned()),
+                "{path} {body}"
+            );
         }
     }
 
@@ -1582,7 +1645,12 @@ mod tests {
             match h.next_frame().await {
                 IpcFrame::TurnAck { message_id, status } => {
                     assert_eq!(message_id, id);
-                    assert_eq!(status, expected, "Eve answered {}", h.eve.status.load(Ordering::Relaxed));
+                    assert_eq!(
+                        status,
+                        expected,
+                        "Eve answered {}",
+                        h.eve.status.load(Ordering::Relaxed)
+                    );
                 }
                 other => panic!("unexpected {other:?}"),
             }
@@ -1602,7 +1670,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(h.next_post().await.0, "/idfon/status");
-        assert!(tokio::time::timeout(Duration::from_millis(200), h.holder_in.recv()).await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(200), h.holder_in.recv())
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -1631,7 +1701,9 @@ mod tests {
             .await
             .unwrap();
         h.next_post().await;
-        let IpcFrame::TurnAck { .. } = h.next_frame().await else { panic!("expected turn.ack") };
+        let IpcFrame::TurnAck { .. } = h.next_frame().await else {
+            panic!("expected turn.ack")
+        };
         // The channel's key: member's message | turn's message | member.
         let reply = api.post_json(
             "/reply",
@@ -1640,11 +1712,17 @@ mod tests {
         // `/reply` waits for the holder's reply.ack; play the holder meanwhile.
         let holder = async {
             let frame = h.holder_in.recv().await.unwrap();
-            let IpcFrame::ReplyOut { in_reply_to, text, .. } = frame else { panic!("expected reply.out, got {frame:?}") };
+            let IpcFrame::ReplyOut { in_reply_to, text, .. } = frame else {
+                panic!("expected reply.out, got {frame:?}")
+            };
             assert_eq!(in_reply_to, "peer-a:m1|peer-a:m1|peer-a");
             assert_eq!(text, "IDFON-SPEAK/1\n{\"text\":\"hello\",\"correlation_id\":\"t-42\"}");
             h.holder_out
-                .send(IpcFrame::ReplyAck { in_reply_to, message_id: "r1".into(), status: "accepted".into() })
+                .send(IpcFrame::ReplyAck {
+                    in_reply_to,
+                    message_id: "r1".into(),
+                    status: "accepted".into(),
+                })
                 .await
                 .unwrap();
         };
@@ -1658,7 +1736,9 @@ mod tests {
             json!({ "in_reply_to": "peer-a:m1", "text": "Sure.\nIDFON-SPEAK/1\n{\"text\":\"hello\"}\nIDFON-SPEAK/1\n{\"text\":\"again\",\"correlation_id\":\"kept\"}" }),
         );
         let holder = async {
-            let IpcFrame::ReplyOut { in_reply_to, text, .. } = h.holder_in.recv().await.unwrap() else { panic!() };
+            let IpcFrame::ReplyOut { in_reply_to, text, .. } = h.holder_in.recv().await.unwrap() else {
+                panic!()
+            };
             let lines: Vec<&str> = text.lines().collect();
             assert_eq!(lines[..2], ["Sure.", "IDFON-SPEAK/1"]);
             assert_eq!(lines[3], "IDFON-SPEAK/1");
@@ -1666,7 +1746,11 @@ mod tests {
             assert_eq!(speak(lines[2]), json!({ "text": "hello", "correlation_id": "t-42" }));
             assert_eq!(speak(lines[4]), json!({ "text": "again", "correlation_id": "kept" }));
             h.holder_out
-                .send(IpcFrame::ReplyAck { in_reply_to, message_id: "r2".into(), status: "accepted".into() })
+                .send(IpcFrame::ReplyAck {
+                    in_reply_to,
+                    message_id: "r2".into(),
+                    status: "accepted".into(),
+                })
                 .await
                 .unwrap();
         };
@@ -1685,14 +1769,29 @@ mod tests {
         );
         let holder = async {
             let frame = h.holder_in.recv().await.unwrap();
-            let IpcFrame::PeerSendOut { request_id, capability_ticket, a2a_depth, .. } = frame else { panic!("expected peer.send, got {frame:?}") };
+            let IpcFrame::PeerSendOut {
+                request_id,
+                capability_ticket,
+                a2a_depth,
+                ..
+            } = frame
+            else {
+                panic!("expected peer.send, got {frame:?}")
+            };
             assert_eq!(capability_ticket, json!({ "t": 1 }));
             assert_eq!(a2a_depth, 0);
             h.holder_out
-                .send(IpcFrame::PeerSendAck { request_id, message_id: "m9".into(), status: "accepted".into() })
+                .send(IpcFrame::PeerSendAck {
+                    request_id,
+                    message_id: "m9".into(),
+                    status: "accepted".into(),
+                })
                 .await
                 .unwrap();
-            h.holder_out.send(turn("agent-b:m2", "here it is\nreply_to=intro-1", None)).await.unwrap();
+            h.holder_out
+                .send(turn("agent-b:m2", "here it is\nreply_to=intro-1", None))
+                .await
+                .unwrap();
             match h.holder_in.recv().await.unwrap() {
                 IpcFrame::TurnAck { message_id, status } => {
                     assert_eq!(message_id, "agent-b:m2");
@@ -1727,14 +1826,21 @@ mod tests {
             assert_eq!(turn["idempotency_key"], local_id.as_str());
             assert_eq!(turn["trace"], "00-t");
             let key = format!("{local_id}|{local_id}|self");
-            api.post_json("/reply", json!({ "in_reply_to": key, "text": "IDFON-SPEAK/1\n{\"text\":\"noon\"}" })).await
+            api.post_json(
+                "/reply",
+                json!({ "in_reply_to": key, "text": "IDFON-SPEAK/1\n{\"text\":\"noon\"}" }),
+            )
+            .await
         };
         let ((status, body), (reply_status, reply_body)) = tokio::join!(send, agent);
         assert_eq!((reply_status, reply_body.as_str()), (200, "{}"));
         assert_eq!(status, 200);
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["ok"], true);
-        assert_eq!(body["reply"]["text"], "IDFON-SPEAK/1\n{\"text\":\"noon\",\"correlation_id\":\"t-7\"}");
+        assert_eq!(
+            body["reply"]["text"],
+            "IDFON-SPEAK/1\n{\"text\":\"noon\",\"correlation_id\":\"t-7\"}"
+        );
         // Nothing went through the holder.
         assert!(h.holder_in.try_recv().is_err());
     }
@@ -1751,7 +1857,10 @@ mod tests {
             )
             .await;
         assert_eq!(status, 504);
-        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"], "Error: timed out waiting for reply");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["error"],
+            "Error: timed out waiting for reply"
+        );
         h.next_post().await;
     }
 
@@ -1759,13 +1868,24 @@ mod tests {
     async fn a_holder_error_fails_every_waiting_request() {
         let mut h = harness().await;
         let api = h.api.clone();
-        let card = api.post_json("/card", json!({ "subject": "peer-b", "capabilities": ["agent.receive"] }));
+        let card = api.post_json(
+            "/card",
+            json!({ "subject": "peer-b", "capabilities": ["agent.receive"] }),
+        );
         let holder = async {
-            let IpcFrame::TicketIssue { subject, capabilities, .. } = h.holder_in.recv().await.unwrap() else { panic!() };
+            let IpcFrame::TicketIssue {
+                subject, capabilities, ..
+            } = h.holder_in.recv().await.unwrap()
+            else {
+                panic!()
+            };
             assert_eq!(subject, "peer-b");
             assert_eq!(capabilities, ["agent.receive"]);
             h.holder_out
-                .send(IpcFrame::Error { code: "ipc_request_failed".into(), message: "boom".into() })
+                .send(IpcFrame::Error {
+                    code: "ipc_request_failed".into(),
+                    message: "boom".into(),
+                })
                 .await
                 .unwrap();
         };
@@ -1792,20 +1912,31 @@ mod tests {
                 text.push_str(&String::from_utf8_lossy(&response.chunk().await.unwrap().unwrap()));
             }
             h.holder_out
-                .send(IpcFrame::AudioFrameOut { peer_id: "peer-a".into(), pcm_base64: "AAAA".into() })
+                .send(IpcFrame::AudioFrameOut {
+                    peer_id: "peer-a".into(),
+                    pcm_base64: "AAAA".into(),
+                })
                 .await
                 .unwrap();
             while !text.contains("data: ") {
                 text.push_str(&String::from_utf8_lossy(&response.chunk().await.unwrap().unwrap()));
             }
         };
-        tokio::time::timeout(Duration::from_secs(3), read).await.expect("keepalive and audio within 3 s");
+        tokio::time::timeout(Duration::from_secs(3), read)
+            .await
+            .expect("keepalive and audio within 3 s");
         assert!(text.starts_with(": connected\n\n"), "{text}");
         let data = text.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
         let frame: Value = serde_json::from_str(data).unwrap();
-        assert_eq!(frame, json!({ "type": "audio.frame", "peer_id": "peer-a", "pcm_base64": "AAAA" }));
+        assert_eq!(
+            frame,
+            json!({ "type": "audio.frame", "peer_id": "peer-a", "pcm_base64": "AAAA" })
+        );
         // A keepalive is a comment line, never a data event.
-        assert!(text.lines().filter(|line| line.starts_with("data: ")).all(|line| line.contains("audio.frame")));
+        assert!(text
+            .lines()
+            .filter(|line| line.starts_with("data: "))
+            .all(|line| line.contains("audio.frame")));
     }
 
     #[tokio::test]
@@ -1813,7 +1944,9 @@ mod tests {
         let mut h = harness().await;
         let api = h.api.clone();
         h.holder_out
-            .send(IpcFrame::VoiceInfo { info: json!({ "mode": "server-cascade", "backend": "relay" }) })
+            .send(IpcFrame::VoiceInfo {
+                info: json!({ "mode": "server-cascade", "backend": "relay" }),
+            })
             .await
             .unwrap();
         // The dispatcher caches it before the next request lands.
@@ -1822,7 +1955,9 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["mode"], "server-cascade");
         let options = json!([{ "id": "stt", "label": "Deepgram" }]);
-        let (_, body) = api.post_json("/voice/info", json!({ "options": options, "engine": "relay" })).await;
+        let (_, body) = api
+            .post_json("/voice/info", json!({ "options": options, "engine": "relay" }))
+            .await;
         let info: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(info["mode"], "server-cascade");
         assert_eq!(info["engine"], "relay");
@@ -1868,11 +2003,20 @@ mod tests {
     #[test]
     fn speak_correlation_leaves_other_text_alone() {
         assert_eq!(with_speak_correlation("plain", Some("t")), "plain");
-        assert_eq!(with_speak_correlation("IDFON-SPEAK/1\n{\"text\":\"a\"}", None), "IDFON-SPEAK/1\n{\"text\":\"a\"}");
+        assert_eq!(
+            with_speak_correlation("IDFON-SPEAK/1\n{\"text\":\"a\"}", None),
+            "IDFON-SPEAK/1\n{\"text\":\"a\"}"
+        );
         // Not JSON: kept as it was.
-        assert_eq!(with_speak_correlation("IDFON-SPEAK/1\n{oops}", Some("t")), "IDFON-SPEAK/1\n{oops}");
+        assert_eq!(
+            with_speak_correlation("IDFON-SPEAK/1\n{oops}", Some("t")),
+            "IDFON-SPEAK/1\n{oops}"
+        );
         // No body on the line: kept.
-        assert_eq!(with_speak_correlation("IDFON-SPEAK/1\nhello", Some("t")), "IDFON-SPEAK/1\nhello");
+        assert_eq!(
+            with_speak_correlation("IDFON-SPEAK/1\nhello", Some("t")),
+            "IDFON-SPEAK/1\nhello"
+        );
         // A null correlation id is replaced, trailing text kept.
         assert_eq!(
             with_speak_correlation("IDFON-SPEAK/1\n{\"correlation_id\":null} tail\nnext", Some("t")),

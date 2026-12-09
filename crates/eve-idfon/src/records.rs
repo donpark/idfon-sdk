@@ -205,9 +205,7 @@ impl RecordStore {
             if log.records.len() > MAX_RECORDS_PER_PEER {
                 let drop = log.records.len() - MAX_RECORDS_PER_PEER;
                 log.records.drain(..drop);
-                log.drained_upto = log
-                    .drained_upto
-                    .max(log.records.first().map(|r| r.seq).unwrap_or(0));
+                log.drained_upto = log.drained_upto.max(log.records.first().map(|r| r.seq).unwrap_or(0));
             }
         });
     }
@@ -270,10 +268,7 @@ mod tests {
     fn drain_is_idempotent_per_turn_and_persists() {
         let (store, dir) = temp_store();
         store.append("peer-a", VoiceRecord::transcript("call-1", "caller", "hi"));
-        store.append(
-            "peer-a",
-            VoiceRecord::transcript("call-1", "agent", "hello"),
-        );
+        store.append("peer-a", VoiceRecord::transcript("call-1", "agent", "hello"));
         store.append("peer-a", VoiceRecord::call_summary("call-1", 12, 2));
 
         let first = store.drain("peer-a", "turn-1");
@@ -284,10 +279,7 @@ mod tests {
         assert!(store.drain("peer-a", "turn-1").is_empty());
 
         // Records survive a restart; a new turn drains what was appended after.
-        store.append(
-            "peer-a",
-            VoiceRecord::transcript("call-2", "caller", "again"),
-        );
+        store.append("peer-a", VoiceRecord::transcript("call-2", "caller", "again"));
         drop(store);
         let reopened = RecordStore::open(dir.clone());
         let second = reopened.drain("peer-a", "turn-2");

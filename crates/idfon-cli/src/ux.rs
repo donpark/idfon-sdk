@@ -79,9 +79,9 @@ fn resolve_error(reference: &str, response: &Response) -> io::Error {
             ErrorCode::AmbiguousPeer,
             format!("{reference:?} names more than one peer"),
         )),
-        ErrorCode::InvalidRequest if error.message == "peer not found" => io::Error::other(format!(
-            "no peer named {reference:?} (see `idfon peer list`)"
-        )),
+        ErrorCode::InvalidRequest if error.message == "peer not found" => {
+            io::Error::other(format!("no peer named {reference:?} (see `idfon peer list`)"))
+        }
         _ => request_error(response),
     }
 }
@@ -108,11 +108,7 @@ pub fn sender_name(peers: &[Peer], id: &str) -> String {
 }
 
 /// Received-message events, oldest first.
-pub fn message_events(
-    socket: &str,
-    identity: Option<&str>,
-    after: Option<String>,
-) -> io::Result<Vec<Value>> {
+pub fn message_events(socket: &str, identity: Option<&str>, after: Option<String>) -> io::Result<Vec<Value>> {
     let result = ok_result(call_plain(
         socket,
         &rpc::EventList {
@@ -233,10 +229,7 @@ pub fn cmd_inbox(
             .as_str()
             .map(|room| format!(" (room {})", room.chars().take(10).collect::<String>()))
             .unwrap_or_default();
-        println!(
-            "{name}{room}: {}",
-            describe_text(data["text"].as_str().unwrap_or(""))
-        );
+        println!("{name}{room}: {}", describe_text(data["text"].as_str().unwrap_or("")));
     };
     let mark = new.then(|| SeenMark::new(socket, identity, from.as_ref().map(|peer| peer.id.as_str())));
     let after = mark.as_ref().and_then(SeenMark::load);
@@ -267,9 +260,13 @@ pub fn cmd_inbox(
     if follow {
         let mut after = newest.or_else(|| latest_cursor(socket, identity));
         loop {
-            if let Some(event) =
-                wait_message(socket, identity, after.clone(), Duration::from_secs(30), |event: &Value| keep(event))?
-            {
+            if let Some(event) = wait_message(
+                socket,
+                identity,
+                after.clone(),
+                Duration::from_secs(30),
+                |event: &Value| keep(event),
+            )? {
                 after = event["cursor"].as_str().map(str::to_owned);
                 print(&event);
                 if let (Some(mark), Some(cursor)) = (&mark, &after) {
@@ -298,10 +295,12 @@ impl SeenMark {
             .and_then(|result| result["identity"]["public_key"].as_str().map(str::to_owned))
             .unwrap_or_default();
         let key = format!("{socket}\n{}\n{}", identity.unwrap_or(""), from.unwrap_or(""));
-        let hash = key
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325u64, |acc, byte| (acc ^ byte as u64).wrapping_mul(0x100_0000_01b3));
-        let path = idfon_config::paths::home().join("cli").join(format!("inbox-{hash:016x}.cursor"));
+        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, byte| {
+            (acc ^ byte as u64).wrapping_mul(0x100_0000_01b3)
+        });
+        let path = idfon_config::paths::home()
+            .join("cli")
+            .join(format!("inbox-{hash:016x}.cursor"));
         Self { path, owner }
     }
 
@@ -408,7 +407,9 @@ pub fn parse_duration(value: &str) -> Result<Duration, String> {
     let mut rest = value;
     while !rest.is_empty() {
         let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        let unit_len = rest[digits..].find(|c: char| c.is_ascii_digit()).unwrap_or(rest.len() - digits);
+        let unit_len = rest[digits..]
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len() - digits);
         let (amount, unit) = (&rest[..digits], &rest[digits..digits + unit_len]);
         let amount: u64 = amount.parse().map_err(|_| invalid())?;
         let segment = match unit {
@@ -418,7 +419,11 @@ pub fn parse_duration(value: &str) -> Result<Duration, String> {
             "h" => Duration::from_secs(amount.checked_mul(3_600).ok_or_else(invalid)?),
             "d" => Duration::from_secs(amount.checked_mul(86_400).ok_or_else(invalid)?),
             "w" => Duration::from_secs(amount.checked_mul(604_800).ok_or_else(invalid)?),
-            _ => return Err(format!("invalid duration unit {unit:?} in {value:?} (use ms, s, m, h, d, w)")),
+            _ => {
+                return Err(format!(
+                    "invalid duration unit {unit:?} in {value:?} (use ms, s, m, h, d, w)"
+                ))
+            }
         };
         total = total.checked_add(segment).ok_or_else(invalid)?;
         rest = &rest[digits + unit_len..];
@@ -479,7 +484,10 @@ mod tests {
 
     #[test]
     fn an_ambiguous_peer_is_an_error_that_says_so() {
-        let error = resolve_error("sam", &daemon_failure(ErrorCode::AmbiguousPeer, "peer reference is ambiguous"));
+        let error = resolve_error(
+            "sam",
+            &daemon_failure(ErrorCode::AmbiguousPeer, "peer reference is ambiguous"),
+        );
         let (code, message) = reported(&error).expect("an envelope with a code");
         assert_eq!(code, ErrorCode::AmbiguousPeer);
         assert_eq!(message, "\"sam\" names more than one peer");
@@ -498,7 +506,10 @@ mod tests {
             version: idfon_protocol::PROTOCOL_VERSION,
             id: "cli-1".into(),
             ok: true,
-            body: ResponseBody::Success { operation: "peer.resolve".into(), result: serde_json::json!({"peer": peer}) },
+            body: ResponseBody::Success {
+                operation: "peer.resolve".into(),
+                result: serde_json::json!({"peer": peer}),
+            },
         }
     }
 
@@ -515,14 +526,23 @@ mod tests {
         assert_eq!(key_of(&stranger, not_found()).unwrap(), stranger);
         assert!(key_of("nobody", not_found()).is_err());
         assert!(key_of(&"a".repeat(63), not_found()).is_err(), "not a key: a name");
-        let ambiguous = key_of(&stranger, daemon_failure(ErrorCode::AmbiguousPeer, "peer reference is ambiguous"));
-        assert_eq!(reported(&ambiguous.unwrap_err()).map(|(code, _)| code), Some(ErrorCode::AmbiguousPeer));
+        let ambiguous = key_of(
+            &stranger,
+            daemon_failure(ErrorCode::AmbiguousPeer, "peer reference is ambiguous"),
+        );
+        assert_eq!(
+            reported(&ambiguous.unwrap_err()).map(|(code, _)| code),
+            Some(ErrorCode::AmbiguousPeer)
+        );
     }
 
     #[test]
     fn other_resolve_failures_pass_through() {
         let error = resolve_error("bob", &daemon_failure(ErrorCode::Internal, "store unavailable"));
-        assert_eq!(reported(&error), Some((ErrorCode::Internal, "store unavailable".into())));
+        assert_eq!(
+            reported(&error),
+            Some((ErrorCode::Internal, "store unavailable".into()))
+        );
     }
 
     #[test]
@@ -564,7 +584,9 @@ mod tests {
         assert_eq!(parse_duration("2h0m5s"), Ok(secs(7_205)));
         assert_eq!(parse_duration("500ms"), Ok(Duration::from_millis(500)));
         assert_eq!(parse_duration("1s500ms"), Ok(Duration::from_millis(1_500)));
-        for bad in ["", "0", "0s", "0d", "d", "ms", "30y", "1m30", "1.5s", "-5s", "5 s", "s5"] {
+        for bad in [
+            "", "0", "0s", "0d", "d", "ms", "30y", "1m30", "1.5s", "-5s", "5 s", "s5",
+        ] {
             assert!(parse_duration(bad).is_err(), "{bad:?} should not parse");
         }
         assert!(parse_duration("99999999999999999999w").is_err());
