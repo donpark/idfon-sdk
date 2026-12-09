@@ -472,9 +472,21 @@ fi
 # The agent's Nitro server directly, not `eve start`: that wrapper only spawns
 # this server and relays its output (one more process, 40-85 MB per agent).
 # Same environment it sets; the agent folders have no .env files for it to load.
+# It runs in the instance's own folder: a built server keeps its local world
+# (sessions, runs) in <cwd>/.eve/.workflow-data, Eve allows one process per
+# world folder, and since 1.1 a starting server recovers every active run it
+# finds there, so instances sharing agents/<agent> would run each other's
+# sessions. The build stays shared; the server also reads its just-bash
+# template from <cwd>/.eve/sandbox-cache, so that is linked to the build's.
+# 0700, like the holder's chat/ and turns-open/: an active session's world
+# holds its messages.
+eve_cwd="$home/eve"
+mkdir -p "$eve_cwd/.eve/sandbox-cache/just-bash"
+chmod 700 "$eve_cwd"
+ln -sfn "$agent_dir/.eve/sandbox-cache/just-bash/templates" "$eve_cwd/.eve/sandbox-cache/just-bash/templates"
 ms_now() { perl -MTime::HiRes=time -e 'printf "%d\n", time * 1000'; }
 eve_t0=$(ms_now)
-(cd "$agent_dir" && exec env -u TEST -u CI -u SERVER_SHUTDOWN_TIMEOUT -u NITRO_UNIX_SOCKET \
+(cd "$eve_cwd" && exec env -u TEST -u CI -u SERVER_SHUTDOWN_TIMEOUT -u NITRO_UNIX_SOCKET \
   HOST=127.0.0.1 NITRO_HOST=127.0.0.1 PORT="$eve_port" NITRO_PORT="$eve_port" \
   node "$agent_dir/.output/server/index.mjs") \
   >"$home/eve.log" 2>&1 &

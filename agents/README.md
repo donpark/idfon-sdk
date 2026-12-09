@@ -34,8 +34,11 @@ scripts read it from `idfon-sdk/.env` (gitignored) when it isn't already set.
 
 ## Run data
 
-Eve keeps each session's run state in `agents/<name>/.eve/.workflow-data/`
-(the local Workflow world). Every agent sets
+Eve keeps each session's run state in the local Workflow world, a SQLite
+database under `.eve/.workflow-data/` in the server's working directory. The
+serve script runs each instance in its own `~/.idfon/<instance>/eve/`, so
+instances of one agent never share a world (`docs/live-voice.md`, "Serving
+agents: what must hold"). Every agent sets
 `experimental.workflow.retention: 0`, so the world deletes a run's inputs,
 outputs and stream contents when the run ends. In a built server (what
 `eve start` runs, and what the serve script starts directly) this is already
