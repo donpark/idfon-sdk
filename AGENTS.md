@@ -124,7 +124,15 @@ Read this before pairing, renaming, rekeying or retiring an agent.
 ## Checks
 
 - Rust: `cargo check --workspace --all-targets`; `cargo test -p <crate>`;
-  `cargo clippy --workspace --all-targets` (keep it clean).
+  `pnpm lint` (`cargo fmt --check`, then `cargo clippy --workspace
+  --all-targets -- -D warnings`; keep it clean).
+- Run `pnpm fmt` (rustfmt, `rustfmt.toml`, 120 columns) before every commit
+  that touches Rust; `pnpm lint` checks it. Bulk reformat commits go in
+  `.git-blame-ignore-revs`; run `git config blame.ignoreRevsFile
+  .git-blame-ignore-revs` once per checkout. Logs from builds before c66892b
+  carry the old line numbers: read them against the build's own rev.
+  Never `cargo fmt --all` here: it also rewrites idfon-core's crates through
+  the path deps.
 - CLI end to end: `scripts/test-cli.sh`. Eve: the `scripts/eve-*-e2e.sh`
   scripts (mock models, no keys needed).
 - TypeScript: `npm test` in `integrations/eve-idfon` and in `agents/llm`

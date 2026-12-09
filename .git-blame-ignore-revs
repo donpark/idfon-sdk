@@ -1,0 +1,5 @@
+# Bulk formatting commits: `git blame` skips them (GitHub does this on its own;
+# locally run `git config blame.ignoreRevsFile .git-blame-ignore-revs` once).
+
+# style: cargo fmt the whole repo (rustfmt.toml, 120 columns)
+c66892b2248e85281371f1a42bcf195902d43c53
