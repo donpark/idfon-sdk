@@ -12,9 +12,9 @@ ed25519-dalek = "3"
 idfon-core = { path = "../../../idfon-core/crates/idfon-core" }
 idfon-protocol = { path = "../../../idfon-core/crates/idfon-protocol" }
 iroh = "1"
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "05f690cd65c851afd681423371e93380b3ad65cd", default-features = false, features = ["media"] }
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda", default-features = false }
-moq-net = { git = "https://github.com/moq-dev/moq", rev = "8d8195bda" }
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false, features = ["crypto-aws-lc-rs", "media"] }
+moq-audio = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39", default-features = false }
+moq-net = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
 n0-future = "0.3.2"
 n0-watcher = "1.0.1"
 rand = "0.10"

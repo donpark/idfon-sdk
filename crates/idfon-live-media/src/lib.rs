@@ -633,7 +633,12 @@ pub async fn publish_audio(
         })
         .flatten()
         .map(|ms| std::time::Duration::from_millis(ms.clamp(80, 1_000)));
-    if let Err(error) = broadcast.set_audio(source, config) {
+    // One 20 ms frame per moq group, as idfon-core's call tracks
+    // (`idfon_media::live::AUDIO_GROUP_SPAN`): a loss stalls only the rest of
+    // its group. moq-audio's default is 100 ms since moq-dev/moq#9561.
+    let encoding = iroh_live::media::AudioEncoding::from(config)
+        .with_group_span(std::time::Duration::from_millis(20));
+    if let Err(error) = broadcast.set_audio(source, encoding) {
         eprintln!("[live-media] return-leg audio refused: {error:#}");
         return;
     }
@@ -661,7 +666,7 @@ pub async fn publish_audio(
             break;
         };
         if sender
-            .push(AudioFrame::new(bytes::Bytes::from(bytes), timestamp))
+            .push(AudioFrame::new(timestamp, bytes::Bytes::from(bytes)))
             .is_err()
         {
             break;
