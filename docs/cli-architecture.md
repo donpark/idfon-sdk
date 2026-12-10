@@ -57,10 +57,10 @@ Key facts:
   keeps standard `URL` fields). `idfon contact import [FILE|-]` adds every
   idfon card in a .vcf via `peer.add`, reading either slot (foreign cards are
   skipped). Codec: `crates/idfon-protocol/src/vcf.rs`.
-- **Short links**: `idfon contact link [--reset | --off]` prints the
-  identity's short public link (`https://idfon.net/c/<slug>`, daemon
-  `contact.link`; idfon-core `docs/protocol.md` "Short links"): `--reset`
-  makes a new slug, `--off` turns it off. `idfon peer add` takes a short link
+- **Short links**: `idfon contact link [--replace | --delete]` prints the
+  identity's public link (`https://idfon.net/c/<slug>`, daemon
+  `contact.link`; idfon-core `docs/protocol.md` "Short links"): `--replace`
+  makes a new slug (the old one stops working), `--delete` deletes it. `idfon peer add` takes a short link
   too: `contact.resolve` turns it into the `idfon://add/…` link behind it,
   and the add goes on as for that link (`https://idfon.net/go/add/…` works
   the same way).

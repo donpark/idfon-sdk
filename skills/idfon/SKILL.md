@@ -20,9 +20,10 @@ prints one JSON event per line instead. Without `-o`, `--json` saves files
 idfon peer add carol.vcf            # add a contact: .vcf card, idfon://add/... link, short
                                     #   link (https://idfon.net/c/...), or MCP ticket
 idfon peer list | show PEER | remove PEER
-idfon contact link                  # prints your short public link (https://idfon.net/c/...);
-                                    #   anyone with it can add you. --reset prints a new one
-                                    #   (the old one stops working), --off turns it off
+idfon contact link                  # prints your public link (https://idfon.net/c/...); anyone
+                                    #   who opens it can send you a message request. --replace
+                                    #   prints a new one (the old one stops working), --delete
+                                    #   deletes it
 
 idfon send bob "hello"              # message a peer
 idfon send bob "hello" --wait       # ...and print the reply as `bob: <text>` (--timeout 60s)

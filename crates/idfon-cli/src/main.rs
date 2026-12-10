@@ -476,17 +476,18 @@ enum PeerCmd {
 
 #[derive(Subcommand)]
 enum ContactCmd {
-    /// Print your card's short public link (https://idfon.net/c/…), creating or refreshing it
+    /// Print your card's public link (https://idfon.net/c/…), creating or refreshing it
     ///
-    /// Anyone with the link can add you. It stays the same until --reset and lapses 90 days after
-    /// its last refresh. The daemon needs an edge (`edge.url`).
+    /// Anyone who opens it sees your name and can send you a message request. It stays the same
+    /// until --replace or --delete, and lapses 90 days after its last refresh. The daemon needs
+    /// an edge (`edge.url`).
     Link {
-        /// Turn the current link off and print a new one
-        #[arg(long, conflicts_with = "off")]
-        reset: bool,
-        /// Turn the link off; prints "turned off" (or "no short link was on")
+        /// Replace the link: the old one stops working; prints the new one
+        #[arg(long, conflicts_with = "delete")]
+        replace: bool,
+        /// Delete the link; prints "deleted" (or "no public link to delete")
         #[arg(long)]
-        off: bool,
+        delete: bool,
     },
     /// Export a vCard 3.0 card carrying the idfon contact ticket
     Export {
@@ -1239,7 +1240,9 @@ fn run(cli: Cli) -> io::Result<()> {
             cmd_contact_export(socket, identity, peer.as_deref(), direct, out.as_deref(), json)
         }
         Command::Contact(ContactCmd::Import { file }) => cmd_contact_import(socket, identity, file.as_deref(), json),
-        Command::Contact(ContactCmd::Link { reset, off }) => cmd_contact_link(socket, identity, reset, off, json),
+        Command::Contact(ContactCmd::Link { replace, delete }) => {
+            cmd_contact_link(socket, identity, replace, delete, json)
+        }
         Command::Put(args) => cmd_put(
             socket,
             args.path.or(args.file).as_ref(),
@@ -2264,10 +2267,10 @@ fn cmd_contact_import(socket: &str, identity: Option<&str>, file: Option<&str>, 
     Ok(())
 }
 
-/// `contact.link` params: refresh (or `reset`) the identity's own card link,
-/// or turn it off.
-fn contact_link_params(reset: bool, off: bool) -> Value {
-    match (reset, off) {
+/// `contact.link` params: refresh (or `replace`) the identity's own card
+/// link, or `delete` it.
+fn contact_link_params(replace: bool, delete: bool) -> Value {
+    match (replace, delete) {
         (_, true) => json!({"delete": true}),
         (true, false) => json!({"reset": true}),
         (false, false) => json!({}),
@@ -2275,17 +2278,17 @@ fn contact_link_params(reset: bool, off: bool) -> Value {
 }
 
 /// Publishes or refreshes this identity's short public link (`contact.link`)
-/// and prints it; `off` turns it off. `--json` prints the daemon's envelope:
-/// `{url, slug, expires}` (expires: Unix seconds), or `{deleted}`.
-fn cmd_contact_link(socket: &str, identity: Option<&str>, reset: bool, off: bool, json: bool) -> io::Result<()> {
-    let response = call_raw(socket, "contact.link", contact_link_params(reset, off), identity)?;
+/// and prints it; `delete` deletes it. `--json` prints the daemon's
+/// envelope: `{url, slug, expires}` (expires: Unix seconds), or `{deleted}`.
+fn cmd_contact_link(socket: &str, identity: Option<&str>, replace: bool, delete: bool, json: bool) -> io::Result<()> {
+    let response = call_raw(socket, "contact.link", contact_link_params(replace, delete), identity)?;
     if json || !response.ok {
         return finish(response, json);
     }
     let result = ux::ok_result(response)?;
-    if off {
+    if delete {
         let deleted = result["deleted"].as_bool().unwrap_or(false);
-        println!("{}", if deleted { "turned off" } else { "no short link was on" });
+        println!("{}", if deleted { "deleted" } else { "no public link to delete" });
         return Ok(());
     }
     let url = result["url"]
@@ -4062,24 +4065,24 @@ mod tests {
     #[test]
     fn contact_link_parses_its_flags() {
         let link = |args: &[&str]| match parse(args).map(|cli| (cli.identity, cli.command)) {
-            Ok((identity, Command::Contact(ContactCmd::Link { reset, off }))) => (identity, reset, off),
+            Ok((identity, Command::Contact(ContactCmd::Link { replace, delete }))) => (identity, replace, delete),
             Ok(_) => panic!("{args:?} is not contact link"),
             Err(error) => panic!("{args:?}: {error}"),
         };
         assert_eq!(link(&["contact", "link"]), (None, false, false));
-        assert_eq!(link(&["contact", "link", "--reset"]), (None, true, false));
-        assert_eq!(link(&["contact", "link", "--off"]), (None, false, true));
+        assert_eq!(link(&["contact", "link", "--replace"]), (None, true, false));
+        assert_eq!(link(&["contact", "link", "--delete"]), (None, false, true));
         assert_eq!(
             link(&["--identity", "work", "contact", "link"]),
             (Some("work".into()), false, false)
         );
         assert_eq!(
-            link(&["contact", "link", "--reset", "--identity", "work"]),
+            link(&["contact", "link", "--replace", "--identity", "work"]),
             (Some("work".into()), true, false)
         );
-        let error = parse(&["contact", "link", "--reset", "--off"])
+        let error = parse(&["contact", "link", "--replace", "--delete"])
             .err()
-            .expect("--reset with --off");
+            .expect("--replace with --delete");
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
 
         assert_eq!(contact_link_params(false, false), json!({}));
