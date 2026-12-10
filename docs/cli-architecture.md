@@ -57,6 +57,13 @@ Key facts:
   keeps standard `URL` fields). `idfon contact import [FILE|-]` adds every
   idfon card in a .vcf via `peer.add`, reading either slot (foreign cards are
   skipped). Codec: `crates/idfon-protocol/src/vcf.rs`.
+- **Short links**: `idfon contact link [--reset | --off]` prints the
+  identity's short public link (`https://idfon.net/c/<slug>`, daemon
+  `contact.link`; idfon-core `docs/protocol.md` "Short links"): `--reset`
+  makes a new slug, `--off` turns it off. `idfon peer add` takes a short link
+  too: `contact.resolve` turns it into the `idfon://add/…` link behind it,
+  and the add goes on as for that link (`https://idfon.net/go/add/…` works
+  the same way).
 - **Publish flow**: `scripts/build-cli.sh` populates `cli/idfon-*/bin/`,
   `scripts/publish-cli.sh` publishes; CI workflow `cli.yml` must be run with
   `gh workflow run cli --ref cli-v<ver>` (tag pushes fire nothing — no tags
@@ -77,7 +84,8 @@ The CLI is judged by how easily an agent uses it from the skill alone
   MCP surface cannot fall behind the CLI. A call runs the same binary and
   returns its output; `mcp …`, `shutdown`, `skill` and `--follow` are left out
   (they block or are the server itself), and so are `rpc`, `config set`/`unset`,
-  `provider` and `gateway`, which reconfigure the daemon. Tool calls also
+  `provider` and `gateway`, which reconfigure the daemon, and `contact link`,
+  which publishes the user's card at a public URL. Tool calls also
   cannot grant or ticket `mcp.transport`. Peer text reaches the model through
   the tools, so any call may be a prompt injection; these stay terminal-only.
   The skill is the server's instructions. Code:

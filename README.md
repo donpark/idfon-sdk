@@ -162,7 +162,8 @@ connections. This area is experimental. See
 To give an agent idfon itself as tools, run `idfon mcp server` (stdio): every
 CLI command is a tool (`peer add` is `peer_add`), except those that
 reconfigure the daemon (`rpc`, `config set`/`unset`, `provider`, `gateway`,
-and granting `mcp.transport`), and the skill (`idfon skill`) is the server's
+and granting `mcp.transport`) and `contact link` (it publishes your card at a
+public URL), and the skill (`idfon skill`) is the server's
 instructions:
 
 ```json
