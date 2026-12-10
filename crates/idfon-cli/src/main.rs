@@ -144,7 +144,7 @@ enum Command {
     Inbox(InboxArgs),
     /// Save a file a peer sent you (waits for one if none arrived recently)
     Recv(RecvArgs),
-    /// Manage contacts (`peer add` takes a .vcf card, idfon://add link or ticket)
+    /// Manage contacts (`peer add` takes a .vcf card, an idfon://add or https://idfon.net/c/ link, or a ticket)
     #[command(subcommand)]
     Peer(PeerCmd),
     /// Rooms: group messaging with a member list
@@ -187,7 +187,7 @@ enum Command {
     /// Ask someone (usually you, on your phone) to approve an action; exits 0
     /// only if they tap Allow. No answer in time counts as no.
     Ask(AskArgs),
-    /// vCard exchange: export a card carrying the idfon ticket, import .vcf files
+    /// Your card: its short public link, vCard export, .vcf import
     #[command(subcommand)]
     Contact(ContactCmd),
     /// Fetch daemon events (follow with --follow)
@@ -404,9 +404,11 @@ struct VisibilityArgs {
 enum PeerCmd {
     /// List peers
     List,
-    /// Add a contact: a .vcf card, an idfon://add/ link, an MCP ticket, or REF with --endpoint-id
+    /// Add a contact: a .vcf card, an idfon://add/ link, a short link (https://idfon.net/c/…), an MCP
+    /// ticket, or REF with --endpoint-id
     Add {
-        /// carol.vcf | idfon://add/... | MCP ticket JSON | a peer id with --endpoint-id/--endpoint-addr
+        /// carol.vcf | idfon://add/... | https://idfon.net/c/... | MCP ticket JSON | a peer id with
+        /// --endpoint-id/--endpoint-addr
         #[arg(value_name = "INPUT")]
         peer_ref: Option<String>,
         /// Stable account/virtual ID; defaults to REF for legacy direct peers
@@ -474,6 +476,19 @@ enum PeerCmd {
 
 #[derive(Subcommand)]
 enum ContactCmd {
+    /// Print your card's public link (https://idfon.net/c/…), creating or refreshing it
+    ///
+    /// Anyone who opens it sees your name and can send you a message request. It stays the same
+    /// until --replace or --delete, and lapses 90 days after its last refresh. The daemon needs
+    /// an edge (`edge.url`).
+    Link {
+        /// Replace the link: the old one stops working; prints the new one
+        #[arg(long, conflicts_with = "delete")]
+        replace: bool,
+        /// Delete the link; prints "deleted" (or "no public link to delete")
+        #[arg(long)]
+        delete: bool,
+    },
     /// Export a vCard 3.0 card carrying the idfon contact ticket
     Export {
         /// Export the saved peer REF's card instead of this identity's own
@@ -1225,6 +1240,9 @@ fn run(cli: Cli) -> io::Result<()> {
             cmd_contact_export(socket, identity, peer.as_deref(), direct, out.as_deref(), json)
         }
         Command::Contact(ContactCmd::Import { file }) => cmd_contact_import(socket, identity, file.as_deref(), json),
+        Command::Contact(ContactCmd::Link { replace, delete }) => {
+            cmd_contact_link(socket, identity, replace, delete, json)
+        }
         Command::Put(args) => cmd_put(
             socket,
             args.path.or(args.file).as_ref(),
@@ -1502,15 +1520,21 @@ fn run(cli: Cli) -> io::Result<()> {
             mcp_ticket,
         }) => {
             // One `add` for every way a contact travels: a .vcf card, an
-            // idfon://add link, an MCP contact ticket, or explicit fields.
-            let input = peer_ref.as_deref().unwrap_or_default();
+            // add link (idfon://add, or a short link that stands for one), an
+            // MCP contact ticket, or explicit fields.
+            let resolved;
+            let mut input = peer_ref.as_deref().unwrap_or_default();
+            if is_short_link(input) {
+                resolved = resolve_short_link(socket, input)?;
+                input = &resolved;
+            }
             let is_card = input == "-"
                 || input.to_ascii_lowercase().ends_with(".vcf")
                 || std::fs::read_to_string(input).is_ok_and(|text| text.contains("BEGIN:VCARD"));
             if is_card {
                 return cmd_contact_import(socket, identity, Some(input), json);
             }
-            let params = if input.starts_with("idfon://add/") {
+            let params = if is_add_link(input) {
                 let ticket = idfon_protocol::vcf::contact_ticket_from_link(input).map_err(io::Error::other)?;
                 rpc::PeerAdd {
                     name: name.or_else(|| ticket.label.clone()),
@@ -2166,17 +2190,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 Some(text) => serde_json::from_str(text)
                     .map_err(|error| io::Error::other(format!("params must be JSON: {error}")))?,
             };
-            let mut request = Request {
-                version: idfon_protocol::PROTOCOL_VERSION,
-                id: "cli-rpc".into(),
-                method,
-                params,
-            };
-            if let (Some(identity), Some(object)) = (identity, request.params.as_object_mut()) {
-                object.entry("identity").or_insert(Value::String(identity.into()));
-            }
-            let mut client = connect_or_start_daemon(socket)?;
-            let response = read_json(&mut client, &encode_json(&request).map_err(io::Error::other)?)?;
+            let response = call_raw(socket, &method, params, identity)?;
             if json || !response.ok {
                 return finish(response, json);
             }
@@ -2251,6 +2265,66 @@ fn cmd_contact_import(socket: &str, identity: Option<&str>, file: Option<&str>, 
         return print_result(json!({"peer": added[0], "peers": added}));
     }
     Ok(())
+}
+
+/// `contact.link` params: refresh (or `replace`) the identity's own card
+/// link, or `delete` it.
+fn contact_link_params(replace: bool, delete: bool) -> Value {
+    match (replace, delete) {
+        (_, true) => json!({"delete": true}),
+        (true, false) => json!({"reset": true}),
+        (false, false) => json!({}),
+    }
+}
+
+/// Publishes or refreshes this identity's short public link (`contact.link`)
+/// and prints it; `delete` deletes it. `--json` prints the daemon's
+/// envelope: `{url, slug, expires}` (expires: Unix seconds), or `{deleted}`.
+fn cmd_contact_link(socket: &str, identity: Option<&str>, replace: bool, delete: bool, json: bool) -> io::Result<()> {
+    let response = call_raw(socket, "contact.link", contact_link_params(replace, delete), identity)?;
+    if json || !response.ok {
+        return finish(response, json);
+    }
+    let result = ux::ok_result(response)?;
+    if delete {
+        let deleted = result["deleted"].as_bool().unwrap_or(false);
+        println!("{}", if deleted { "deleted" } else { "no public link to delete" });
+        return Ok(());
+    }
+    let url = result["url"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("contact.link returned no url"))?;
+    println!("{url}");
+    Ok(())
+}
+
+/// An add link: `idfon://add/…` or its universal form
+/// `https://idfon.net/go/add/…`.
+fn is_add_link(input: &str) -> bool {
+    let input = input.trim();
+    input.starts_with("idfon://add/") || input.starts_with("https://idfon.net/go/add/")
+}
+
+/// A short public link: `https://idfon.net/c/<slug>`, or `/c/<slug>` on
+/// another host (the configured edge, in tests). The daemon's
+/// `contact.resolve` checks the origin and the slug before it fetches.
+fn is_short_link(input: &str) -> bool {
+    let input = input.trim().to_ascii_lowercase();
+    let Some(rest) = input.strip_prefix("https://").or_else(|| input.strip_prefix("http://")) else {
+        return false;
+    };
+    rest.split_once('/')
+        .is_some_and(|(host, path)| !host.is_empty() && path.len() > "c/".len() && path.starts_with("c/"))
+}
+
+/// The add link (`idfon://add/…`) a short link stands for
+/// (`contact.resolve`).
+fn resolve_short_link(socket: &str, url: &str) -> io::Result<String> {
+    let result = ux::ok_result(call_raw(socket, "contact.resolve", json!({"url": url.trim()}), None)?)?;
+    result["link"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| io::Error::other("contact.resolve returned no link"))
 }
 
 /// After a config change: who still wins over the file, and when it applies.
@@ -2624,6 +2698,23 @@ fn call<M: Method>(socket: &str, method: &M, identity: Option<&str>, stdin_json:
     read_json(&mut client, &encode_json(&request).map_err(io::Error::other)?)
 }
 
+/// One RPC round trip with raw JSON params, for methods `rpc` has no typed
+/// params for (`idfon rpc`, `contact.link`, `contact.resolve`); `--identity`
+/// applies as for [`call`].
+fn call_raw(socket: &str, method: &str, mut params: Value, identity: Option<&str>) -> io::Result<Response> {
+    if let (Some(identity), Some(object)) = (identity, params.as_object_mut()) {
+        object.entry("identity").or_insert(Value::String(identity.into()));
+    }
+    let request = Request {
+        version: idfon_protocol::PROTOCOL_VERSION,
+        id: "cli-1".into(),
+        method: method.to_owned(),
+        params,
+    };
+    let mut client = connect_or_start_daemon(socket)?;
+    read_json(&mut client, &encode_json(&request).map_err(io::Error::other)?)
+}
+
 /// What to do next after a daemon error, for people and agents: one line
 /// naming the command that helps, or `None` when the message says enough.
 fn hint_for(method: &str, code: &ErrorCode, message: &str) -> Option<String> {
@@ -2648,6 +2739,9 @@ fn hint_for(method: &str, code: &ErrorCode, message: &str) -> Option<String> {
             "that contact is you; to ask yourself (`idfon ask`), add the idfon app on your phone \
              as a contact and ask it"
                 .into()
+        }
+        ErrorCode::InvalidRequest if message.starts_with("no edge configured") => {
+            "`idfon config set edge.url https://idfon.net`, then `idfon shutdown` so the daemon reads it".into()
         }
         ErrorCode::AmbiguousPeer => "more than one contact matches; use the id from `idfon peer list`".into(),
         ErrorCode::PeerOffline => "the contact isn't reachable right now; `idfon peer status PEER` shows their \
@@ -3960,6 +4054,87 @@ mod tests {
             .get_ref()
             .and_then(|inner| inner.downcast_ref::<Failure>())
             .is_some());
+    }
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("idfon").chain(args.iter().copied()))
+    }
+
+    /// The `contact link` flags, the params each sends, and the global
+    /// `--identity` on either side of the command.
+    #[test]
+    fn contact_link_parses_its_flags() {
+        let link = |args: &[&str]| match parse(args).map(|cli| (cli.identity, cli.command)) {
+            Ok((identity, Command::Contact(ContactCmd::Link { replace, delete }))) => (identity, replace, delete),
+            Ok(_) => panic!("{args:?} is not contact link"),
+            Err(error) => panic!("{args:?}: {error}"),
+        };
+        assert_eq!(link(&["contact", "link"]), (None, false, false));
+        assert_eq!(link(&["contact", "link", "--replace"]), (None, true, false));
+        assert_eq!(link(&["contact", "link", "--delete"]), (None, false, true));
+        assert_eq!(
+            link(&["--identity", "work", "contact", "link"]),
+            (Some("work".into()), false, false)
+        );
+        assert_eq!(
+            link(&["contact", "link", "--replace", "--identity", "work"]),
+            (Some("work".into()), true, false)
+        );
+        let error = parse(&["contact", "link", "--replace", "--delete"])
+            .err()
+            .expect("--replace with --delete");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+
+        assert_eq!(contact_link_params(false, false), json!({}));
+        assert_eq!(contact_link_params(true, false), json!({"reset": true}));
+        assert_eq!(contact_link_params(false, true), json!({"delete": true}));
+    }
+
+    #[test]
+    fn short_links_are_told_from_add_links_and_refs() {
+        for short in [
+            "https://idfon.net/c/k3x9q2mpz7",
+            " https://IDFON.net/c/K3X9Q2MPZ7/ ",
+            "https://idfon.net/c/k3x9q2mpz7?s=20",
+            "http://127.0.0.1:8080/c/k3x9q2mpz7",
+        ] {
+            assert!(is_short_link(short), "{short}");
+            assert!(!is_add_link(short), "{short}");
+        }
+        for other in [
+            "https://idfon.net/go/add/eyJ2IjoxfQ",
+            "idfon://add/eyJ2IjoxfQ",
+            "https://idfon.net/c/",
+            "https://idfon.net/k3x9q2mpz7",
+            "https:///c/k3x9q2mpz7",
+            "ftp://idfon.net/c/k3x9q2mpz7",
+            "k3x9q2mpz7",
+            "carol.vcf",
+            "",
+        ] {
+            assert!(!is_short_link(other), "{other}");
+        }
+        assert!(is_add_link("idfon://add/eyJ2IjoxfQ"));
+        assert!(is_add_link("https://idfon.net/go/add/eyJ2IjoxfQ"));
+        assert!(!is_add_link("https://example.com/go/add/eyJ2IjoxfQ"));
+    }
+
+    /// `peer add` takes a short link (it says so in its help).
+    #[test]
+    fn peer_add_takes_a_short_link() {
+        match parse(&["peer", "add", "https://idfon.net/c/k3x9q2mpz7"]).map(|cli| cli.command) {
+            Ok(Command::Peer(PeerCmd::Add { peer_ref, .. })) => {
+                assert_eq!(peer_ref.as_deref(), Some("https://idfon.net/c/k3x9q2mpz7"))
+            }
+            _ => panic!("not peer add"),
+        }
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("peer")
+            .and_then(|peer| peer.find_subcommand_mut("add"))
+            .map(|add| add.render_help().to_string())
+            .unwrap();
+        assert!(help.contains("https://idfon.net/c/"), "{help}");
     }
 
     #[test]
