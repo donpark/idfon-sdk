@@ -3755,9 +3755,19 @@ fn cmd_send_data(
     let ticket = result_str(&response, "blob_ticket");
     let size = result_usize(&response, "size_bytes");
     let text = format!("IDFON-DATA/1\nticket={ticket}\nsize={size}");
-    // The ticket is content-addressed, so this key is stable across retries
-    // with the same content and unique across different content.
-    let idempotency_key = format!("idfon-data-{ticket}");
+    // Keyed by the content: stable across retries, unique across contents.
+    // Not by the ticket, which carries every address of this endpoint and
+    // can pass the 512 bytes a receiver takes in a key (idfon-core
+    // `MAX_MESSAGE_FIELD_BYTES`): the message was then refused.
+    let content_hash = result_str(&response, "content_hash");
+    let idempotency_key = format!(
+        "idfon-data-{}",
+        if content_hash.is_empty() {
+            &ticket
+        } else {
+            &content_hash
+        }
+    );
     let params = rpc::MessageSend {
         peer: peer.to_owned(),
         text: Some(text),

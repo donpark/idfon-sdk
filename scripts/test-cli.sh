@@ -95,7 +95,8 @@ ok "skill prints the guide" sh -c "\"$NUF\" skill | grep -q 'When things fail'"
 # --- identity: one you (docs/identity.md in idfon-core) -----------------------
 ORIG_ID=$(echo "$S" | jq -r '.result.identity.name')
 ok "identity list" Q "$A" identity list --json
-Q "$A" identity list --json | jq -e '.result.identities | length == 1' >/dev/null
+# Every store also holds the anonymous identity (since 2026-12-09).
+Q "$A" identity list --json | jq -e '.result.identities | map(select(.id != "anonymous")) | length == 1' >/dev/null
 echo "PASS: one identity"
 ok "identity rename" Q "$A" identity rename "Ann Example" --json
 Q "$A" status --json | jq -e '.result.identity.name == "Ann Example"' >/dev/null
