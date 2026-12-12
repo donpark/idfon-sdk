@@ -12,9 +12,9 @@ ed25519-dalek = "3"
 idfon-core = { path = "../../../idfon-core/crates/idfon-core" }
 idfon-protocol = { path = "../../../idfon-core/crates/idfon-protocol" }
 iroh = "1"
-iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "82f7e87fccdd568c6238a6fcea71214feb0de9eb", default-features = false, features = ["crypto-aws-lc-rs", "media"] }
-moq-audio = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39", default-features = false }
-moq-net = { git = "https://github.com/moq-dev/moq", rev = "f0aaaac39" }
+iroh-live = { git = "https://github.com/n0-computer/iroh-live", rev = "9d113e73566fb007b76c8c70ddd6effc8d56a6a0", default-features = false, features = ["crypto-aws-lc-rs", "media", "openh264"] }
+moq-audio = { version = "0.22", default-features = false }
+moq-net = "0.22"
 n0-future = "0.3.2"
 n0-watcher = "1.0.1"
 rand = "0.10"
@@ -23,5 +23,5 @@ tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "io-util
 futures-util = "0.3"
 
 [dev-dependencies]
-noq-proto = { version = "1.6", default-features = false }
+noq-proto = { version = "1.7", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

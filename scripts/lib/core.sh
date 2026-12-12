@@ -57,7 +57,7 @@ idfon_require_relay() {
 # wins over .env's. The relay exits with the calling script.
 idfon_local_relay() {
   if ! command -v iroh-relay >/dev/null 2>&1; then
-    echo "error: iroh-relay not found (cargo install iroh-relay --version 1.6.0 --features server)" >&2
+    echo "error: iroh-relay not found (cargo install iroh-relay --version 1.7.0 --features server)" >&2
     exit 1
   fi
   local_relay_dir=$(mktemp -d "${TMPDIR:-/tmp}/idfon-relay.XXXXXX")
