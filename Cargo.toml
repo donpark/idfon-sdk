@@ -45,10 +45,10 @@ strip = "symbols"
 #   handover's new interfaces 100 ms into the burst of network messages.
 # Same revs as idfon-core's [patch]: this workspace builds its crates by path.
 [patch.crates-io]
-iroh = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
-iroh-base = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
-iroh-dns = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
-iroh-relay = { git = "https://github.com/donpark/iroh", rev = "6729353b08861b2506d825f5a5c59f7fa7f73045" }
+iroh = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
+iroh-base = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
+iroh-dns = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
+iroh-relay = { git = "https://github.com/donpark/iroh", rev = "15412467f5023c80a00b870a7b3847df693877e6" }
 noq = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
 noq-proto = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
 noq-udp = { git = "https://github.com/donpark/noq", rev = "cfc8a8e9777770e8266b7573b1179786be744d4a" }
