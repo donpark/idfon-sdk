@@ -2,7 +2,7 @@
 # Build everything the daemons and agents need, in dependency order — or
 # clean it. Extra args (e.g. `pnpm build all`) are accepted and ignored.
 #
-#   pnpm build   # voice stack -> daemon/CLI -> Eve bundles
+#   pnpm build   # voice stack -> daemon/CLI -> Eve bundles -> cargo-gc
 #   pnpm clean   # every package's clean + agent build outputs
 #
 # Run this before `pnpm agent restart all`: the serve scripts rebuild on any
@@ -31,3 +31,9 @@ sh scripts/build-cli.sh
 
 # 3. Eve agent bundles (extension first, then agents/*).
 bash scripts/eve.sh build
+
+# 4. Delete the cargo units no current build uses from the shared target dir
+#    (idfon-core scripts/cargo-gc.py; a failure doesn't fail the build).
+python3 "${IDFON_CORE:-../idfon-core}/scripts/cargo-gc.py" \
+  --target-dir "${CARGO_TARGET_DIR:-$root/../idfon-core/target}" ||
+  echo "cargo-gc failed; the build succeeded" >&2
