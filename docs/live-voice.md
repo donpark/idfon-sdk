@@ -106,8 +106,11 @@ an AI session's. Each item below broke it once (2026-11-26):
   (`provider/model`) need `AI_GATEWAY_API_KEY`. An AI session's shell exports
   no keys, so if the file lacks one, ask the owner; don't search shell
   profiles or secrets files.
-- **The relay comes from `.env` too.** `IDFON_RELAY_URLS=https://relay.idfon.net:8443`
-  (idfon's relay). idfon-core has no default relay and never uses n0's, so a
+- **The relays come from `.env` too.**
+  `IDFON_RELAY_URLS=https://relay.idfon.net:8443,https://icn.relay.idfon.net,https://ewr.relay.idfon.net`
+  (idfon's relays; list them all: an agent reaches a phone only through
+  relays it lists, and phones home on the closest). idfon-core has no default
+  relay and never uses n0's, so a
   start without it stops at once (`no relay configured`); the e2e scripts run
   their own relay on loopback instead (`idfon_local_relay` in
   `scripts/lib/core.sh`).

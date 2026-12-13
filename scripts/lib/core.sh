@@ -42,11 +42,14 @@ core_cargo() { (cd "$core" && cargo "$@"); }
 
 # Relay selection has no default (idfon-core docs/relay-config.md): a process
 # that binds an endpoint with no relay set fails, and n0's public relays are
-# never used. Agents and servers use idfon's relay, from IDFON_RELAY_URLS in
-# "$root/.env" (see .env.example); tests run a relay on loopback.
+# never used. Agents and servers use idfon's relays, from IDFON_RELAY_URLS in
+# "$root/.env"; tests run a relay on loopback. List every idfon relay: an
+# endpoint reaches a peer only through relays it lists itself, and phones home
+# on the one closest to them (idfon-core docs/relay-config.md, "Several
+# relays").
 idfon_require_relay() {
   if [ -z "${IDFON_RELAY_URLS:-}" ]; then
-    echo "error: no relay configured: set IDFON_RELAY_URLS in $root/.env (idfon's relay: https://relay.idfon.net:8443)" >&2
+    echo "error: no relay configured: set IDFON_RELAY_URLS in $root/.env (idfon's relays: https://relay.idfon.net:8443,https://icn.relay.idfon.net,https://ewr.relay.idfon.net)" >&2
     exit 1
   fi
   export IDFON_RELAY_URLS
