@@ -34,7 +34,8 @@ strip = "symbols"
 #   not kodecs-opus), opt-in gap recovery, Opus FEC knob, the VideoToolbox decoder's
 #   session reopened after iOS drops it.
 # - iroh-live: donpark/iroh-live branch idfon-f17a5d5, on n0-computer main f17a5d5
-#   (moq-lite-07 only between iroh peers). Publisher-ordered audio renditions,
+#   (dials moq-lite-07 only; accepts moq-lite-06 too, for builds before 0.20).
+#   Publisher-ordered audio renditions,
 #   player rendition choice, live bitrate retune, StreamPaths (stream affinity).
 # - iroh + noq: donpark/iroh branch idfon-1.7-21eba9a on iroh v1.7.0 and donpark/noq
 #   branch idfon-1.7-192aa48 on noq v1.7.0. Nat traversal gate
@@ -66,13 +67,13 @@ moq-net = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd797
 moq-video = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
-iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
-moq-transport-noq = { git = "https://github.com/donpark/iroh-live", rev = "1a3e390a146a94bcfb118732d5d800e0e7a073b9" }
+iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+iroh-live-node = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-ext-access = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-ext-adaptive = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-ext-json = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-ext-player = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-ext-publisher = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-ext-sources = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-transport-iroh = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
+moq-transport-noq = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
