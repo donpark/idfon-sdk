@@ -37,7 +37,7 @@ use idfon_client::{Client, ClientError};
 use idfon_protocol::{
     encode_json,
     rpc::{self, Method},
-    vcf::vcard_contact_tickets,
+    vcf::vcard_add_links,
     ApiError, DeliveryMode, DeliveryPolicy, ErrorCode, Request, Response, ResponseBody,
 };
 use serde_json::{json, Value};
@@ -476,19 +476,12 @@ enum PeerCmd {
 
 #[derive(Subcommand)]
 enum ContactCmd {
-    /// Print your card's public link (https://idfon.net/c/…), creating or refreshing it
+    /// Print a new invite to your card for one person (https://idfon.net/c/…)
     ///
-    /// Anyone who opens it sees your name and can send you a message request. It stays the same
-    /// until --replace or --delete, and lapses 90 days after its last refresh. The daemon needs
-    /// an edge (`edge.url`).
-    Link {
-        /// Replace the link: the old one stops working; prints the new one
-        #[arg(long, conflicts_with = "delete")]
-        replace: bool,
-        /// Delete the link; prints "deleted" (or "no public link to delete")
-        #[arg(long)]
-        delete: bool,
-    },
+    /// Send it to one person. It works once, for 7 days: whoever adds you from it is added to
+    /// your contacts when their first message arrives. Each run makes a new one. The daemon
+    /// needs an edge (`edge.url`).
+    Invite,
     /// Export a vCard 3.0 card carrying the idfon contact ticket
     Export {
         /// Export the saved peer REF's card instead of this identity's own
@@ -1240,9 +1233,7 @@ fn run(cli: Cli) -> io::Result<()> {
             cmd_contact_export(socket, identity, peer.as_deref(), direct, out.as_deref(), json)
         }
         Command::Contact(ContactCmd::Import { file }) => cmd_contact_import(socket, identity, file.as_deref(), json),
-        Command::Contact(ContactCmd::Link { replace, delete }) => {
-            cmd_contact_link(socket, identity, replace, delete, json)
-        }
+        Command::Contact(ContactCmd::Invite) => cmd_contact_invite(socket, identity, json),
         Command::Put(args) => cmd_put(
             socket,
             args.path.or(args.file).as_ref(),
@@ -1535,10 +1526,13 @@ fn run(cli: Cli) -> io::Result<()> {
                 return cmd_contact_import(socket, identity, Some(input), json);
             }
             let params = if is_add_link(input) {
-                let ticket = idfon_protocol::vcf::contact_ticket_from_link(input).map_err(io::Error::other)?;
+                let link = idfon_protocol::vcf::add_link_from_str(input).map_err(io::Error::other)?;
                 rpc::PeerAdd {
-                    name: name.or_else(|| ticket.label.clone()),
-                    contact_ticket: Some(ticket),
+                    name: name.or_else(|| link.contact.label.clone()),
+                    contact_ticket: Some(link.contact),
+                    // An invite or QR code's token: they add you back once
+                    // the greeting below reaches them.
+                    swap: link.swap,
                     ..Default::default()
                 }
             } else if input.trim_start().starts_with('{') && mcp_ticket.is_none() {
@@ -1558,9 +1552,14 @@ fn run(cli: Cli) -> io::Result<()> {
                     call_mode,
                     mcp_ticket,
                     contact_ticket: None,
+                    swap: None,
                 }
             };
-            print_added(call(socket, &params, identity, cli.stdin_json)?, json)
+            let response = call(socket, &params, identity, cli.stdin_json)?;
+            if response.ok {
+                greet_if_swapped(socket, identity, &response)?;
+            }
+            print_added(response, json)
         }
         Command::Peer(PeerCmd::Update {
             peer_ref,
@@ -2214,6 +2213,7 @@ fn cmd_contact_export(
     let method = rpc::ContactExport {
         peer: peer_ref.map(str::to_owned),
         direct,
+        swap: false,
     };
     let result = ux::ok_result(call(socket, &method, identity, false)?)?;
     let vcard = result["vcard"]
@@ -2245,14 +2245,19 @@ fn cmd_contact_import(socket: &str, identity: Option<&str>, file: Option<&str>, 
     // One envelope for the whole file under --json: `peer` is the first
     // contact added (as for a single `peer add`), `peers` all of them.
     let mut added = Vec::new();
-    for ticket in vcard_contact_tickets(&text).map_err(io::Error::other)? {
-        let name = ticket.label.clone();
+    for link in vcard_add_links(&text).map_err(io::Error::other)? {
+        let name = link.contact.label.clone();
         let params = rpc::PeerAdd {
-            contact_ticket: Some(ticket),
+            contact_ticket: Some(link.contact),
             name,
+            swap: link.swap,
             ..Default::default()
         };
-        let result = ux::ok_result(call(socket, &params, identity, false)?)?;
+        let response = call(socket, &params, identity, false)?;
+        if response.ok {
+            greet_if_swapped(socket, identity, &response)?;
+        }
+        let result = ux::ok_result(response)?;
         if !json {
             println!("added {}", result["peer"]["name"].as_str().unwrap_or("contact"));
         }
@@ -2267,35 +2272,77 @@ fn cmd_contact_import(socket: &str, identity: Option<&str>, file: Option<&str>, 
     Ok(())
 }
 
-/// `contact.link` params: refresh (or `replace`) the identity's own card
-/// link, or `delete` it.
-fn contact_link_params(replace: bool, delete: bool) -> Value {
-    match (replace, delete) {
-        (_, true) => json!({"delete": true}),
-        (true, false) => json!({"reset": true}),
-        (false, false) => json!({}),
-    }
-}
-
-/// Publishes or refreshes this identity's short public link (`contact.link`)
-/// and prints it; `delete` deletes it. `--json` prints the daemon's
-/// envelope: `{url, slug, expires}` (expires: Unix seconds), or `{deleted}`.
-fn cmd_contact_link(socket: &str, identity: Option<&str>, replace: bool, delete: bool, json: bool) -> io::Result<()> {
-    let response = call_raw(socket, "contact.link", contact_link_params(replace, delete), identity)?;
+/// Prints a new invite to this identity's card for one person
+/// (`contact.link {invite}`; idfon-core docs/protocol.md "Swap tokens").
+/// `--json` prints the daemon's envelope: `{url, slug, expires}` (expires:
+/// Unix seconds).
+fn cmd_contact_invite(socket: &str, identity: Option<&str>, json: bool) -> io::Result<()> {
+    let response = call_raw(socket, "contact.link", json!({"invite": true}), identity)?;
     if json || !response.ok {
         return finish(response, json);
     }
     let result = ux::ok_result(response)?;
-    if delete {
-        let deleted = result["deleted"].as_bool().unwrap_or(false);
-        println!("{}", if deleted { "deleted" } else { "no public link to delete" });
-        return Ok(());
-    }
     let url = result["url"]
         .as_str()
         .ok_or_else(|| io::Error::other("contact.link returned no url"))?;
     println!("{url}");
     Ok(())
+}
+
+/// After `peer.add` kept an invite or QR code's swap token (`swap: true`):
+/// chat both ways with them (what their daemon grants you when the token
+/// checks out, and what the apps grant on every add), then the first
+/// message, which carries the token (the daemon attaches it) and your name,
+/// so their daemon adds you back. An outbox item: it waits for them to come
+/// online.
+fn greet_if_swapped(socket: &str, identity: Option<&str>, response: &Response) -> io::Result<()> {
+    let ResponseBody::Success { result, .. } = &response.body else {
+        return Ok(());
+    };
+    if result["swap"].as_bool() != Some(true) {
+        return Ok(());
+    }
+    let Some(peer) = result["peer"]["id"].as_str() else {
+        return Ok(());
+    };
+    for capability in ["message.send", "message.receive"] {
+        let grant = rpc::AccessGrant {
+            peer: peer.to_owned(),
+            capability: capability.to_owned(),
+        };
+        ux::ok_result(call_plain(socket, &grant, identity)?)?;
+    }
+    let name = call_plain(socket, &rpc::DaemonStatus {}, identity)
+        .ok()
+        .and_then(|status| ux::ok_result(status).ok())
+        .and_then(|status| status["identity"]["name"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    let sent = call_plain(socket, &greeting(peer, &name), identity)?;
+    if !sent.ok {
+        return Err(request_error(&sent));
+    }
+    Ok(())
+}
+
+/// The greeting `greet_if_swapped` sends, as the apps word it.
+fn greeting(peer: &str, name: &str) -> rpc::MessageSend {
+    let name = name.trim();
+    let text = if name.is_empty() {
+        "Hi! I just added you.".to_owned()
+    } else {
+        format!("Hi, it's {name}. I just added you.")
+    };
+    rpc::MessageSend {
+        peer: peer.to_owned(),
+        text: Some(idfon_protocol::from::attach(name, &text)),
+        idempotency_key: format!("greet-{peer}-{}", std::process::id()),
+        conversation: None,
+        context: None,
+        capability_ticket: None,
+        retries: None,
+        delivery: None,
+        durable: true,
+    }
 }
 
 /// An add link: `idfon://add/…` or its universal form
@@ -4071,34 +4118,39 @@ mod tests {
         Cli::try_parse_from(std::iter::once("idfon").chain(args.iter().copied()))
     }
 
-    /// The `contact link` flags, the params each sends, and the global
-    /// `--identity` on either side of the command.
+    /// `contact invite`, with the global `--identity` on either side; the
+    /// public link it replaced is gone.
     #[test]
-    fn contact_link_parses_its_flags() {
-        let link = |args: &[&str]| match parse(args).map(|cli| (cli.identity, cli.command)) {
-            Ok((identity, Command::Contact(ContactCmd::Link { replace, delete }))) => (identity, replace, delete),
-            Ok(_) => panic!("{args:?} is not contact link"),
+    fn contact_invite_parses() {
+        let invite = |args: &[&str]| match parse(args).map(|cli| (cli.identity, cli.command)) {
+            Ok((identity, Command::Contact(ContactCmd::Invite))) => identity,
+            Ok(_) => panic!("{args:?} is not contact invite"),
             Err(error) => panic!("{args:?}: {error}"),
         };
-        assert_eq!(link(&["contact", "link"]), (None, false, false));
-        assert_eq!(link(&["contact", "link", "--replace"]), (None, true, false));
-        assert_eq!(link(&["contact", "link", "--delete"]), (None, false, true));
+        assert_eq!(invite(&["contact", "invite"]), None);
         assert_eq!(
-            link(&["--identity", "work", "contact", "link"]),
-            (Some("work".into()), false, false)
+            invite(&["--identity", "work", "contact", "invite"]),
+            Some("work".into())
         );
         assert_eq!(
-            link(&["contact", "link", "--replace", "--identity", "work"]),
-            (Some("work".into()), true, false)
+            invite(&["contact", "invite", "--identity", "work"]),
+            Some("work".into())
         );
-        let error = parse(&["contact", "link", "--replace", "--delete"])
-            .err()
-            .expect("--replace with --delete");
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(parse(&["contact", "link"]).is_err(), "Public Link is parked");
+    }
 
-        assert_eq!(contact_link_params(false, false), json!({}));
-        assert_eq!(contact_link_params(true, false), json!({"reset": true}));
-        assert_eq!(contact_link_params(false, true), json!({"delete": true}));
+    /// The greeting after an add that kept a swap token: the apps' words,
+    /// your name as `IDFON-FROM/1`, and an outbox item.
+    #[test]
+    fn the_greeting_says_who_you_are_and_waits_for_them() {
+        let named = greeting("peer-1", " Maya ");
+        assert_eq!(named.peer, "peer-1");
+        assert_eq!(
+            named.text.as_deref(),
+            Some("Hi, it's Maya. I just added you.\nIDFON-FROM/1\nname=TWF5YQ==")
+        );
+        assert!(named.durable);
+        assert_eq!(greeting("peer-1", "").text.as_deref(), Some("Hi! I just added you."));
     }
 
     #[test]
