@@ -48,20 +48,20 @@ identity_field() {
   "$NUF" --socket "$(sock "$1")" status --json | jq -r ".result.identity.$2"
 }
 
-A_PID=$(identity_field a public_key); A_EID=$(identity_field a endpoint_id); A_ADDR=$($NUF --socket "$(sock a)" status --json | jq -r '.result.ticket | implode')
-B_PID=$(identity_field b public_key); B_EID=$(identity_field b endpoint_id); B_ADDR=$($NUF --socket "$(sock b)" status --json | jq -r '.result.ticket | implode')
-C_PID=$(identity_field c public_key); C_EID=$(identity_field c endpoint_id); C_ADDR=$($NUF --socket "$(sock c)" status --json | jq -r '.result.ticket | implode')
+A_PID=$(identity_field a public_key); A_EID=$(identity_field a endpoint_id); A_SET=$(identity_field a device_set); A_ADDR=$($NUF --socket "$(sock a)" status --json | jq -r '.result.ticket | implode')
+B_PID=$(identity_field b public_key); B_EID=$(identity_field b endpoint_id); B_SET=$(identity_field b device_set); B_ADDR=$($NUF --socket "$(sock b)" status --json | jq -r '.result.ticket | implode')
+C_PID=$(identity_field c public_key); C_EID=$(identity_field c endpoint_id); C_SET=$(identity_field c device_set); C_ADDR=$($NUF --socket "$(sock c)" status --json | jq -r '.result.ticket | implode')
 
 # Add the other two peers on every daemon and grant both directions. This is the
 # ordinary peer path — nothing here is room-specific.
-for entry in "a $B_PID $B_EID $B_ADDR" "a $C_PID $C_EID $C_ADDR" \
-             "b $A_PID $A_EID $A_ADDR" "b $C_PID $C_EID $C_ADDR" \
-             "c $A_PID $A_EID $A_ADDR" "c $B_PID $B_EID $B_ADDR"; do
+for entry in "a $B_PID $B_EID $B_ADDR $B_SET" "a $C_PID $C_EID $C_ADDR $C_SET" \
+             "b $A_PID $A_EID $A_ADDR $A_SET" "b $C_PID $C_EID $C_ADDR $C_SET" \
+             "c $A_PID $A_EID $A_ADDR $A_SET" "c $B_PID $B_EID $B_ADDR $B_SET"; do
   # shellcheck disable=SC2086
   set -- $entry
-  self=$1; peer=$2; endpoint=$3; address=$4
+  self=$1; peer=$2; endpoint=$3; address=$4; devices=$5
   "$NUF" --socket "$(sock "$self")" peer add "$peer" --name "$peer" \
-    --endpoint-id "$endpoint" --endpoint-addr "$address" --json >/dev/null
+    --endpoint-id "$endpoint" --endpoint-addr "$address" --device-set "$devices" --json >/dev/null
   for capability in message.send message.receive; do
     "$NUF" --socket "$(sock "$self")" access allow --subject "$peer" \
       --capability "$capability" --json >/dev/null

@@ -348,7 +348,14 @@ pub enum IpcFrame {
     /// Holder → bridge: one caller PCM frame for the live audio stream
     /// (s16le base64). The bridge fans it out to SSE subscribers.
     #[serde(rename = "audio.frame")]
-    AudioFrameOut { peer_id: String, pcm_base64: String },
+    AudioFrameOut {
+        peer_id: String,
+        /// The caller's endpoint, where sends to them go: a phone's endpoint
+        /// is not its account id (idfon-core docs/multi-device.md §5).
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        endpoint_id: String,
+        pcm_base64: String,
+    },
     /// Holder → bridge: the voice pipeline this holder runs, sent once at
     /// startup so the agent can answer which model/STT/TTS it is using. The
     /// bridge caches it and serves `/voice/info` to the Eve extension.

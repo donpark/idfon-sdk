@@ -62,19 +62,24 @@ mac_ticket_endpoint=$(printf '%s' "$mac_ticket" | jq -r '.endpoint_id // .id // 
 
 add_mac() {
   local name=$1 ticket=$2
-  local account endpoint addr
+  local account endpoint addr devices
   account=$(printf '%s' "$ticket" | jq -r '.account_id // .endpoint_id // .id')
   endpoint=$(printf '%s' "$ticket" | jq -r '.endpoint_id // .id')
+  # An app's endpoint is one its account key signed: the card carries the
+  # signed device set (an Eve holder's card has none: its endpoint is its key).
+  devices=$(printf '%s' "$ticket" | jq -r '.device_set // empty')
+  local set_args=()
+  [ -n "$devices" ] && set_args=(--device-set "$devices")
   # A contact ticket carries endpoint_addr as a serialized string; a raw
   # endpoint ticket is the address itself. The daemon dials the stored text
   # as EndpointAddr JSON, so it must not end up double-encoded.
   addr=$(printf '%s' "$ticket" | jq -r 'if (.endpoint_addr | type) == "string" then .endpoint_addr else (.endpoint_addr // .) | tojson end')
   $cli --socket "$socket" peer remove "$name" --identity "$mac_id" >/dev/null 2>&1 || true
   if ! $cli --socket "$socket" peer add "$account" --identity "$mac_id" --name "$name" \
-    --endpoint-id "$endpoint" --endpoint-addr "$addr" >/dev/null 2>/tmp/idfon-pair-error; then
+    --endpoint-id "$endpoint" --endpoint-addr "$addr" ${set_args[@]+"${set_args[@]}"} >/dev/null 2>/tmp/idfon-pair-error; then
     if grep -q "peer name already exists" /tmp/idfon-pair-error; then
       $cli --socket "$socket" peer update "$account" --identity "$mac_id" \
-        --name "$name" --endpoint-id "$endpoint" --endpoint-addr "$addr" >/dev/null
+        --name "$name" --endpoint-id "$endpoint" --endpoint-addr "$addr" ${set_args[@]+"${set_args[@]}"} >/dev/null
     else
       cat /tmp/idfon-pair-error >&2
       return 1

@@ -60,6 +60,7 @@ for who in $WHO; do
   status=$("$NUF" --socket "$(sock "$who")" status --json)
   echo "$status" | jq -r .result.identity.public_key >"$work/$who.peer"
   echo "$status" | jq -r .result.identity.endpoint_id >"$work/$who.endpoint"
+  echo "$status" | jq -r .result.identity.device_set >"$work/$who.devices"
   echo "$status" | jq -r '.result.ticket | implode' >"$work/$who.addr"
 done
 
@@ -71,6 +72,7 @@ for self in $WHO; do
     peer=$(cat "$work/$other.peer")
     "$NUF" --socket "$(sock "$self")" peer add "$peer" --name "$other" \
       --endpoint-id "$(cat "$work/$other.endpoint")" \
+      --device-set "$(cat "$work/$other.devices")" \
       --endpoint-addr "$(cat "$work/$other.addr")" --json >/dev/null
     for capability in message.send message.receive; do
       "$NUF" --socket "$(sock "$self")" access allow --subject "$peer" \

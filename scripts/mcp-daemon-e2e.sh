@@ -57,14 +57,16 @@ wait_ready "$A" A
 wait_ready "$B" B
 
 A_EP=$(Q "$A" status --json | jq -r .result.identity.endpoint_id)
+A_SET=$(Q "$A" status --json | jq -r .result.identity.device_set)
 A_PID=$(Q "$A" status --json | jq -r .result.identity.public_key)
 A_ADDR=$(Q "$A" status --json | jq -r '.result.ticket | implode')
 B_EP=$(Q "$B" status --json | jq -r .result.identity.endpoint_id)
+B_SET=$(Q "$B" status --json | jq -r .result.identity.device_set)
 B_PID=$(Q "$B" status --json | jq -r .result.identity.public_key)
 B_ADDR=$(Q "$B" status --json | jq -r '.result.ticket | implode')
 
-Q "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR" --json >/dev/null
-Q "$B" peer add "$A_PID" --name alice --endpoint-id "$A_EP" --endpoint-addr "$A_ADDR" --json >/dev/null
+Q "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --device-set "$B_SET" --endpoint-addr "$B_ADDR" --json >/dev/null
+Q "$B" peer add "$A_PID" --name alice --endpoint-id "$A_EP" --device-set "$A_SET" --endpoint-addr "$A_ADDR" --json >/dev/null
 
 # peer.show surfaces grant state, and mcp.configure persists the relay command.
 if Q "$A" peer show bob --json | jq -e '.ok and .result.mcp_transport_granted == false' >/dev/null; then

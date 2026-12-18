@@ -42,13 +42,15 @@ done
 
 # Peers both ways (A calls B "bob"; B calls A "alice") plus message grants.
 A_EP=$(QA status --json | jq -r .result.identity.endpoint_id)
+A_SET=$(QA status --json | jq -r .result.identity.device_set)
 A_PID=$(QA status --json | jq -r .result.identity.public_key)
 A_ADDR=$(QA status --json | jq -r '.result.ticket | implode')
 B_EP=$(QB status --json | jq -r .result.identity.endpoint_id)
+B_SET=$(QB status --json | jq -r .result.identity.device_set)
 B_PID=$(QB status --json | jq -r .result.identity.public_key)
 B_ADDR=$(QB status --json | jq -r '.result.ticket | implode')
-QA peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR" >/dev/null
-QB peer add "$A_PID" --name alice --endpoint-id "$A_EP" --endpoint-addr "$A_ADDR" >/dev/null
+QA peer add "$B_PID" --name bob --endpoint-id "$B_EP" --device-set "$B_SET" --endpoint-addr "$B_ADDR" >/dev/null
+QB peer add "$A_PID" --name alice --endpoint-id "$A_EP" --device-set "$A_SET" --endpoint-addr "$A_ADDR" >/dev/null
 for cap in message.send message.receive; do
   QA access allow --subject "$B_PID" --capability $cap >/dev/null
   QB access allow --subject "$A_PID" --capability $cap >/dev/null
@@ -117,10 +119,11 @@ for _ in $(seq 1 100); do
 done
 QD() { "$NUF" --socket "$D" "$@"; }
 D_EP=$(QD status --json | jq -r .result.identity.endpoint_id)
+D_SET=$(QD status --json | jq -r .result.identity.device_set)
 D_PID=$(QD status --json | jq -r .result.identity.public_key)
 D_ADDR=$(QD status --json | jq -r '.result.ticket | implode')
-QA peer add "$D_PID" --name dana --endpoint-id "$D_EP" --endpoint-addr "$D_ADDR" >/dev/null
-QD peer add "$A_PID" --name alice --endpoint-id "$A_EP" --endpoint-addr "$A_ADDR" >/dev/null
+QA peer add "$D_PID" --name dana --endpoint-id "$D_EP" --device-set "$D_SET" --endpoint-addr "$D_ADDR" >/dev/null
+QD peer add "$A_PID" --name alice --endpoint-id "$A_EP" --device-set "$A_SET" --endpoint-addr "$A_ADDR" >/dev/null
 for cap in message.send message.receive; do
   QA access allow --subject "$D_PID" --capability $cap >/dev/null
   QD access allow --subject "$A_PID" --capability $cap >/dev/null

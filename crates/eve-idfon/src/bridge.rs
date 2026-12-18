@@ -1914,6 +1914,7 @@ mod tests {
             h.holder_out
                 .send(IpcFrame::AudioFrameOut {
                     peer_id: "peer-a".into(),
+                    endpoint_id: String::new(),
                     pcm_base64: "AAAA".into(),
                 })
                 .await

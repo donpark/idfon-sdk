@@ -106,13 +106,15 @@ fails "identity create refused" Q "$A" rpc identity.create '{"name":"travel"}' -
 
 # --- peer -------------------------------------------------------------------
 A_EP=$(Q "$A" status --json | jq -r .result.identity.endpoint_id)
+A_SET=$(Q "$A" status --json | jq -r .result.identity.device_set)
 A_PID=$(Q "$A" status --json | jq -r .result.identity.public_key)
 A_ADDR=$(Q "$A" status --json | jq -r '.result.ticket | implode')
 B_EP=$(Q "$B" status --json | jq -r .result.identity.endpoint_id)
+B_SET=$(Q "$B" status --json | jq -r .result.identity.device_set)
 B_PID=$(Q "$B" status --json | jq -r .result.identity.public_key)
 B_ADDR=$(Q "$B" status --json | jq -r '.result.ticket | implode')
-ok "peer add" Q "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR" --json
-ok "peer add (reverse)" Q "$B" peer add "$A_PID" --name alice --endpoint-id "$A_EP" --endpoint-addr "$A_ADDR" --json
+ok "peer add" Q "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --device-set "$B_SET" --endpoint-addr "$B_ADDR" --json
+ok "peer add (reverse)" Q "$B" peer add "$A_PID" --name alice --endpoint-id "$A_EP" --device-set "$A_SET" --endpoint-addr "$A_ADDR" --json
 Q "$A" peer list --json | jq -e '.result.peers | map(select(.name == "bob")) | length == 1' >/dev/null
 echo "PASS: peer list"
 S=$(Q "$A" peer show bob --json)
@@ -185,7 +187,9 @@ ok "peer add (id differs from endpoint id)" Q "$A" peer add mcp-like --name mcpi
 S=$(Q "$A" access grant "$M_EP" vendor.by.endpoint --json)
 echo "$S" | jq -e '.result.grants[0].grant.subject == "mcp-like"' >/dev/null
 Q "$A" rpc access.check '{"subject":"mcp-like","capability":"vendor.by.endpoint"}' --json | jq -e '.result.allowed == true' >/dev/null
-Q "$A" rpc access.check '{"subject":"'"$M_EP"'","capability":"vendor.by.endpoint"}' --json | jq -e '.result.allowed == false' >/dev/null
+# The daemon reads a contact's endpoint as the contact (idfon-core
+# docs/protocol.md "Peers"), so the raw check by endpoint finds the grant too.
+Q "$A" rpc access.check '{"subject":"'"$M_EP"'","capability":"vendor.by.endpoint"}' --json | jq -e '.result.allowed == true' >/dev/null
 Q "$A" access check "$M_EP" vendor.by.endpoint --json | jq -e '.result.allowed == true' >/dev/null
 echo "PASS: access grant/check by endpoint id resolve to the peer id"
 S=$(Q "$A" access grant nobody message.send --json || true)
@@ -399,7 +403,9 @@ start_daemon c
 start_daemon d
 C_PID=$(Q "$C" status --json | jq -r .result.identity.public_key)
 D_PID=$(Q "$D" status --json | jq -r .result.identity.public_key)
-ok "peer add (one way)" Q "$C" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR" --json
+D_EP=$(Q "$D" status --json | jq -r .result.identity.endpoint_id)
+D_ADDR=$(Q "$D" status --json | jq -r '.result.ticket | implode')
+ok "peer add (one way)" Q "$C" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --device-set "$B_SET" --endpoint-addr "$B_ADDR" --json
 ok "send without a grant names the next step" sh -c "\"$NUF\" --socket '$C' send bob 'too soon' 2>&1 | grep -q 'access grant'"
 ok "access allow (C->B send)" Q "$C" access allow "$B_PID" message.send --json
 Q "$B" request list --json | jq -e '.result.requests | length == 0' >/dev/null
@@ -443,7 +449,18 @@ echo "PASS: later messages pass directly"
 fails "request accept missing" Q "$B" request accept req_nope --json
 
 # Decline with --block: D's later messages are refused, with no new request.
-ok "peer add (D one way)" Q "$D" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR" --json
+# The card as JSON (what `status` prints as contact_ticket): its device set
+# proves the endpoint, so no other flag is needed.
+B_CARD=$(Q "$B" status --json | jq -c .result.contact_ticket)
+ok "peer add (D one way, card JSON)" Q "$D" peer add "$B_CARD" --name bob --json
+Q "$D" peer show bob --json | jq -e '.result.peer.id == "'"$B_PID"'" and .result.peer.endpoint_id == "'"$B_EP"'" and (.result.peer.device_set | startswith("d1."))' >/dev/null
+echo "PASS: a card's JSON adds the contact at its signed endpoint"
+# A card naming an endpoint its account did not sign is refused.
+FORGED=$(echo "$B_CARD" | jq -c --arg ep "$D_EP" --arg addr "$D_ADDR" '.endpoint_id = $ep | .endpoint_addr = $addr | del(.device_set)')
+S=$(Q "$D" peer add "$FORGED" --name mallory --json || true)
+# (D holds B's signed set by now: "not one of the contact's signed devices".)
+echo "$S" | jq -e '.ok == false and .error.code == "invalid_request" and (.error.message | contains("signed"))' >/dev/null
+echo "PASS: a card naming an endpoint its account did not sign is refused"
 ok "access allow (D->B send)" Q "$D" access allow "$B_PID" message.send --json
 CURSOR=$(Q "$B" events --json | jq -r '.result.events | last | .cursor // empty')
 ok "send (D, unknown to B)" Q "$D" send bob --text "buy now" --json
@@ -491,13 +508,15 @@ pids="$pids $!"
 wait_ready "$F" f
 start_daemon g
 F_EP=$(Q "$F" status --json | jq -r .result.identity.endpoint_id)
+F_SET=$(Q "$F" status --json | jq -r .result.identity.device_set)
 F_PID=$(Q "$F" status --json | jq -r .result.identity.public_key)
 F_ADDR=$(Q "$F" status --json | jq -r '.result.ticket | implode')
 G_EP=$(Q "$G" status --json | jq -r .result.identity.endpoint_id)
+G_SET=$(Q "$G" status --json | jq -r .result.identity.device_set)
 G_PID=$(Q "$G" status --json | jq -r .result.identity.public_key)
 G_ADDR=$(Q "$G" status --json | jq -r '.result.ticket | implode')
-Q "$F" peer add "$G_PID" --name phone --endpoint-id "$G_EP" --endpoint-addr "$G_ADDR" --json >/dev/null
-Q "$G" peer add "$F_PID" --name agent --endpoint-id "$F_EP" --endpoint-addr "$F_ADDR" --json >/dev/null
+Q "$F" peer add "$G_PID" --name phone --endpoint-id "$G_EP" --device-set "$G_SET" --endpoint-addr "$G_ADDR" --json >/dev/null
+Q "$G" peer add "$F_PID" --name agent --endpoint-id "$F_EP" --device-set "$F_SET" --endpoint-addr "$F_ADDR" --json >/dev/null
 Q "$F" access allow "$G_PID" message.send message.receive --json >/dev/null
 Q "$G" access allow "$F_PID" message.send message.receive --json >/dev/null
 # An X-Wing public key, which the daemon checks: ML-KEM-768's 1152 bytes of

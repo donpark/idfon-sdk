@@ -95,13 +95,15 @@ check "audio wav" "$work/audio.wav" "$work/audio.received"
 # peer.add with endpoint info + grants), then send --file/recv.
 ctx() { "$NUF" --socket "$1" status --json; }
 A_EP=$(ctx "$A" | jq -r .result.identity.endpoint_id)
+A_SET=$(ctx "$A" | jq -r .result.identity.device_set)
 A_PID=$(ctx "$A" | jq -r .result.identity.public_key)
 A_ADDR=$(ctx "$A" | jq -r '.result.ticket | implode')
 B_EP=$(ctx "$B" | jq -r .result.identity.endpoint_id)
+B_SET=$(ctx "$B" | jq -r .result.identity.device_set)
 B_PID=$(ctx "$B" | jq -r .result.identity.public_key)
 B_ADDR=$(ctx "$B" | jq -r '.result.ticket | implode')
-"$NUF" --socket "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR"
-"$NUF" --socket "$B" peer add "$A_PID" --name alice --endpoint-id "$A_EP" --endpoint-addr "$A_ADDR"
+"$NUF" --socket "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --device-set "$B_SET" --endpoint-addr "$B_ADDR"
+"$NUF" --socket "$B" peer add "$A_PID" --name alice --endpoint-id "$A_EP" --device-set "$A_SET" --endpoint-addr "$A_ADDR"
 "$NUF" --socket "$A" access grant bob message.send
 "$NUF" --socket "$B" access grant alice message.receive
 head -c 300000 /dev/urandom > "$work/signaled.bin"
