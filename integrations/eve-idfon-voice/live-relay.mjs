@@ -431,7 +431,7 @@ async function sendTranscript(peerId, role, text, isFinal, turnId = `${callId}-t
     method: "POST",
     headers: { "content-type": "application/json", "x-idfon-channel-secret": secret },
     body: JSON.stringify({
-      peer_id: peerId, endpoint_id: peerId, capability_ticket: null,
+      peer_id: peerId, endpoint_id: endpointOf.get(peerId) ?? peerId, capability_ticket: null,
       text: `IDFON-CALL/1\n${body}`, await_reply: false,
     }),
   });
@@ -497,6 +497,9 @@ let speechChain = Promise.resolve();
 let speechGeneration = 0;
 let turnGeneration = 0;
 let currentPeerId = null;
+// The caller's endpoint by account: a phone's endpoint is not its account id
+// (idfon-core docs/multi-device.md §5), and transcripts go to the endpoint.
+const endpointOf = new Map();
 const BC_POOL = ["Yeah.", "Right.", "Got it.", "I see."];
 const GREETING_TEXT = process.env.IDFON_VOICE_GREETING || "Hello! I'm here whenever you're ready.";
 const FILLER_TEXTS = (process.env.IDFON_VOICE_FILLERS ?? "One moment.|Still checking.")
@@ -536,6 +539,7 @@ function speakBackchannel() {
 async function onFrame(frame) {
   const pcm = Buffer.from(frame.pcm_base64, "base64");
   currentPeerId = frame?.peer_id ?? currentPeerId;
+  if (frame?.peer_id && frame?.endpoint_id) endpointOf.set(frame.peer_id, frame.endpoint_id);
   frames += 1;
   if (frames === 1 || frames % 500 === 0) log.info("frames", { count: frames, peer_id: frame?.peer_id });
   // Greet on connect: the live server-cascade plan has no greet turn — the

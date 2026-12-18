@@ -251,6 +251,7 @@ impl TurnBridge {
             .out_tx
             .send(IpcFrame::AudioFrameOut {
                 peer_id: self.peer_id.clone(),
+                endpoint_id: self.endpoint_id.clone(),
                 pcm_base64: BASE64.encode(&bytes),
             })
             .await;

@@ -255,13 +255,17 @@ xcrun devicectl device process launch --device <udid> --terminate-existing \
 first field of the contact JSON). Two rules the pairing flow learned the hard
 way:
 
-- **The peer id must be the holder's endpoint id.** Channel peers need
-  `id == endpoint id` (`doctor` reports MISMATCH otherwise), and grant
-  subjects are matched against `peer.id` — a peer added under a display name
-  breaks the reply path with misleading handshake-timeout errors.
-- **Grant subjects are endpoint ids, not names.** The serve script grants
-  `message.send`/`message.receive` for the holder's endpoint id on the
-  daemon side; the apps grant their own side via the pair flow.
+- **The peer id must be the holder's key.** A holder runs one key for both
+  its account and its endpoint, so its peer needs `id == endpoint id`
+  (`doctor` reports UNSIGNED otherwise: a daemon takes an endpoint other
+  than the account only from the account's signed device set, which holders
+  do not have). Grant subjects are matched against `peer.id` — a peer added
+  under a display name breaks the reply path with misleading
+  handshake-timeout errors.
+- **Grant subjects are account ids, not names or endpoints.** The serve
+  script grants `message.send`/`message.receive` for the holder's key on the
+  daemon side; the apps grant their own side via the pair flow. A daemon's
+  or an app's account id is its `public_key`, never its `endpoint_id`.
 
 After pairing, chat with the `live-voice` peer from either app: text gets
 a text reply, a voice memo gets transcript text plus an `IDFON-DATA/1`

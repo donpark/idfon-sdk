@@ -284,9 +284,8 @@ export IDFON_BRIDGE_SECRET
 # The identity key (`public_key`), never the endpoint id: the holder matches
 # a ticket's subject and its allow list against the key a message is signed
 # with (`sender.peer_id`), and since identities split from endpoints (#56)
-# the two differ, so an endpoint-id subject is refused. (A store from before
-# `public_key` was kept has one key for both.)
-daemon_id=$("$cli" --socket "$socket" status --json | jq -r '.result.identity.public_key // .result.identity.endpoint_id // empty')
+# the two differ, so an endpoint-id subject is refused.
+daemon_id=$("$cli" --socket "$socket" status --json | jq -r '.result.identity.public_key // empty')
 [ -n "$daemon_id" ] || { echo "cannot read daemon identity on $socket" >&2; exit 1; }
 
 # Every sender the agent should accept: the daemon itself, every daemon peer,

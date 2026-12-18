@@ -404,11 +404,11 @@ struct VisibilityArgs {
 enum PeerCmd {
     /// List peers
     List,
-    /// Add a contact: a .vcf card, an idfon://add/ link, a short link (https://idfon.net/c/…), an MCP
-    /// ticket, or REF with --endpoint-id
+    /// Add a contact: a .vcf card, an idfon://add/ link, a short link (https://idfon.net/c/…), a
+    /// contact card or MCP ticket (JSON), or REF with --endpoint-id and --device-set
     Add {
-        /// carol.vcf | idfon://add/... | https://idfon.net/c/... | MCP ticket JSON | a peer id with
-        /// --endpoint-id/--endpoint-addr
+        /// carol.vcf | idfon://add/... | https://idfon.net/c/... | card JSON (`status`'s
+        /// `contact_ticket`) | MCP ticket JSON | a peer id with --endpoint-id/--endpoint-addr
         #[arg(value_name = "INPUT")]
         peer_ref: Option<String>,
         /// Stable account/virtual ID; defaults to REF for legacy direct peers
@@ -428,6 +428,10 @@ enum PeerCmd {
         /// and caches the ticket's server/discover offline
         #[arg(long = "mcp-ticket", value_name = "JSON")]
         mcp_ticket: Option<String>,
+        /// The contact's signed device set (a `d1.` token, their `status`'s
+        /// `identity.device_set`): needed when --endpoint-id is not the id
+        #[arg(long = "device-set", value_name = "TOKEN")]
+        device_set: Option<String>,
     },
     /// Update a peer
     Update {
@@ -446,6 +450,9 @@ enum PeerCmd {
         /// Replace the peer's aliases (repeatable); omit to keep them
         #[arg(long = "alias", value_name = "ALIAS")]
         aliases: Vec<String>,
+        /// A newer signed device set for the contact (a `d1.` token)
+        #[arg(long = "device-set", value_name = "TOKEN")]
+        device_set: Option<String>,
     },
     /// Manage one peer's concrete devices
     Device {
@@ -1509,10 +1516,11 @@ fn run(cli: Cli) -> io::Result<()> {
             endpoint_addr,
             call_mode,
             mcp_ticket,
+            device_set,
         }) => {
             // One `add` for every way a contact travels: a .vcf card, an
-            // add link (idfon://add, or a short link that stands for one), an
-            // MCP contact ticket, or explicit fields.
+            // add link (idfon://add, or a short link that stands for one), a
+            // contact card or MCP contact ticket as JSON, or explicit fields.
             let resolved;
             let mut input = peer_ref.as_deref().unwrap_or_default();
             if is_short_link(input) {
@@ -1535,6 +1543,12 @@ fn run(cli: Cli) -> io::Result<()> {
                     swap: link.swap,
                     ..Default::default()
                 }
+            } else if let Some(card) = contact_card_json(input) {
+                rpc::PeerAdd {
+                    name: name.or_else(|| card.label.clone()),
+                    contact_ticket: Some(card),
+                    ..Default::default()
+                }
             } else if input.trim_start().starts_with('{') && mcp_ticket.is_none() {
                 rpc::PeerAdd {
                     name,
@@ -1553,6 +1567,7 @@ fn run(cli: Cli) -> io::Result<()> {
                     mcp_ticket,
                     contact_ticket: None,
                     swap: None,
+                    device_set,
                 }
             };
             let response = call(socket, &params, identity, cli.stdin_json)?;
@@ -1568,6 +1583,7 @@ fn run(cli: Cli) -> io::Result<()> {
             endpoint_addr,
             call_mode,
             aliases,
+            device_set,
         }) => finish(
             call(
                 socket,
@@ -1581,6 +1597,7 @@ fn run(cli: Cli) -> io::Result<()> {
                     // param is present (an empty list used to wipe them).
                     aliases: (!aliases.is_empty()).then_some(aliases),
                     call_mode,
+                    device_set,
                     ..Default::default()
                 },
                 identity,
@@ -2347,6 +2364,18 @@ fn greeting(peer: &str, name: &str) -> rpc::MessageSend {
 
 /// An add link: `idfon://add/…` or its universal form
 /// `https://idfon.net/go/add/…`.
+/// A contact card as JSON (what `status` prints as `contact_ticket`): an
+/// object with `account_id`, `endpoint_id` and `endpoint_addr`. MCP tickets
+/// (`transport` + `peer`) are not cards.
+fn contact_card_json(input: &str) -> Option<idfon_protocol::ContactTicket> {
+    let value: serde_json::Value = serde_json::from_str(input.trim()).ok()?;
+    ["account_id", "endpoint_id", "endpoint_addr"]
+        .iter()
+        .all(|key| value.get(key).is_some())
+        .then(|| serde_json::from_value(value).ok())
+        .flatten()
+}
+
 fn is_add_link(input: &str) -> bool {
     let input = input.trim();
     input.starts_with("idfon://add/") || input.starts_with("https://idfon.net/go/add/")
@@ -2853,7 +2882,18 @@ fn cmd_doctor(socket: &str, identity: Option<&str>, json: bool, stdin_json: bool
         let name = peer.get("name").and_then(Value::as_str).unwrap_or("?");
         let id = peer.get("id").and_then(Value::as_str).unwrap_or("");
         let endpoint = peer.get("endpoint_id").and_then(Value::as_str).unwrap_or("");
-        checks.push(json!({"name": name, "peer_id": id, "endpoint_id": endpoint, "matches_peer_id": !id.is_empty() && id == endpoint}));
+        // A contact's endpoint is its own key (a single-key node: an agent
+        // holder, the edge) or one its signed device set names (the daemon
+        // keeps only sets it verified, and takes endpoints only from them).
+        let single_key = !id.is_empty() && id == endpoint;
+        let device_set = peer.get("device_set").and_then(Value::as_str).is_some();
+        checks.push(json!({
+            "name": name,
+            "peer_id": id,
+            "endpoint_id": endpoint,
+            "endpoint_signed": single_key || device_set,
+            "single_key": single_key,
+        }));
     }
     let result = json!({"local_endpoint_id": local, "peers": checks});
     if json {
@@ -2866,10 +2906,12 @@ fn cmd_doctor(socket: &str, identity: Option<&str>, json: bool, stdin_json: bool
                 check["name"],
                 check["endpoint_id"],
                 check["peer_id"],
-                if check["matches_peer_id"] == true {
-                    "OK"
+                if check["single_key"] == true {
+                    "OK (its own key)"
+                } else if check["endpoint_signed"] == true {
+                    "OK (signed device)"
                 } else {
-                    "MISMATCH"
+                    "UNSIGNED"
                 }
             );
         }

@@ -135,29 +135,31 @@ idfon recv -o data.bin                      # takes a recent file, else waits
 The first transfer between two fresh daemons needs two one-time steps per
 direction: cross peer registration and a grant. Between real users, exchange
 cards (`idfon contact export --out me.vcf`, then `idfon peer add me.vcf` on
-the other side). Two local test daemons can register each other directly: a
-peer's id and public key are the same value (hex of the Ed25519 public key),
-and `status` exposes each endpoint's address.
+the other side). Two local test daemons can pass the same card as JSON:
+`status` prints it as `contact_ticket`. A peer's id is its account key (hex
+of the Ed25519 public key); its endpoint is a different key, one per
+device, and the card's signed device set proves the account owns it
+(idfon-core `docs/multi-device.md` §5).
 
 ```sh
-# Peer info — run the same three lines against each daemon socket:
-ctx() { idfon --socket "$1" status --json; }
-EP=$(ctx /tmp/idfon-a/idfond.sock | jq -r .result.identity.endpoint_id)
-PID=$(ctx /tmp/idfon-a/idfond.sock | jq -r .result.identity.public_key)   # == peer id
-ADDR=$(ctx /tmp/idfon-a/idfond.sock | jq -r '.result.ticket | implode')   # EndpointAddr JSON
+card() { idfon --socket "$1" status --json | jq -c .result.contact_ticket; }
 
 # On daemon A: register B as a peer and allow sending to it:
-idfon --socket /tmp/idfon-a/idfond.sock peer add "$B_PID" --name bob \
-  --endpoint-id "$B_EP" --endpoint-addr "$B_ADDR"
+idfon --socket /tmp/idfon-a/idfond.sock peer add "$(card /tmp/idfon-b/idfond.sock)" --name bob
 idfon --socket /tmp/idfon-a/idfond.sock access grant bob message.send
 
 # On daemon B: register A as a peer and allow receiving from it
 # (B's receive gate checks message.receive for A's peer id, or a verified
 # capability ticket presented by the sender):
-idfon --socket /tmp/idfon-b/idfond.sock peer add "$A_PID" --name alice \
-  --endpoint-id "$A_EP" --endpoint-addr "$A_ADDR"
+idfon --socket /tmp/idfon-b/idfond.sock peer add "$(card /tmp/idfon-a/idfond.sock)" --name alice
 idfon --socket /tmp/idfon-b/idfond.sock access grant alice message.receive
 ```
+
+The same with explicit fields: `peer add <public_key> --endpoint-id
+<endpoint_id> --device-set <device_set> --endpoint-addr <ticket>`, each
+from the other daemon's `status` (`identity.public_key`,
+`identity.endpoint_id`, `identity.device_set`, `ticket`). An endpoint other
+than the id without its device set is refused.
 
 `access grant PEER` with no capabilities grants both `message.send` and
 `message.receive`. `access grant`, `check` and `ticket` resolve PEER to a

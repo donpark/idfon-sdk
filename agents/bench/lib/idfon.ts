@@ -80,6 +80,7 @@ export function idfon(
 export async function daemonIdentity(socket: string): Promise<{
   endpointId: string;
   publicKey: string;
+  deviceSet: string;
   endpointAddr: string;
 }> {
   const { stdout } = await idfon(["status", "--json"], { socket });
@@ -91,6 +92,7 @@ export async function daemonIdentity(socket: string): Promise<{
   return {
     endpointId: result.identity.endpoint_id,
     publicKey: result.identity.public_key,
+    deviceSet: result.identity.device_set,
     endpointAddr,
   };
 }
@@ -120,8 +122,8 @@ export async function waitReady(socket: string, timeoutMs = 15_000): Promise<voi
 export async function pair(a: string, b: string): Promise<void> {
   const idA = await daemonIdentity(a);
   const idB = await daemonIdentity(b);
-  await idfon(["peer", "add", idB.publicKey, "--name", "bench-b", "--endpoint-id", idB.endpointId, "--endpoint-addr", idB.endpointAddr], { socket: a });
-  await idfon(["peer", "add", idA.publicKey, "--name", "bench-a", "--endpoint-id", idA.endpointId, "--endpoint-addr", idA.endpointAddr], { socket: b });
+  await idfon(["peer", "add", idB.publicKey, "--name", "bench-b", "--endpoint-id", idB.endpointId, "--device-set", idB.deviceSet, "--endpoint-addr", idB.endpointAddr], { socket: a });
+  await idfon(["peer", "add", idA.publicKey, "--name", "bench-a", "--endpoint-id", idA.endpointId, "--device-set", idA.deviceSet, "--endpoint-addr", idA.endpointAddr], { socket: b });
   await idfon(["access", "allow", "--subject", idB.publicKey, "--capability", "message.send"], { socket: a });
   await idfon(["access", "allow", "--subject", idA.publicKey, "--capability", "message.receive"], { socket: b });
 }
