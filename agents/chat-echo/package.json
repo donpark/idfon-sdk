@@ -11,6 +11,6 @@
   "dependencies": {
     "eve": "1.10.0",
     "eve-idfon": "link:../../integrations/eve-idfon",
-    "just-bash": "^3.6.1"
+    "just-bash": "^3.6.5"
   }
 }
