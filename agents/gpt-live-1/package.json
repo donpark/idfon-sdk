@@ -13,7 +13,7 @@
     "eve": "1.10.0",
     "eve-idfon": "link:../../integrations/eve-idfon",
     "eve-idfon-voice": "link:../../integrations/eve-idfon-voice",
-    "just-bash": "^3.6.1",
+    "just-bash": "^3.6.5",
     "ogg-opus-decoder": "^1.7.5",
     "ws": "^8.23.0",
     "zod": "^4.6.7"
