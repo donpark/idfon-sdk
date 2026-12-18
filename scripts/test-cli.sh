@@ -448,6 +448,34 @@ echo "$W" | jq -e '.result.events[0].data.text == "second message"' >/dev/null
 echo "PASS: later messages pass directly"
 fails "request accept missing" Q "$B" request accept req_nope --json
 
+# C moves to a new phone: the same identity, a new endpoint key (Transfer to
+# New iPhone leaves the old one behind). C's daemon tells B at start, and
+# B's takes it in silently: B reaches C's new endpoint with nothing shown
+# and without C sending B a message (idfon-core docs/multi-device.md §5).
+C_OLD_EP=$(Q "$C" status --json | jq -r .result.identity.endpoint_id)
+CURSOR=$(Q "$B" events --json | jq -r '.result.events | last | .cursor // empty')
+ok "shutdown C (to move it)" Q "$C" shutdown
+for _ in $(seq 1 50); do [ -S "$C" ] || break; sleep 0.1; done
+rm "$work/c/endpoint-default.key"
+start_daemon c
+C_EP=$(Q "$C" status --json | jq -r .result.identity.endpoint_id)
+[ "$C_EP" != "$C_OLD_EP" ] && [ "$(Q "$C" status --json | jq -r .result.identity.public_key)" = "$C_PID" ]
+echo "PASS: a moved identity keeps its account and gets a new endpoint"
+moved=""
+for _ in $(seq 1 100); do
+  if Q "$B" peer show carol --json | jq -e '.result.peer.endpoint_id == "'"$C_EP"'"' >/dev/null; then moved=1; break; fi
+  sleep 0.2
+done
+[ -n "$moved" ] || { echo "FAIL: B still dials C's old endpoint" >&2; exit 1; }
+echo "PASS: the contact learns the moved device from the announcement"
+Q "$B" events --json --after "$CURSOR" | jq -e '[.result.events[] | select(.type == "message.received" or .type == "contact.request")] | length == 0' >/dev/null
+echo "PASS: the announcement shows nothing on the contact's side"
+CURSOR=$(Q "$C" events --json | jq -r '.result.events | last | .cursor // empty')
+ok "send to the moved contact" Q "$B" send carol --text "found you" --json
+W=$(Q "$C" wait --type message.received --after "$CURSOR" --json)
+echo "$W" | jq -e '.result.events[0].data.text == "found you"' >/dev/null
+echo "PASS: the contact's messages reach the moved device"
+
 # Decline with --block: D's later messages are refused, with no new request.
 # The card as JSON (what `status` prints as contact_ticket): its device set
 # proves the endpoint, so no other flag is needed.
