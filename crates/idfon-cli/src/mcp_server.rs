@@ -39,9 +39,9 @@ const ERR_UNSUPPORTED_VERSION: i64 = -32022;
 /// `config set mcp.command` plus an `mcp.transport` grant would hand a peer a
 /// shell, `config set ask.peer` would redirect approvals, `config set
 /// edge.url` would send the stored tokens elsewhere, `provider start`
-/// serves a local folder to peers, and `contact link` publishes the user's
-/// card at a public URL (or swaps or removes the one they handed out). The
-/// user runs these in a terminal.
+/// serves a local folder to peers, and `contact invite` makes a link that
+/// adds whoever opens it to the user's contacts. The user runs these in a
+/// terminal.
 const EXCLUDED: &[&[&str]] = &[
     &["mcp"],
     &["shutdown"],
@@ -51,7 +51,7 @@ const EXCLUDED: &[&[&str]] = &[
     &["config", "unset"],
     &["provider"],
     &["gateway"],
-    &["contact", "link"],
+    &["contact", "invite"],
 ];
 /// Capabilities a tool call may not grant or put in a ticket: `mcp.transport`
 /// splices the holder to the configured local MCP command.
@@ -556,7 +556,7 @@ mod tests {
             "provider_stop",
             "gateway_start",
             "gateway_stop",
-            "contact_link",
+            "contact_invite",
         ] {
             assert!(!names.contains(&name.to_owned()), "{name} should not be a tool");
         }

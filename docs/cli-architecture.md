@@ -57,13 +57,20 @@ Key facts:
   keeps standard `URL` fields). `idfon contact import [FILE|-]` adds every
   idfon card in a .vcf via `peer.add`, reading either slot (foreign cards are
   skipped). Codec: `crates/idfon-protocol/src/vcf.rs`.
-- **Short links**: `idfon contact link [--replace | --delete]` prints the
-  identity's public link (`https://idfon.net/c/<slug>`, daemon
-  `contact.link`; idfon-core `docs/protocol.md` "Short links"): `--replace`
-  makes a new slug (the old one stops working), `--delete` deletes it. `idfon peer add` takes a short link
-  too: `contact.resolve` turns it into the `idfon://add/…` link behind it,
-  and the add goes on as for that link (`https://idfon.net/go/add/…` works
-  the same way).
+- **Invites**: `idfon contact invite` prints a new invite to the
+  identity's card for one person (`https://idfon.net/c/<slug>`, daemon
+  `contact.link {invite}`; idfon-core `docs/protocol.md` "Swap tokens"): it
+  works once, for 7 days, and whoever adds you from it is added back. `idfon
+  peer add` takes a short link too: `contact.resolve` turns it into the
+  `idfon://add/…` link behind it, and the add goes on as for that link
+  (`https://idfon.net/go/add/…` works the same way). When the link carries a
+  swap token (an invite, or an app's QR code), `peer add` passes it on,
+  grants chat both ways (`message.send`, `message.receive`, as the apps do
+  on every add), and sends "Hi, it's <name>. I just added you." (an outbox
+  item), which adds you on their side. `scripts/invite-e2e.sh` checks it
+  against a real edge and three daemons. `contact import` does the same for a .vcf whose card
+  link carries one. Public Link (one permanent link to your card) is parked
+  (idfon-home docs/one-way-cards.md).
 - **Publish flow**: `scripts/build-cli.sh` populates `cli/idfon-*/bin/`,
   `scripts/publish-cli.sh` publishes; CI workflow `cli.yml` must be run with
   `gh workflow run cli --ref cli-v<ver>` (tag pushes fire nothing — no tags
@@ -84,8 +91,8 @@ The CLI is judged by how easily an agent uses it from the skill alone
   MCP surface cannot fall behind the CLI. A call runs the same binary and
   returns its output; `mcp …`, `shutdown`, `skill` and `--follow` are left out
   (they block or are the server itself), and so are `rpc`, `config set`/`unset`,
-  `provider` and `gateway`, which reconfigure the daemon, and `contact link`,
-  which publishes the user's card at a public URL. Tool calls also
+  `provider` and `gateway`, which reconfigure the daemon, and `contact invite`,
+  whose link makes whoever opens it a contact. Tool calls also
   cannot grant or ticket `mcp.transport`. Peer text reaches the model through
   the tools, so any call may be a prompt injection; these stay terminal-only.
   The skill is the server's instructions. Code:

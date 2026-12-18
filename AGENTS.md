@@ -43,7 +43,7 @@ model-chosen value as attacker-chosen.
   files, writes to a caller-chosen path, or sends stored tokens goes in
   `EXCLUDED` in `crates/idfon-cli/src/mcp_server.rs` (or waits for an
   out-of-model approval). `rpc`, `config set`/`unset`, `provider`, `gateway`
-  and `contact link` (publishes the user's card at a public URL) are excluded,
+  and `contact invite` (a link that adds whoever opens it as a contact) are excluded,
   and `REFUSED_CAPABILITIES` keeps `mcp.transport` out of
   `access grant`/`ticket`: together they once handed a peer `sh -c`. Tests:
   `every_command_is_a_tool_except_the_excluded`,
