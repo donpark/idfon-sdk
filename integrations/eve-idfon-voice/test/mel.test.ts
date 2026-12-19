@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { process, SlidingMel } from "../src/tyger/mel.ts";
+import { process, SlidingMel } from "../src/models/mel.ts";
 
 const fixtures = JSON.parse(readFileSync(
   new URL("../../../../idfon-core/swift/tyger-swift/Tests/TygerVoiceTests/fixtures.json", import.meta.url), "utf8"));

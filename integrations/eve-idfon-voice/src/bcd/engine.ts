@@ -6,19 +6,14 @@
 //
 // Sessions are duck-typed onnxruntime-node InferenceSessions (test mocks fit).
 // State shapes are verified against the graph's input metadata and model.json's
-// state_names (loadBundle() refuses a divergent model.json).
+// state_names (loadBundle() refuses a divergent model.json). The caches are
+// carried by the shared StreamModel (src/models).
 
-// require() not import: onnxruntime-node's native binding recognises only its own
-// CJS Tensor class (the ESM entry hands out a different one -> "Tensor.location
-// must be a string" at session.run).
-import { createRequire } from "node:module";
-const require = createRequire(import.meta.url);
-const ort = require("onnxruntime-node");
+import type { OrtSession } from "../models/ort.ts";
+import type { ModelSpec } from "../models/spec.ts";
+import { StreamModel } from "../models/stream-model.ts";
 
-export type OrtTensor = ort.Tensor;
-export interface OrtSession {
-  run(feeds: Record<string, OrtTensor>): Promise<Record<string, OrtTensor>>;
-}
+export type { OrtSession };
 
 export const CHUNK_N = 640; // 40 ms at 16 kHz
 export const FRAMES_PER_CHUNK = 2; // 20 ms frames
@@ -31,6 +26,24 @@ const STATE_SHAPES: Record<string, number[]> = {
   block2_cache: [1, 128, 16],
   block3_cache: [1, 128, 32],
   gru_state: [2, 1, 192],
+};
+
+/// The graph's contract, as a models-layer spec: each `<name>_out` is fed back
+/// as `<name>` on the next chunk.
+export const BCD_SPEC: ModelSpec = {
+  file: "backchannel",
+  inputs: {
+    chunk: { dtype: "float32", shape: [1, 640] },
+    bot_state: { dtype: "float32", shape: [1, 2, 8] },
+  },
+  state: Object.entries(STATE_SHAPES).map(([name, shape]) => ({
+    input: name, output: `${name}_out`, dtype: "float32" as const, shape, init: 0,
+  })),
+  outputs: {
+    intent: { dtype: "float32", shape: [1, 2, 5] },
+    vad: { dtype: "float32", shape: [1, 2] },
+    vap: { dtype: "float32", shape: [1, 2, 8] },
+  },
 };
 
 export interface FrameOut {
@@ -62,16 +75,14 @@ export function botStateRow(
 }
 
 export class BcdEngine {
-  private session: OrtSession;
-  private state: Record<string, Float32Array>;
+  private model: StreamModel;
 
   constructor(session: OrtSession) {
-    this.session = session;
-    this.state = zeroState();
+    this.model = new StreamModel(session, BCD_SPEC);
   }
 
   reset(): void {
-    this.state = zeroState();
+    this.model.reset();
   }
 
   /// One 40 ms chunk -> the 2 new frames' outputs. `botState` is two
@@ -83,35 +94,18 @@ export class BcdEngine {
     if (botState.length !== 16) {
       throw new Error(`bcd: bot_state is ${botState.length} floats, want 16 (two rows of 8)`);
     }
-    const feeds: Record<string, OrtTensor> = {
-      chunk: new ort.Tensor("float32", Float32Array.from(pcm), [1, CHUNK_N]),
-      bot_state: new ort.Tensor("float32", Float32Array.from(botState), [1, 2, 8]),
-    };
-    for (const [name, shape] of Object.entries(STATE_SHAPES)) {
-      feeds[name] = new ort.Tensor("float32", this.state[name], shape);
-    }
-    const r = await this.session.run(feeds);
-    // copy: ORT may recycle the output buffer on the next run() — aliasing it as
-    // the next call's state feed silently threads the WRONG state
-    for (const name of Object.keys(STATE_SHAPES)) {
-      this.state[name] = Float32Array.from(r[`${name}_out`].data as Float32Array);
-    }
+    const [r] = await this.model.run([{ chunk: Float32Array.from(pcm), bot_state: Float32Array.from(botState) }]);
+    const intent = r.intent as Float32Array;
+    const vad = r.vad as Float32Array;
+    const vap = r.vap as Float32Array;
     const out: FrameOut[] = [];
     for (let f = 0; f < FRAMES_PER_CHUNK; f++) {
       out.push({
-        intent: Array.from(r.intent.data.slice(f * 5, f * 5 + 5) as Float32Array),
-        vad: (r.vad.data as Float32Array)[f],
-        vap: Array.from(r.vap.data.slice(f * 8, f * 8 + 8) as Float32Array),
+        intent: Array.from(intent.slice(f * 5, f * 5 + 5)),
+        vad: vad[f],
+        vap: Array.from(vap.slice(f * 8, f * 8 + 8)),
       });
     }
     return out;
   }
-}
-
-function zeroState(): Record<string, Float32Array> {
-  const state: Record<string, Float32Array> = {};
-  for (const [name, shape] of Object.entries(STATE_SHAPES)) {
-    state[name] = new Float32Array(shape.reduce((a, b) => a * b, 1));
-  }
-  return state;
 }

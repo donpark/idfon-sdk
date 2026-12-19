@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { TygerEngine } from "../src/tyger/engine.ts";
-import { process } from "../src/tyger/mel.ts";
+import { process } from "../src/models/mel.ts";
 import { HOP_N } from "../src/tyger/rules.ts";
 
 /// Encoder stub: row i is the sum of mel frames 8i..8i+7 (any change to the

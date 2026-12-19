@@ -9,14 +9,15 @@
 // silence — BARGE is unreliable then (the shadow's documented shortcut).
 
 import { loadBundle } from "./bundle.ts";
-import { TygerEngine } from "./engine.ts";
+import type { TurnEngine } from "./engine.ts";
+import { openTurnEngine } from "./open.ts";
 import { HOP_N, TurnSession, type Event } from "./rules.ts";
 import { makeResampler, pcm16ToFloat } from "./stream.ts";
 
 export type EndpointerEvent = "endpoint" | "backchannel" | "barge";
 
 export class TygerEndpointer {
-  private engine: TygerEngine;
+  private engine: TurnEngine;
   private sess: TurnSession;
   private resampleU: (x: ArrayLike<number>) => number[];
   private resampleA: (x: ArrayLike<number>) => number[];
@@ -24,7 +25,10 @@ export class TygerEndpointer {
   private pendingA: number[] = [];
   private mode = "listen";
 
-  constructor(engine: TygerEngine, sess: TurnSession = new TurnSession()) {
+  /// Which engine the bundle held ("prefix" or "windowed"), for the logs.
+  kind = "windowed";
+
+  constructor(engine: TurnEngine, sess: TurnSession = new TurnSession()) {
     // (callers building the session from the bundle pass the per-model traits)
     this.engine = engine;
     this.sess = sess;
@@ -75,12 +79,9 @@ export class TygerEndpointer {
 /// or corrupt — callers fail open to their energy fallback).
 export async function createTygerEndpointer(): Promise<TygerEndpointer> {
   const bundle = loadBundle();
-  const createRequire = (await import("node:module")).createRequire;
-  const ort = createRequire(import.meta.url)("onnxruntime-node");
-  const enc = await ort.InferenceSession.create(bundle.encoderPath);
-  const step = await ort.InferenceSession.create(bundle.stepPath);
-  const sess = new TurnSession(bundle.traits ?? {});
-  return new TygerEndpointer(new TygerEngine(enc, step, bundle.stateShape), sess);
+  const endpointer = new TygerEndpointer(await openTurnEngine(bundle), new TurnSession(bundle.traits ?? {}));
+  endpointer.kind = bundle.kind;
+  return endpointer;
 }
 
 export type { Event };

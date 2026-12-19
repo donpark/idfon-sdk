@@ -71,11 +71,35 @@ function hannSymmetric(winLength: number, total: number): Float64Array {
 
 const WINDOW = hannSymmetric(winLength, nFFT);
 
+/// Each mel filter's nonzero bins, [first, last]: the slaney filters are 1.5%
+/// nonzero and contiguous, so a row sums only these. Skipping exact-zero
+/// weights leaves every sum bit-identical.
+const MEL_RANGES: [number, number][] = Array.from({ length: nMels }, (_, m) => {
+  const base = m * (nFFT / 2 + 1);
+  let first = -1;
+  let last = -2;
+  for (let k = 0; k < nFFT / 2 + 1; k++) {
+    if (kMelFilters[base + k] !== 0) {
+      if (first < 0) first = k;
+      last = k;
+    }
+  }
+  return [Math.max(first, 0), last];
+});
+
 /// One frame's log-mel row from the center-padded, preemphasized signal.
 function melRow(padded: Float64Array, f: number, re: Float64Array, im: Float64Array): number[] {
-  const start = f * hopLength;
+  return melRowOf(padded.subarray(f * hopLength, f * hopLength + nFFT), re, im);
+}
+
+/// The log-mel row of one frame: `frame` is the row's nFFT preemphasized
+/// samples (zeros where they fall outside the signal). The streaming frontend
+/// computes its rows with this, so they equal `process`'s bit for bit.
+export function melRowOf(
+  frame: ArrayLike<number>, re = new Float64Array(nFFT), im = new Float64Array(nFFT),
+): number[] {
   for (let i = 0; i < nFFT; i++) {
-    re[i] = padded[start + i] * WINDOW[i];
+    re[i] = frame[i] * WINDOW[i];
     im[i] = 0;
   }
   fft(re, im);
@@ -83,7 +107,8 @@ function melRow(padded: Float64Array, f: number, re: Float64Array, im: Float64Ar
   for (let m = 0; m < nMels; m++) {
     let acc = 0;
     const base = m * (nFFT / 2 + 1);
-    for (let k = 0; k < nFFT / 2 + 1; k++) {
+    const [first, last] = MEL_RANGES[m];
+    for (let k = first; k <= last; k++) {
       acc += kMelFilters[base + k] * (re[k] * re[k] + im[k] * im[k]);
     }
     row[m] = Math.log(acc + logGuard);
