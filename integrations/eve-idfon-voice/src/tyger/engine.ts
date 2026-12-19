@@ -8,46 +8,74 @@
 //
 // Sessions are duck-typed onnxruntime-node InferenceSessions (test mocks fit).
 // Encoder: TygerEncoderDyn.onnx (mel (1,T,128) + mask (1,T) -> hidden (1,T',1024));
-// step: TygerStep.onnx (hu/ha (1,1,1024) + act_db + prev_state + state -> 8 + state).
+// step: TygerStep.onnx (hu/ha (1,1,1024) + act_db + prev_state + state -> 8 + state),
+// run through the shared StreamModel, which carries its state.
 
-// require() not import: onnxruntime-node's native binding recognises only its own
-// CJS Tensor class (the ESM entry hands out a different one -> "Tensor.location
-// must be a string" at session.run).
-import { createRequire } from "node:module";
-const require = createRequire(import.meta.url);
-const ort = require("onnxruntime-node");
-
-import { type MelResult, process as melProcess, SlidingMel } from "./mel.ts";
+import { type MelResult, process as melProcess, SlidingMel } from "../models/mel.ts";
+import { type OrtSession, tensor } from "../models/ort.ts";
+import type { ModelSpec } from "../models/spec.ts";
+import { StreamModel } from "../models/stream-model.ts";
 import { frameEnergy, HOP_FRAMES, HOP_N, SR, WINDOW_S } from "./rules.ts";
 
-export type OrtTensor = ort.Tensor;
-export interface OrtSession {
-  run(feeds: Record<string, OrtTensor>): Promise<Record<string, OrtTensor>>;
+export type { OrtSession };
+
+/// A turn engine: one 320 ms hop of each ear -> the new frames' 8-vectors.
+/// `onFrame` (optional) gets each frame's 8-vector and returns the NEXT
+/// prev_state (the oracle's interleave order: prev_state -> step -> on_frame).
+export interface TurnEngine {
+  /// Where the rules say the heads' context starts over.
+  reset(): void;
+  hop(
+    userHop: ArrayLike<number>, agentHop: ArrayLike<number>, prevState: number,
+    onFrame?: (out8: number[], frame: number, actDb: number, left: number) => number,
+  ): Promise<number[][]>;
 }
 
-export class TygerEngine {
-  state: Float32Array;
+/// The decision step's contract (TygerStep / StudentStep), for bundles whose
+/// manifest predates per-model declarations.
+export function stepSpec(stateShape: number[]): ModelSpec {
+  return {
+    file: "step",
+    inputs: {
+      hu: { dtype: "float32", shape: [1, 1, 1024] },
+      ha: { dtype: "float32", shape: [1, 1, 1024] },
+      act_db: { dtype: "float32", shape: [1, 1] },
+      prev_state: { dtype: "int64", shape: [1, 1] },
+    },
+    state: [{ input: "state", output: "state_out", dtype: "float32", shape: stateShape, init: 0 }],
+    outputs: { out: { dtype: "float32", shape: [1, 8] } },
+  };
+}
+
+/// One decision step through a step StreamModel.
+export async function runStep(
+  step: StreamModel, hu: Float32Array, ha: Float32Array, actDb: number, prevState: number,
+): Promise<number[]> {
+  const [out] = await step.run([{
+    hu, ha, act_db: Float32Array.of(actDb), prev_state: BigInt64Array.of(BigInt(prevState)),
+  }]);
+  return Array.from(out.out as Float32Array);
+}
+
+export class TygerEngine implements TurnEngine {
   winU: number[] = [];
   winA: number[] = [];
   private encoder: OrtSession;
-  private step: OrtSession;
-  /// The step's carried-state shape — teacher (3,1,768) or student (2,1,256).
-  private stateShape: number[];
+  private step: StreamModel;
   private melU = new SlidingMel();
   private melA = new SlidingMel();
   /// The agent ear's rows for an all-zero window, by window length. Without a
   /// TTS seam the agent ear is silence, and its encoding never changes.
   private silentA = new Map<number, Float32Array[]>();
 
+  /// `stateShape`: the step's carried state, teacher (3,1,768) or student (2,1,256).
   constructor(encoder: OrtSession, step: OrtSession, stateShape: number[] = [3, 1, 768]) {
     this.encoder = encoder;
-    this.step = step;
-    this.stateShape = stateShape;
-    this.state = new Float32Array(stateShape.reduce((a, b) => a * b, 1));
+    this.step = new StreamModel(step, stepSpec(stateShape));
   }
 
   reset(): void {
-    this.state.fill(0);
+    this.step.reset();
     this.winU = [];
     this.winA = [];
     this.melU.reset();
@@ -55,9 +83,7 @@ export class TygerEngine {
   }
 
   /// One 320 ms hop -> the new frames' 8-vectors (4 per full hop, fewer at the
-  /// start). `onFrame` (optional) gets each frame's 8-vector and returns the
-  /// NEXT prev_state — the oracle's interleave order (prev_state -> step ->
-  /// on_frame). Without it prevState is constant (the parity drive's contract).
+  /// start). Without `onFrame` prevState is constant (the parity drive's contract).
   async hop(
     userHop: ArrayLike<number>, agentHop: ArrayLike<number>, prevState: number,
     onFrame?: (out8: number[], frame: number, actDb: number, left: number) => number,
@@ -74,7 +100,7 @@ export class TygerEngine {
     let state = prevState;
     for (let k = n, frame = 0; k >= 1; k--, frame++) {
       const actDb = act[act.length - k];
-      const o = await this.stepFrame(hu[hu.length - k], ha[ha.length - k], actDb, state);
+      const o = await runStep(this.step, hu[hu.length - k], ha[ha.length - k], actDb, state);
       out.push(o);
       if (onFrame) state = onFrame(o, frame, actDb, n - 1 - frame);
     }
@@ -105,8 +131,8 @@ export class TygerEngine {
     for (let t = 0; t < T; t++) mel.set(features[t], t * 128);
     const mask = BigInt64Array.from({ length: T }, (_, t) => (t < validFrames ? 1n : 0n));
     const r = await this.encoder.run({
-      mel: new ort.Tensor("float32", mel, [1, T, 128]),
-      mask: new ort.Tensor("int64", mask, [1, T]),
+      mel: tensor("float32", mel, [1, T, 128]),
+      mask: tensor("int64", mask, [1, T]),
     });
     const hidden = r.hidden;
     const rows = hidden.dims[1];
@@ -117,21 +143,6 @@ export class TygerEngine {
     );
   }
 
-  private async stepFrame(
-    hu: Float32Array, ha: Float32Array, actDb: number, prevState: number,
-  ): Promise<number[]> {
-    const r = await this.step.run({
-      hu: new ort.Tensor("float32", hu, [1, 1, 1024]),
-      ha: new ort.Tensor("float32", ha, [1, 1, 1024]),
-      act_db: new ort.Tensor("float32", Float32Array.from([actDb]), [1, 1]),
-      prev_state: new ort.Tensor("int64", BigInt64Array.from([BigInt(prevState)]), [1, 1]),
-      state: new ort.Tensor("float32", this.state, this.stateShape),
-    });
-    // copy: ORT may recycle the output buffer on the next run() — aliasing it as
-    // the next call's state feed silently threads the WRONG state
-    this.state = Float32Array.from(r.state_out.data as Float32Array);
-    return Array.from(r.out.data as Float32Array);
-  }
 }
 
 /// Appends `hop` to `win` and trims it to `cap` from the start; returns how

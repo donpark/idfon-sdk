@@ -690,7 +690,7 @@ async function main() {
     try {
       const { createTygerEndpointer } = await import("./src/tyger/endpointer.ts");
       tyger = await createTygerEndpointer();
-      log.info("endpointer", { kind: "tyger" });
+      log.info("endpointer", { kind: "tyger", model: tyger.kind });
     } catch (error) {
       log.warn("endpointer", { kind: "energy", reason: String(error) });
     }

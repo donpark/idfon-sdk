@@ -13,17 +13,13 @@
 import { appendFileSync } from "node:fs";
 import { get as httpGet } from "node:http";
 import { get as httpsGet } from "node:https";
-import { createRequire } from "node:module";
 
 import { loadBundle } from "./bundle.ts";
-import { TygerEngine } from "./engine.ts";
+import { openTurnEngine } from "./open.ts";
 import { HOP_N, TurnSession, type Event } from "./rules.ts";
 import { makeResampler, pcm16ToFloat } from "./stream.ts";
 
 export { makeResampler, pcm16ToFloat };
-
-const require = createRequire(import.meta.url);
-const ort = require("onnxruntime-node");
 
 export interface ShadowOptions {
   bridge: string;
@@ -36,9 +32,7 @@ export interface ShadowOptions {
 /// Stream a live call through the decision chain; resolves when the stream ends.
 export async function runShadow(opts: ShadowOptions): Promise<void> {
   const bundle = loadBundle();
-  const enc = await ort.InferenceSession.create(bundle.encoderPath);
-  const step = await ort.InferenceSession.create(bundle.stepPath);
-  const engine = new TygerEngine(enc, step, bundle.stateShape);
+  const engine = await openTurnEngine(bundle);
   const sess = new TurnSession(bundle.traits ?? {});
   const resample = makeResampler();
   let pending: number[] = [];
