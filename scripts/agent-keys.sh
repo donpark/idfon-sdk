@@ -67,15 +67,21 @@ rekey() {
 }
 
 # phone_identity DEVICE: the iPhone app's active identity key, from its
-# daemon state (empty when the phone is locked or the app is missing).
+# daemon state (empty when the phone is locked or the app is missing). The
+# daemon keeps its database open, so recent saves sit in the WAL beside it:
+# copy both (no WAL is fine; builds before 2026-12-19 left none).
 phone_identity() {
-  local tmp key=""
+  local tmp key="" file
   tmp=$(mktemp -d)
-  if xcrun devicectl device copy from --device "$1" \
+  for file in state.db state.db-wal; do
+    xcrun devicectl device copy from --device "$1" \
       --domain-type appDataContainer --domain-identifier com.idfon.ios \
-      --source "Library/Application Support/Idfon/daemon/state.json" \
-      --destination "$tmp/state.json" >/dev/null 2>&1; then
-    key=$(jq -r '[.identities[]? | select(.active)][0].public_key // .identities[0].public_key // empty' "$tmp/state.json" 2>/dev/null || true)
+      --source "Library/Application Support/Idfon/daemon/$file" \
+      --destination "$tmp/$file" >/dev/null 2>&1 || [ "$file" = state.db-wal ] || break
+  done
+  if [ -s "$tmp/state.db" ]; then
+    key=$(sqlite3 "$tmp/state.db" 'SELECT json FROM state WHERE id = 1' 2>/dev/null |
+      jq -r '[.identities[]? | select(.active)][0].public_key // .identities[0].public_key // empty' 2>/dev/null || true)
   fi
   rm -rf "$tmp"
   printf '%s' "$key"
