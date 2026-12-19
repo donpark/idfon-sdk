@@ -4,13 +4,13 @@
 # (idfon-core crates/iroh-c-ffi/examples/group_member.rs --video) drive the apps'
 # FFI as a room call with video: each publishes the group ladder with a moving
 # test pattern for a camera, reads every member's video state and the tile
-# budget, and watches the members whose camera is on as tiles. Real media over
-# iroh, no phones.
+# budget (one remote tile at most), and watches a member whose camera is on
+# as its tile. Real media over iroh, no phones.
 #
-# 1. All three keep their camera on: each must show both others as live
-#    tiles, on the tile level, and hear both tones.
+# 1. All three keep their camera on: each must show one other as a live
+#    tile, on the tile level, read both others `on`, and hear both tones.
 # 2. b turns its camera off mid-call: a and c must read b as off at the end,
-#    still show each other, and still hear b.
+#    show each other, and still hear b.
 #
 #   scripts/group-video-e2e.sh
 set -eu
@@ -109,30 +109,30 @@ judge() { # FILE LABEL
 }
 
 # 1. Everyone's camera stays on.
-member a 440 --seconds 20 --expect 660,990 --expect-video 2; pa=$!
+member a 440 --seconds 20 --expect 660,990 --expect-video 1 --expect-video-off 0; pa=$!
 sleep 1
-member b 660 --seconds 19 --expect 440,990 --expect-video 2; pb=$!
+member b 660 --seconds 19 --expect 440,990 --expect-video 1 --expect-video-off 0; pb=$!
 sleep 1
-member c 990 --seconds 18 --expect 440,660 --expect-video 2; pc=$!
+member c 990 --seconds 18 --expect 440,660 --expect-video 1 --expect-video-off 0; pc=$!
 wait $pa $pb $pc || true
-judge "$work/a-440.json" "a shows b and c:"
-judge "$work/b-660.json" "b shows a and c:"
-judge "$work/c-990.json" "c shows a and b:"
+judge "$work/a-440.json" "a shows a tile:"
+judge "$work/b-660.json" "b shows a tile:"
+judge "$work/c-990.json" "c shows a tile:"
 sleep 2
 
 # 2. b turns its camera off at ~8 s.
 member a 440 --seconds 22 --expect 660,990 --expect-video 1 --expect-video-off 1; pa=$!
 sleep 1
-member b 660 --seconds 21 --camera-off-after 7 --expect 440,990 --expect-video 2; pb=$!
+member b 660 --seconds 21 --camera-off-after 7 --expect 440,990 --expect-video 1; pb=$!
 sleep 1
 member c 990 --seconds 20 --expect 440,660 --expect-video 1 --expect-video-off 1; pc=$!
 wait $pa $pb $pc || true
 judge "$work/a-440.json" "after b's camera went off, a:"
-judge "$work/b-660.json" "after its camera went off, b still shows a and c:"
+judge "$work/b-660.json" "after its camera went off, b still shows a tile:"
 judge "$work/c-990.json" "after b's camera went off, c:"
 
 if [ "$status" = 0 ]; then
-  echo "PASS: three headless members showed each other as tiles on the tile level; a camera turned off left the others' rows"
+  echo "PASS: three headless members each showed one other as a tile on the tile level; a camera turned off read off on the others"
 else
   exit 1
 fi
