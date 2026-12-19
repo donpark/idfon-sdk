@@ -56,9 +56,9 @@
     "eve-idfon-linux-x64": "0.20.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.6",
-    "eve": "1.10.0",
-    "typescript": "^7.0.2"
+    "@types/node": "^26.6.12",
+    "eve": "1.20.0",
+    "typescript": "^7.1.2"
   },
   "peerDependencies": {
     "eve": "*"

@@ -116,7 +116,7 @@ cat >"$app/package.json" <<EOF
   "private": true,
   "type": "module",
   "dependencies": {
-    "eve": "1.10.0",
+    "eve": "1.20.0",
     "just-bash": "^3.4.2",
     "eve-idfon": "file:$integration"
   }

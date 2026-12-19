@@ -11,3 +11,17 @@ allowBuilds:
   workerd: true
   '@mongodb-js/zstd': true
   node-liblzma: true
+
+minimumReleaseAgeExclude:
+  - '@ai-sdk/gateway@4.0.176'
+  - '@ui-sdk/core@0.1.0-beta.26'
+  - '@ui-sdk/web@0.1.0-beta.26'
+  - ai@7.1.15
+  - eve@1.20.0
+  - ws@8.23.4
+
+# eve-idfon's platform packages (integrations/eve-idfon-*) are not on npm
+# yet; managed.mjs finds them in integrations/ (repo layout). pnpm 12.30+
+# fails on an optional dependency it cannot resolve, so leave them out.
+overrides:
+  "eve-idfon>eve-idfon-*:optional": "-"

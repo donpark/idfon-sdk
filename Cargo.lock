@@ -4078,7 +4078,7 @@ dependencies = [
 [[package]]
 name = "noq"
 version = "1.7.0"
-source = "git+https://github.com/donpark/noq?rev=cfc8a8e9777770e8266b7573b1179786be744d4a#cfc8a8e9777770e8266b7573b1179786be744d4a"
+source = "git+https://github.com/donpark/noq?rev=28b98912a496a66745344a5e10dc0fe420c5011c#28b98912a496a66745344a5e10dc0fe420c5011c"
 dependencies = [
  "bytes",
  "cfg_aliases",
@@ -4099,7 +4099,7 @@ dependencies = [
 [[package]]
 name = "noq-proto"
 version = "1.7.0"
-source = "git+https://github.com/donpark/noq?rev=cfc8a8e9777770e8266b7573b1179786be744d4a#cfc8a8e9777770e8266b7573b1179786be744d4a"
+source = "git+https://github.com/donpark/noq?rev=28b98912a496a66745344a5e10dc0fe420c5011c#28b98912a496a66745344a5e10dc0fe420c5011c"
 dependencies = [
  "aes-gcm",
  "aws-lc-rs",
@@ -4129,7 +4129,7 @@ dependencies = [
 [[package]]
 name = "noq-udp"
 version = "1.7.0"
-source = "git+https://github.com/donpark/noq?rev=cfc8a8e9777770e8266b7573b1179786be744d4a#cfc8a8e9777770e8266b7573b1179786be744d4a"
+source = "git+https://github.com/donpark/noq?rev=28b98912a496a66745344a5e10dc0fe420c5011c#28b98912a496a66745344a5e10dc0fe420c5011c"
 dependencies = [
  "cfg_aliases",
  "libc",
@@ -7614,9 +7614,9 @@ dependencies = [
 
 [[package]]
 name = "yoagent"
-version = "0.27.9"
+version = "0.28.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cf4bf74db911771a7589578bf49cf83c341e762fb02be14f01f5566032808de"
+checksum = "e3efc75f9c1e4c5816c6b996249edce93f1576dfe3ab81201c0ada824a8044f3"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
