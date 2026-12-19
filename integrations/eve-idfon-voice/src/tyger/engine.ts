@@ -1,6 +1,7 @@
 // The tyger decision model's feed loop, in-process in the TS agent: growing
 // 8 s windows -> mel -> encoder (user + agent, once per hop) -> 4x step per hop
-// with the GRU state threaded. Port of the numeric chain in
+// with the GRU state threaded. Mel rows carry over between hops (SlidingMel),
+// and a silent agent ear is encoded once per window length. Port of the numeric chain in
 // ports/tyger-swift/Sources/TygerVoice/TurnRuntime.swift (same semantics as
 // ReferenceEars' drive: full-window re-encode, frames paired from the end).
 // The rules half lives in ./rules.ts and consumes the 8-vectors.
@@ -16,8 +17,8 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const ort = require("onnxruntime-node");
 
-import { process as melProcess } from "./mel.ts";
-import { frameEnergy, HOP_N, SR, WINDOW_S } from "./rules.ts";
+import { type MelResult, process as melProcess, SlidingMel } from "./mel.ts";
+import { frameEnergy, HOP_FRAMES, HOP_N, SR, WINDOW_S } from "./rules.ts";
 
 export type OrtTensor = ort.Tensor;
 export interface OrtSession {
@@ -32,6 +33,11 @@ export class TygerEngine {
   private step: OrtSession;
   /// The step's carried-state shape — teacher (3,1,768) or student (2,1,256).
   private stateShape: number[];
+  private melU = new SlidingMel();
+  private melA = new SlidingMel();
+  /// The agent ear's rows for an all-zero window, by window length. Without a
+  /// TTS seam the agent ear is silence, and its encoding never changes.
+  private silentA = new Map<number, Float32Array[]>();
 
   constructor(encoder: OrtSession, step: OrtSession, stateShape: number[] = [3, 1, 768]) {
     this.encoder = encoder;
@@ -44,6 +50,8 @@ export class TygerEngine {
     this.state.fill(0);
     this.winU = [];
     this.winA = [];
+    this.melU.reset();
+    this.melA.reset();
   }
 
   /// One 320 ms hop -> the new frames' 8-vectors (4 per full hop, fewer at the
@@ -55,14 +63,12 @@ export class TygerEngine {
     onFrame?: (out8: number[], frame: number, actDb: number, left: number) => number,
   ): Promise<number[][]> {
     const cap = WINDOW_S * SR;
-    for (const [win, hop] of [[this.winU, userHop], [this.winA, agentHop]] as const) {
-      for (let i = 0; i < hop.length; i++) win.push(hop[i]);
-      if (win.length > cap) win.splice(0, win.length - cap);
-    }
-    const hu = await this.encode(this.winU);
-    const ha = await this.encode(this.winA);
+    const droppedU = slide(this.winU, userHop, cap);
+    const droppedA = slide(this.winA, agentHop, cap);
+    const hu = await this.encode(this.melU.process(this.winU, droppedU));
+    const ha = await this.encodeAgent(droppedA);
     const act = frameEnergy(this.winU);
-    const n = Math.min(4, hu.length, ha.length, act.length);
+    const n = Math.min(HOP_FRAMES, hu.length, ha.length, act.length);
     const out: number[][] = [];
     // frames pair from the END (the oracle's -k indexing), act may be one shorter
     let state = prevState;
@@ -75,11 +81,25 @@ export class TygerEngine {
     return out;
   }
 
-  /// mel window -> hidden rows (T' x 1024), with the extractor's attention mask
-  /// (ReferenceEars passes it; without it the encoder attends to the masked
-  /// zero row and drifts ~0.06 on p_end).
-  private async encode(window: number[]): Promise<Float32Array[]> {
-    const { features, validFrames } = melProcess(window);
+  /// The agent window's rows: from the cache when the window is silent.
+  private async encodeAgent(dropped: number): Promise<Float32Array[]> {
+    if (!isSilent(this.winA)) return this.encode(this.melA.process(this.winA, dropped));
+    this.melA.reset(); // it did not see this window
+    const length = this.winA.length;
+    let rows = this.silentA.get(length);
+    if (!rows) {
+      rows = await this.encode(melProcess(this.winA));
+      if (this.silentA.size >= 64) this.silentA.clear();
+      this.silentA.set(length, rows);
+    }
+    return rows;
+  }
+
+  /// mel window -> the last HOP_FRAMES hidden rows (of T' x 1024; a hop pairs
+  /// only those), with the extractor's attention mask (ReferenceEars passes
+  /// it; without it the encoder attends to the masked zero row and drifts
+  /// ~0.06 on p_end).
+  private async encode({ features, validFrames }: MelResult): Promise<Float32Array[]> {
     const T = features.length;
     const mel = new Float32Array(T * 128);
     for (let t = 0; t < T; t++) mel.set(features[t], t * 128);
@@ -90,7 +110,11 @@ export class TygerEngine {
     });
     const hidden = r.hidden;
     const rows = hidden.dims[1];
-    return Array.from({ length: rows }, (_, i) => hidden.data.slice(i * 1024, (i + 1) * 1024) as Float32Array);
+    const first = Math.max(0, rows - HOP_FRAMES);
+    return Array.from(
+      { length: rows - first },
+      (_, i) => hidden.data.slice((first + i) * 1024, (first + i + 1) * 1024) as Float32Array,
+    );
   }
 
   private async stepFrame(
@@ -108,6 +132,21 @@ export class TygerEngine {
     this.state = Float32Array.from(r.state_out.data as Float32Array);
     return Array.from(r.out.data as Float32Array);
   }
+}
+
+/// Appends `hop` to `win` and trims it to `cap` from the start; returns how
+/// many samples were trimmed.
+function slide(win: number[], hop: ArrayLike<number>, cap: number): number {
+  for (let i = 0; i < hop.length; i++) win.push(hop[i]);
+  const over = win.length - cap;
+  if (over <= 0) return 0;
+  win.splice(0, over);
+  return over;
+}
+
+function isSilent(win: number[]): boolean {
+  for (let i = 0; i < win.length; i++) if (win[i] !== 0) return false;
+  return true;
 }
 
 export { HOP_N, SR };
