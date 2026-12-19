@@ -2213,13 +2213,13 @@ fn encode_a2a_envelope(depth: u8, text: &str, trace: Option<&str>, telemetry: Op
 
 /// The chat envelopes that are about the sender, never a turn for the agent
 /// (idfon-core docs/chat-envelopes.md): presence, typing, read receipts,
-/// reactions, edits, unsends, profile photos, doorbell keys, "free to talk?" knocks,
+/// reactions, edits, unsends, profile photos and their checks, doorbell keys, "free to talk?" knocks,
 /// introduction notices, card-sharing preferences (idfon-home
 /// docs/introductions.md: agents drop them, so two agents cannot loop on
 /// them) and a contact's moved devices (a daemon sends those only to contacts
 /// that keep device sets, which a holder doesn't). Returns the envelope name.
 fn ambient_envelope(text: &str) -> Option<&'static str> {
-    const AMBIENT: [&str; 12] = [
+    const AMBIENT: [&str; 13] = [
         "IDFON-PRESENCE/1",
         "IDFON-TYPING/1",
         "IDFON-READ/1",
@@ -2227,6 +2227,7 @@ fn ambient_envelope(text: &str) -> Option<&'static str> {
         "IDFON-EDIT/1",
         "IDFON-UNSEND/1",
         "IDFON-PROFILE/1",
+        "IDFON-PROFILE-CHECK/1",
         "IDFON-DOORBELL/1",
         "IDFON-KNOCK/1",
         "IDFON-INTRO/1",
@@ -3429,6 +3430,10 @@ mod tests {
         assert_eq!(ambient_envelope("IDFON-SHARE/1\nshare=ask"), Some("IDFON-SHARE/1"));
         assert_eq!(ambient_envelope("IDFON-UNSEND/1\nref=k1"), Some("IDFON-UNSEND/1"));
         assert_eq!(ambient_envelope("IDFON-DEVICES/1\n"), Some("IDFON-DEVICES/1"));
+        assert_eq!(
+            ambient_envelope("IDFON-PROFILE-CHECK/1\nhave="),
+            Some("IDFON-PROFILE-CHECK/1")
+        );
         assert_eq!(ambient_envelope("hello"), None);
         assert_eq!(ambient_envelope("IDFON-LIVE/1\naction=start"), None);
         assert_eq!(ambient_envelope("IDFON-UI-ACTION/1\nid=x"), None);
