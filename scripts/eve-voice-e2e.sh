@@ -87,18 +87,24 @@ HOLDER_PID=$(printf '%s' "$HOLDER_ADDR" | jq -r .id)
 # Eve app: live-voice, real orchestrator model, per-run bridge port.
 app="$work/app"
 mkdir -p "$app"
-cp -R "$root/agents/gpt-live-1/agent" "$root/agents/gpt-live-1/package.json" \
-  "$root/agents/gpt-live-1/package-lock.json" "$app/"
-# Reuse the agent's installed node_modules; a fresh npm install adds minutes.
-cp -R "$root/agents/gpt-live-1/node_modules" "$app/node_modules"
-# eve-idfon is installed as a relative symlink into the repo; repoint
-# it so the app builds outside the repo tree.
-ln -sfn "$integration" "$app/node_modules/eve-idfon"
+cp -R "$root/agents/gpt-live-1/agent" "$app/"
+# The agent's own manifest, its workspace links made absolute file: deps:
+# pnpm's node_modules links are relative to the repo, so the app installs
+# its own (as the other eve-*-e2e scripts do).
+node -e '
+const [file, root] = process.argv.slice(1);
+const pkg = JSON.parse(require("fs").readFileSync(file, "utf8"));
+for (const [name, spec] of Object.entries(pkg.dependencies)) {
+  if (spec.startsWith("link:../../")) pkg.dependencies[name] = "file:" + root + "/" + spec.slice("link:../../".length);
+}
+console.log(JSON.stringify(pkg, null, 2));
+' "$root/agents/gpt-live-1/package.json" "$root" >"$app/package.json"
 sed -i '' "s/18766/$bridge_port/" "$app/agent/extensions/idfon.ts"
 (
   cd "$app"
-  npx --offline eve build >"$work/eve-build.log" 2>&1
-  npx --offline eve start --host 127.0.0.1 --port "$eve_port" >"$work/eve.log" 2>&1
+  npm install --no-audit --no-fund --silent
+  npx eve build >"$work/eve-build.log" 2>&1
+  npx eve start --host 127.0.0.1 --port "$eve_port" >"$work/eve.log" 2>&1
 ) &
 pids="$pids $!"
 for _ in $(seq 1 300); do
