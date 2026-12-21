@@ -1,0 +1,47 @@
+# The PR gate: `pnpm lint` (the Cargo.lock check, the carried-state check,
+# rustfmt and clippy). Lint only: no release builds, no tests.
+name: lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    # macOS, as the checks run locally: clippy sees the same cfg'd code.
+    runs-on: macos-15
+    # idfon-sdk builds against a sibling idfon-core checkout (as cli.yml
+    # does); both workspaces share idfon-core/target.
+    defaults:
+      run:
+        working-directory: idfon-sdk
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: idfon-sdk
+      - uses: actions/checkout@v5
+        with:
+          repository: donpark/idfon-core
+          path: idfon-core
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      # Only main saves the cache (PRs restore it), to keep cache storage down.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: idfon-core
+          shared-key: lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The version comes from package.json's packageManager field.
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: idfon-sdk/package.json
+      - run: pnpm lint
