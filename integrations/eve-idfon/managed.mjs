@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, promises as fs } from "node:fs";
+import { existsSync, promises as fs, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "./log.mjs";
 
@@ -94,10 +94,33 @@ let lockHeld = false;
 let holder;
 let stopping = false;
 
+/// A home path as one spelling: absolute (a relative one against `cwd`), no
+/// trailing slash, symlinks resolved when it exists.
+function canonicalHome(path, cwd = process.cwd()) {
+  const absolute = resolve(cwd, path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+/// The working directory of `pid`, when lsof can tell (for a relative
+/// `--home` on its command line).
+function cwdOf(pid) {
+  try {
+    const out = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], { encoding: "utf8" });
+    return out.split("\n").find((line) => line.startsWith("n"))?.slice(1) || null;
+  } catch {
+    return null;
+  }
+}
+
 /// Whether `pid` still serves this home: alive, and its command line names
-/// `--home <home>` (every runner's does). A lock left by a crash (kill -9, a
-/// reboot) names a pid that may belong to anything by now; trusting any live
-/// pid kept such a home locked until someone deleted the file by hand.
+/// `--home <home>` (every runner's does) in any spelling of the same path.
+/// A lock left by a crash (kill -9, a reboot) names a pid that may belong to
+/// anything by now; trusting any live pid kept such a home locked until
+/// someone deleted the file by hand.
 function servesHome(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
@@ -119,8 +142,19 @@ function servesHome(pid) {
       return false;
     }
   }
-  const escaped = home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`--home ${escaped}(\\s|$)`).test(command.trim());
+  // The value runs to the next ` --flag` (a home may hold spaces).
+  const named = /(?:^|\s)--home\s+(.+?)(?=\s+--\S|$)/.exec(command.trim())?.[1];
+  if (!named) return false;
+  let theirs;
+  if (isAbsolute(named)) {
+    theirs = canonicalHome(named);
+  } else {
+    const cwd = cwdOf(pid);
+    // A relative home we cannot place: a live runner keeps the lock.
+    if (!cwd) return true;
+    theirs = canonicalHome(named, cwd);
+  }
+  return theirs === canonicalHome(home);
 }
 
 async function acquireLock() {

@@ -2,7 +2,7 @@
 // the home locked, and a live runner of the same home must.
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -50,18 +50,23 @@ test("a stale lock is taken over; a live runner's lock holds", async () => {
   mkdirSync(home, { recursive: true });
   writeFileSync(join(home, "holder.lock"), `${stranger.pid}\n`);
   const first = run(home, holder);
-  let second: ChildProcess | undefined;
+  const others: ChildProcess[] = [];
   try {
     assert.equal(await started(first), '{"id":"holder"}');
     assert.equal(readFileSync(join(home, "holder.lock"), "utf8").trim(), String(first.pid));
     // The stranger was not touched.
     assert.equal(stranger.exitCode, null);
-    // A second runner on the same home is refused while the first runs.
-    second = run(home, holder);
-    assert.equal(await started(second), 1);
+    // A second runner on the same home is refused while the first runs,
+    // however it spells the path.
+    symlinkSync(dir, join(dir, "link"));
+    for (const spelling of [home, `${home}/`, join(dir, "link", "home"), join(dir, ".", "home")]) {
+      const other = run(spelling, holder);
+      others.push(other);
+      assert.equal(await started(other), 1, `a runner on ${spelling}`);
+    }
   } finally {
     await stop(first);
-    if (second) await stop(second);
+    for (const other of others) await stop(other);
     stranger.kill();
   }
   assert.ok(!existsSync(join(home, "holder.lock")), "the lock goes with its runner");
