@@ -30,7 +30,8 @@ strip = "symbols"
 
 # Forks, pinned by rev (iroh-live upgrade, donpark/idfon-legacy#209):
 # - moq: donpark/moq branch idfon-333b925, on moq main 333b92575f (iroh-live takes moq
-#   by git, so the patch is on moq-dev/moq). LiquidCodec, libopus 1.6.1 (opusic-sys,
+#   by git, so the patch is on moq-dev/moq). LiquidCodec (frames rebuilt from any copy
+#   the next packet carries count as rebuilt), libopus 1.6.1 (opusic-sys,
 #   not kodecs-opus), opt-in gap recovery, Opus FEC knob, the VideoToolbox decoder's
 #   session reopened after iOS drops it.
 # - iroh-live: donpark/iroh-live branch idfon-f17a5d5, on n0-computer main f17a5d5
@@ -56,15 +57,15 @@ noq-udp = { git = "https://github.com/donpark/noq", rev = "28b98912a496a66745344
 netwatch = { git = "https://github.com/donpark/net-tools", rev = "759bc5c5bd966e7c3d8eeb5ac428e07ca8be3a65" }
 
 [patch."https://github.com/moq-dev/moq"]
-hang = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-kio = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-kio-macros = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-moq-audio = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-moq-json = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-moq-msf = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-moq-mux = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-moq-net = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
-moq-video = { git = "https://github.com/donpark/moq", rev = "1eb6efcb4931191ffd79748d0a7c338917ed177b" }
+hang = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+kio = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+kio-macros = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+moq-audio = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+moq-json = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+moq-msf = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+moq-mux = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+moq-net = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
+moq-video = { git = "https://github.com/donpark/moq", rev = "7879780488eabaf59ecf20256370dda8fb4a8397" }
 
 [patch."https://github.com/n0-computer/iroh-live"]
 iroh-live = { git = "https://github.com/donpark/iroh-live", rev = "d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d" }
