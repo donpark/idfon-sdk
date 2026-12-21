@@ -155,6 +155,9 @@ Read this before pairing, renaming, rekeying or retiring an agent.
     is the audio twin.
   - `node scripts/radio-menu-check.mjs`: the radio-world station menu (OPML
     parse, `show=` paths, the `radio-menu` tool's json-render spec).
+  - `node --test integrations/eve-idfon-voice/test/`: the voice toolkit and
+    `live-relay.mjs` (`live-relay.test.ts` runs two calls through one relay
+    process against a mock bridge).
 - Serving agents (`pnpm agent`, `scripts/live-voice-serve.sh`): read "Serving
   agents: what must hold" in `docs/live-voice.md` before changing them or
   debugging a start. Keys come from the gitignored `idfon-sdk/.env`; don't

@@ -41,10 +41,17 @@ export class TygerEndpointer {
     this.mode = mode;
   }
 
+  /// A new call: nothing from the last call's audio or decisions carries
+  /// over (model state, rule windows, a barge seed, resampler phase, mode).
   reset(): void {
     this.engine.reset();
+    this.sess.seed_u = null;
+    this.sess.reset();
+    this.resampleU = makeResampler();
+    this.resampleA = makeResampler();
     this.pendingU = [];
     this.pendingA = [];
+    this.mode = "listen";
   }
 
   /// Feed one 24 kHz s16 mono chunk (user mic; agent = what the agent played,

@@ -526,20 +526,39 @@ A live call can be terminated in TypeScript without the agent being an Eve
 agent. The holder runs `backend = "relay"` (`agents/voice/relay.json`),
 which:
 
-- hands each caller PCM frame to its bridge as `audio.frame`;
+- hands each caller PCM frame to its bridge as `audio.frame`, with the
+  caller's `call_id`, and sends `live.call.end` (`peer_id`, `call_id`) after
+  the call's last frame, however it ended (hang-up, a newer call from the
+  same caller, a failed backend);
 - the bridge fans those out over SSE at `GET /live/stream` (requires the
   `x-idfon-channel-secret` header, like the POST routes). Between calls it
   sends a `: keepalive` comment every 25 s (`IDFON_BRIDGE_SSE_HEARTBEAT_MS`
   on the holder): Node's fetch drops a body idle for 300 s, so a reader must
   skip events without a `data:` line;
 - plays whatever the relay posts back to `POST /live/audio` (the
-  `audio.append` IPC path) on the call's return leg.
+  `audio.append` IPC path) on the call's return leg. A post naming a
+  `call_id` that is no longer the caller's current call is dropped, so
+  speech still in flight from a hung-up call never plays into the next.
 
 `integrations/eve-idfon-voice/live-relay.mjs` is that relay: a plain Node
 process that reads the SSE stream, end-points utterances, runs STT, forwards
 the transcript to a wrapped agent (`/send await_reply`), TTSes the reply, and
 posts the audio back. Config is `IDFON_VOICE_ENGINE` (`stt`/`tts` blocks as in
 the provider seam, plus `wrap` for the wrapped agent).
+
+One relay process serves call after call (the holder keeps the stream open
+between them), so nothing a call carries is process-wide: each call's audio
+buffer, endpointer state, greeting, turns and speech in flight, transcript
+ids and observation record live in a per-call object, made at its first
+frame and dropped at its end. A call ends on `live.call.end`, when a newer
+call from the same caller starts, or when its frames stop for 10 s
+(`IDFON_RELAY_CALL_IDLE_MS`; the holder paces caller audio, silence
+included, so a gap means the end event was lost). At the end its turns and
+speech are aborted, and late frames of that call are ignored. Transcripts
+carry the caller's call id. The stateful models (tyger endpointer, BCD) are
+claimed and reset by one call at a time; a call that overlaps it (another
+caller) uses the energy endpointer. `test/live-relay.test.ts` runs two calls
+through one relay process.
 
 ```sh
 # 1. voice agent with the relay backend (writes $home/bridge-url)

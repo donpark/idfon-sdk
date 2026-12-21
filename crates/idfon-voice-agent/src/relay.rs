@@ -30,7 +30,9 @@ impl RelayBackend {
     async fn run_loop(&mut self, mut media: VoiceMedia) -> Result<()> {
         let peer = media.bridge.peer_id().to_string();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        eve_idfon::live_audio::register(&peer, tx.clone());
+        // Audio the engine posts for this call only: speech still in flight
+        // from the caller's previous call is dropped.
+        eve_idfon::live_audio::register(&peer, media.bridge.call_id(), tx.clone());
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         loop {
             tokio::select! {
@@ -47,6 +49,9 @@ impl RelayBackend {
             }
         }
         eve_idfon::live_audio::unregister(&peer, &tx);
+        // However the call ended (hang-up, a newer call, a failure), the
+        // engine hears it and starts the next call clean.
+        media.bridge.send_call_end().await;
         Ok(())
     }
 }

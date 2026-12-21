@@ -248,8 +248,10 @@ impl Bridge {
         while let Some(frame) = from_holder.recv().await {
             match frame {
                 IpcFrame::TurnIn { .. } | IpcFrame::InputIn { .. } | IpcFrame::StatusIn { .. } => self.forward(frame),
-                IpcFrame::AudioFrameOut { .. } => {
+                IpcFrame::AudioFrameOut { .. } | IpcFrame::LiveCallEnd { .. } => {
                     // No subscriber is not an error: frames between readers drop.
+                    // A call end can drop too (a lagging reader); the engine
+                    // then ends the call when its frames stop.
                     let _ = self
                         .audio
                         .send(Bytes::from(format!("data: {}\n\n", frame_json(&frame))));
@@ -927,6 +929,7 @@ impl Bridge {
             IpcFrame::AudioAppend {
                 request_id,
                 peer_id: peer_id.to_owned(),
+                call_id: string(&body, "call_id").map(str::to_owned),
                 pcm_base64: pcm_base64.to_owned(),
             },
         )
@@ -1915,11 +1918,19 @@ mod tests {
                 .send(IpcFrame::AudioFrameOut {
                     peer_id: "peer-a".into(),
                     endpoint_id: String::new(),
+                    call_id: "call-1".into(),
                     pcm_base64: "AAAA".into(),
                 })
                 .await
                 .unwrap();
-            while !text.contains("data: ") {
+            h.holder_out
+                .send(IpcFrame::LiveCallEnd {
+                    peer_id: "peer-a".into(),
+                    call_id: "call-1".into(),
+                })
+                .await
+                .unwrap();
+            while !text.contains("live.call.end") {
                 text.push_str(&String::from_utf8_lossy(&response.chunk().await.unwrap().unwrap()));
             }
         };
@@ -1927,17 +1938,20 @@ mod tests {
             .await
             .expect("keepalive and audio within 3 s");
         assert!(text.starts_with(": connected\n\n"), "{text}");
-        let data = text.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
-        let frame: Value = serde_json::from_str(data).unwrap();
-        assert_eq!(
-            frame,
-            json!({ "type": "audio.frame", "peer_id": "peer-a", "pcm_base64": "AAAA" })
-        );
-        // A keepalive is a comment line, never a data event.
-        assert!(text
+        let frames: Vec<Value> = text
             .lines()
-            .filter(|line| line.starts_with("data: "))
-            .all(|line| line.contains("audio.frame")));
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        // The call's frames carry its id, and its end follows them (a
+        // keepalive is a comment line, never a data event).
+        assert_eq!(
+            frames,
+            [
+                json!({ "type": "audio.frame", "peer_id": "peer-a", "call_id": "call-1", "pcm_base64": "AAAA" }),
+                json!({ "type": "live.call.end", "peer_id": "peer-a", "call_id": "call-1" }),
+            ]
+        );
     }
 
     #[tokio::test]

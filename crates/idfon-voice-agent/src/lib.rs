@@ -252,7 +252,20 @@ impl TurnBridge {
             .send(IpcFrame::AudioFrameOut {
                 peer_id: self.peer_id.clone(),
                 endpoint_id: self.endpoint_id.clone(),
+                call_id: self.call_id.clone(),
                 pcm_base64: BASE64.encode(&bytes),
+            })
+            .await;
+    }
+
+    /// Tell the bridge's subscribers this call ended, after its last frame:
+    /// a standalone engine drops the call's state and aborts its turns.
+    pub async fn send_call_end(&self) {
+        let _ = self
+            .out_tx
+            .send(IpcFrame::LiveCallEnd {
+                peer_id: self.peer_id.clone(),
+                call_id: self.call_id.clone(),
             })
             .await;
     }
@@ -817,6 +830,47 @@ pub use idfon_protocol::speech::{speak_text, speak_text_partial, strip_envelopes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_engine_hears_each_calls_frames_and_its_end() {
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let targets: Targets = Default::default();
+        let bridge = |call: &str| {
+            TurnBridge::new(
+                call.into(),
+                "peer".into(),
+                "endpoint".into(),
+                "voice-agent".into(),
+                None,
+                Arc::clone(&targets),
+                out_tx.clone(),
+            )
+        };
+        for call in ["call-1", "call-2"] {
+            let bridge = bridge(call);
+            bridge.send_frame(&[1, -1]).await;
+            bridge.send_call_end().await;
+            match out_rx.recv().await.unwrap() {
+                IpcFrame::AudioFrameOut {
+                    peer_id,
+                    endpoint_id,
+                    call_id,
+                    pcm_base64,
+                } => {
+                    assert_eq!((peer_id.as_str(), endpoint_id.as_str()), ("peer", "endpoint"));
+                    assert_eq!(call_id, call);
+                    assert_eq!(pcm_base64, "AQD//w==");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            match out_rx.recv().await.unwrap() {
+                IpcFrame::LiveCallEnd { peer_id, call_id } => {
+                    assert_eq!((peer_id.as_str(), call_id.as_str()), ("peer", call));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn config_defaults_and_overrides() {

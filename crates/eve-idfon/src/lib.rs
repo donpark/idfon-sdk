@@ -341,6 +341,11 @@ pub enum IpcFrame {
     AudioAppend {
         request_id: String,
         peer_id: String,
+        /// The call the audio belongs to (`audio.frame`'s `call_id`). A chunk
+        /// for a call that is no longer the peer's current one is dropped, so
+        /// speech left over from a hung-up call never plays into the next.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
         pcm_base64: String,
     },
     #[serde(rename = "audio.append.result")]
@@ -354,8 +359,18 @@ pub enum IpcFrame {
         /// is not its account id (idfon-core docs/multi-device.md §5).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         endpoint_id: String,
+        /// The caller's call id: a standalone engine (live-relay.mjs) keeps
+        /// its per-call state under it and starts every call clean.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        call_id: String,
         pcm_base64: String,
     },
+    /// Holder → bridge: the call `call_id` ended (hang-up, a newer call from
+    /// the same caller, or a failed backend). Fanned out on the live audio
+    /// stream after the call's last `audio.frame`, so an engine drops the
+    /// call's state and aborts its in-flight turns.
+    #[serde(rename = "live.call.end")]
+    LiveCallEnd { peer_id: String, call_id: String },
     /// Holder → bridge: the voice pipeline this holder runs, sent once at
     /// startup so the agent can answer which model/STT/TTS it is using. The
     /// bridge caches it and serves `/voice/info` to the Eve extension.
@@ -1327,6 +1342,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             IpcFrame::AudioAppend {
                 request_id,
                 peer_id,
+                call_id,
                 pcm_base64,
             } => {
                 let accepted = BASE64
@@ -1339,7 +1355,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                             .iter()
                             .map(|pair| i16::from_le_bytes(*pair))
                             .collect();
-                        live_audio::append(&peer_id, samples)
+                        live_audio::append(&peer_id, call_id.as_deref(), samples)
                     })
                     .unwrap_or(false);
                 out_tx
