@@ -11,6 +11,11 @@
 //!
 //! Snapshots are throttled (text-so-far, not append-only), so a turn produces
 //! a handful of messages rather than one per delta.
+//!
+//! A snapshot goes where its turn's reply goes: the holder passes the route
+//! of the turn's own reply target (its endpoint and conversation). It used to
+//! be the peer's latest inbound route, remembered per peer, so a 1:1 reply
+//! streamed into a group the peer had written to since.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
@@ -26,29 +31,11 @@ use iroh::EndpointAddr;
 
 use crate::{next_message_id, ticket_for_target};
 
-/// Where a peer's units go: the caller's endpoint + conversation, remembered
-/// from its inbound turns (`ReplyTarget` is keyed by message id; deltas only
-/// carry the peer id).
-#[derive(Debug, Clone)]
+/// Where a turn's units go: its reply target's endpoint + conversation.
+#[derive(Debug, Clone, PartialEq)]
 pub struct PeerRoute {
     pub endpoint_id: String,
     pub conversation: Option<String>,
-}
-
-static ROUTES: OnceLock<Mutex<HashMap<String, PeerRoute>>> = OnceLock::new();
-
-fn routes() -> &'static Mutex<HashMap<String, PeerRoute>> {
-    ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub fn remember_peer(peer_id: &str, route: PeerRoute) {
-    if let Ok(mut routes) = routes().lock() {
-        routes.insert(peer_id.to_string(), route);
-    }
-}
-
-fn route_for(peer_id: &str) -> Option<PeerRoute> {
-    routes().lock().ok().and_then(|routes| routes.get(peer_id).cloned())
 }
 
 /// Minimum spacing between snapshots for one peer.
@@ -64,6 +51,7 @@ struct Emitter {
     last_emit: Option<Instant>,
 }
 
+// carried-state: scope=session, ends=the next turn id for the peer resets its emitter
 static EMITTERS: OnceLock<Mutex<HashMap<String, Emitter>>> = OnceLock::new();
 
 /// Feed one delta; returns the cumulative snapshot to send with the delta
@@ -104,9 +92,9 @@ fn push_at(
     Some((emitter.text.clone(), (turn_id.to_string(), step_index, sequence)))
 }
 
-/// Feed one delta and send the snapshot when due. Fail-open: a send failure
-/// or poisoned registry costs one missing snapshot, never the turn (the final
-/// reply message still arrives).
+/// Feed one delta and send the snapshot, when due, to `route` (the turn's own
+/// reply target). Fail-open: a send failure or poisoned registry costs one
+/// missing snapshot, never the turn (the final reply message still arrives).
 #[allow(
     clippy::too_many_arguments,
     reason = "the IpcFrame::StreamAppend fields plus the holder context"
@@ -116,6 +104,7 @@ pub async fn push_and_send(
     transport: &IrohTransport,
     reply_ticket: Option<&CapabilityTicket>,
     peer: &str,
+    route: &PeerRoute,
     turn_id: &str,
     step_index: u64,
     sequence: u64,
@@ -124,10 +113,7 @@ pub async fn push_and_send(
     let Some((snapshot, (turn, step, seq))) = push_at(peer, turn_id, step_index, sequence, text, Instant::now()) else {
         return;
     };
-    let Some(route) = route_for(peer) else {
-        return;
-    };
-    if let Err(error) = send_snapshot(key, transport, reply_ticket, peer, &route, &turn, step, seq, &snapshot).await {
+    if let Err(error) = send_snapshot(key, transport, reply_ticket, peer, route, &turn, step, seq, &snapshot).await {
         tracing::warn!(
             target: "idfon.holder",
             peer_id = %peer,

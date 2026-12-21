@@ -168,6 +168,10 @@ pub struct TurnBridge {
     reply_tx: mpsc::UnboundedSender<(String, String)>,
     replies: mpsc::UnboundedReceiver<(String, String)>,
     call_id: String,
+    /// Set when the caller re-published this call under the same id (a
+    /// route change or a stereo/mono switch sends a fresh start): the newer
+    /// backend loop carries the call on, so this loop's end is not the call's.
+    continued: Arc<AtomicBool>,
 }
 
 impl TurnBridge {
@@ -192,7 +196,20 @@ impl TurnBridge {
             reply_tx,
             replies,
             call_id,
+            continued: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Shares the call table's "continued" flag for this call
+    /// ([`CallHandle::continued`]).
+    pub fn with_continued(mut self, continued: Arc<AtomicBool>) -> Self {
+        self.continued = continued;
+        self
+    }
+
+    /// Whether a newer start of the same call (same id) took over.
+    pub fn continued(&self) -> bool {
+        self.continued.load(Ordering::Relaxed)
     }
 
     /// Inject one caller transcript as an agent turn; returns the turn id.
@@ -228,6 +245,8 @@ impl TurnBridge {
                 source: Some(self.source.clone()),
                 trace: Some(trace),
                 context: self.context.clone(),
+                // A live call's turn is never journaled: no age to keep.
+                received_at_ms: None,
             })
             .await;
         turn_id
@@ -252,7 +271,20 @@ impl TurnBridge {
             .send(IpcFrame::AudioFrameOut {
                 peer_id: self.peer_id.clone(),
                 endpoint_id: self.endpoint_id.clone(),
+                call_id: self.call_id.clone(),
                 pcm_base64: BASE64.encode(&bytes),
+            })
+            .await;
+    }
+
+    /// Tell the bridge's subscribers this call ended, after its last frame:
+    /// a standalone engine drops the call's state and aborts its turns.
+    pub async fn send_call_end(&self) {
+        let _ = self
+            .out_tx
+            .send(IpcFrame::LiveCallEnd {
+                peer_id: self.peer_id.clone(),
+                call_id: self.call_id.clone(),
             })
             .await;
     }
@@ -632,7 +664,7 @@ async fn handle_call(
     // Resolved while this caller's previous call (if any) still plays. Other
     // callers' calls are untouched: the agent runs one call per caller.
     let answer = backend.prepare().await;
-    replace_call(calls(), &ctx.sender_peer_id);
+    replace_call(calls(), &ctx.sender_peer_id, &call_id);
     let session = CallSession::start(
         &call_id,
         &caller_addr,
@@ -659,12 +691,14 @@ async fn handle_call(
         (rx, Some(tx))
     };
     let (text_tx, caller_text) = mpsc::unbounded_channel::<String>();
+    let continued = Arc::new(AtomicBool::new(false));
     let live_calls = insert_call(
         calls(),
         &ctx.sender_peer_id,
         CallHandle {
             call_id: call_id.clone(),
             stop: Arc::clone(&stop),
+            continued: Arc::clone(&continued),
             text: text_tx,
             _caller_keepalive: caller_keepalive,
         },
@@ -678,7 +712,8 @@ async fn handle_call(
         call_context,
         Arc::clone(&ctx.targets),
         ctx.out_tx.clone(),
-    );
+    )
+    .with_continued(continued);
     // Register this call as the delta sink for the caller so agent-output
     // deltas reach its TTS (F11). Replaced if a newer call for the peer starts.
     let (delta_tx, deltas) = mpsc::unbounded_channel();
@@ -748,6 +783,10 @@ struct CallHandle {
     /// id (a stale stop from an earlier, finished call) is ignored.
     call_id: String,
     stop: Arc<AtomicBool>,
+    /// Set when a newer start names the same call id: the call goes on in
+    /// the newer backend loop, and this loop's end must not end it
+    /// downstream (`live.call.end`).
+    continued: Arc<AtomicBool>,
     /// Caller-text sink for `voice_route.stt = client`.
     text: mpsc::UnboundedSender<String>,
     /// Held so the idle caller channel stays open when the holder doesn't STT.
@@ -756,6 +795,7 @@ struct CallHandle {
 
 type Calls = Mutex<HashMap<String, CallHandle>>;
 
+// carried-state: scope=call, ends=the call's end (or a newer call from the same caller) removes its handle
 static CALLS: OnceLock<Calls> = OnceLock::new();
 
 fn calls() -> &'static Calls {
@@ -775,21 +815,31 @@ fn stop_call(calls: &Calls, peer: &str, call_id: &str) -> bool {
     true
 }
 
-/// Stops `peer`'s running call, if any, for their newer start: a re-publish
-/// of the same call (same id) or a new one.
-fn replace_call(calls: &Calls, peer: &str) {
+/// Stops `peer`'s running call, if any, for their newer start `call_id`: a
+/// re-publish of the same call (same id: the call goes on) or a new one.
+fn replace_call(calls: &Calls, peer: &str, call_id: &str) {
     if let Some(call) = calls.lock().expect("calls mutex poisoned").remove(peer) {
-        call.stop.store(true, Ordering::Relaxed);
-        tracing::info!(target: "idfon.voice", peer_id = %peer, "call replaced by the caller's newer start");
+        stop_for_newer(&call, call_id);
+        tracing::info!(target: "idfon.voice", peer_id = %peer, same_call = call.call_id == call_id, "call replaced by the caller's newer start");
     }
+}
+
+/// Stops `call`'s backend loop for a newer start named `call_id`, marking
+/// it continued when the newer start is the same call.
+fn stop_for_newer(call: &CallHandle, call_id: &str) {
+    if call.call_id == call_id {
+        call.continued.store(true, Ordering::Relaxed);
+    }
+    call.stop.store(true, Ordering::Relaxed);
 }
 
 /// Records `peer`'s call; returns how many calls are now live.
 fn insert_call(calls: &Calls, peer: &str, call: CallHandle) -> usize {
     let mut calls = calls.lock().expect("calls mutex poisoned");
+    let call_id = call.call_id.clone();
     if let Some(older) = calls.insert(peer.to_string(), call) {
         // A start that raced this one's setup: the newest wins.
-        older.stop.store(true, Ordering::Relaxed);
+        stop_for_newer(&older, &call_id);
     }
     calls.len()
 }
@@ -817,6 +867,47 @@ pub use idfon_protocol::speech::{speak_text, speak_text_partial, strip_envelopes
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_engine_hears_each_calls_frames_and_its_end() {
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let targets: Targets = Default::default();
+        let bridge = |call: &str| {
+            TurnBridge::new(
+                call.into(),
+                "peer".into(),
+                "endpoint".into(),
+                "voice-agent".into(),
+                None,
+                Arc::clone(&targets),
+                out_tx.clone(),
+            )
+        };
+        for call in ["call-1", "call-2"] {
+            let bridge = bridge(call);
+            bridge.send_frame(&[1, -1]).await;
+            bridge.send_call_end().await;
+            match out_rx.recv().await.unwrap() {
+                IpcFrame::AudioFrameOut {
+                    peer_id,
+                    endpoint_id,
+                    call_id,
+                    pcm_base64,
+                } => {
+                    assert_eq!((peer_id.as_str(), endpoint_id.as_str()), ("peer", "endpoint"));
+                    assert_eq!(call_id, call);
+                    assert_eq!(pcm_base64, "AQD//w==");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            match out_rx.recv().await.unwrap() {
+                IpcFrame::LiveCallEnd { peer_id, call_id } => {
+                    assert_eq!((peer_id.as_str(), call_id.as_str()), ("peer", call));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn config_defaults_and_overrides() {
@@ -914,10 +1005,37 @@ mod tests {
         let call = CallHandle {
             call_id: call_id.into(),
             stop: Arc::clone(&stop),
+            continued: Arc::new(AtomicBool::new(false)),
             text,
             _caller_keepalive: None,
         };
         (call, stop, text_rx)
+    }
+
+    #[test]
+    fn a_re_publish_of_the_same_call_continues_it() {
+        let calls = Calls::default();
+        let (call, stop, _rx) = handle("a1");
+        let continued = Arc::clone(&call.continued);
+        insert_call(&calls, "alice", call);
+        // A route change re-publishes the call: same id.
+        replace_call(&calls, "alice", "a1");
+        assert!(stop.load(Ordering::Relaxed), "the old backend loop stops");
+        assert!(continued.load(Ordering::Relaxed), "but the call goes on");
+        // A new call (another id) ends the old one.
+        let (call, stop, _rx) = handle("a2");
+        let continued = Arc::clone(&call.continued);
+        insert_call(&calls, "alice", call);
+        replace_call(&calls, "alice", "a3");
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(!continued.load(Ordering::Relaxed));
+        // A raced start under the same id continues the older entry too.
+        let (older, _stop, _rx) = handle("a4");
+        let continued = Arc::clone(&older.continued);
+        insert_call(&calls, "alice", older);
+        let (newer, _stop, _rx) = handle("a4");
+        insert_call(&calls, "alice", newer);
+        assert!(continued.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -929,7 +1047,7 @@ mod tests {
         assert_eq!(insert_call(&calls, "bob", bob), 2, "Bob's call does not end Alice's");
         assert!(!alice_stop.load(Ordering::Relaxed));
         // Bob's newer start replaces only his own call.
-        replace_call(&calls, "bob");
+        replace_call(&calls, "bob", "b2");
         assert!(bob_stop.load(Ordering::Relaxed));
         assert!(!alice_stop.load(Ordering::Relaxed));
         assert!(calls.lock().unwrap().contains_key("alice"));

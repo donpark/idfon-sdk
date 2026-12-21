@@ -163,6 +163,7 @@ type Waiter<T> = oneshot::Sender<Outcome<T>>;
 /// request cleaning up never removes a newer waiter under the same key.
 struct Waiters<T> {
     next: AtomicU64,
+    // carried-state: scope=request, ends=the answer or the request's own timeout removes its waiter
     map: Mutex<HashMap<String, (u64, Waiter<T>)>>,
 }
 
@@ -218,6 +219,7 @@ struct Bridge {
     /// context has `Turn: <id>` is answered with that id as the reply's
     /// `speak.correlation_id`, applied here, never left to the model. Keyed
     /// by the turn's message id ([`answered_turn`]).
+    // carried-state: scope=session, ends=cleared whole past MAX_TURN_IDS (a lost entry costs only the correlation id)
     turn_of: Mutex<HashMap<String, String>>,
     /// The pipeline this holder runs (`voice.info` at startup), merged with
     /// what a live engine declares on `/voice/info`.
@@ -248,8 +250,10 @@ impl Bridge {
         while let Some(frame) = from_holder.recv().await {
             match frame {
                 IpcFrame::TurnIn { .. } | IpcFrame::InputIn { .. } | IpcFrame::StatusIn { .. } => self.forward(frame),
-                IpcFrame::AudioFrameOut { .. } => {
+                IpcFrame::AudioFrameOut { .. } | IpcFrame::LiveCallEnd { .. } => {
                     // No subscriber is not an error: frames between readers drop.
+                    // A call end can drop too (a lagging reader); the engine
+                    // then ends the call when its frames stop.
                     let _ = self
                         .audio
                         .send(Bytes::from(format!("data: {}\n\n", frame_json(&frame))));
@@ -908,6 +912,7 @@ impl Bridge {
             IpcFrame::StreamAppend {
                 request_id,
                 peer_id: string(&body, "peer_id").map(str::to_owned),
+                reply_to: string(&body, "in_reply_to").map(str::to_owned),
                 turn_id: turn_id.to_owned(),
                 step_index,
                 sequence,
@@ -927,6 +932,7 @@ impl Bridge {
             IpcFrame::AudioAppend {
                 request_id,
                 peer_id: peer_id.to_owned(),
+                call_id: string(&body, "call_id").map(str::to_owned),
                 pcm_base64: pcm_base64.to_owned(),
             },
         )
@@ -1432,6 +1438,13 @@ mod tests {
         }
     }
 
+    /// The JSON of a lone `IDFON-SPEAK/1` envelope, parsed: its key order is
+    /// serde_json's, not part of the format.
+    fn speak_envelope(text: &str) -> Value {
+        let body = text.strip_prefix("IDFON-SPEAK/1\n").expect("a speak envelope");
+        serde_json::from_str(body).unwrap()
+    }
+
     async fn harness() -> Harness {
         harness_with(fake_eve().await, Duration::from_secs(25)).await
     }
@@ -1481,6 +1494,7 @@ mod tests {
             source: None,
             trace: None,
             context: context.map(str::to_owned),
+            received_at_ms: None,
         }
     }
 
@@ -1716,7 +1730,10 @@ mod tests {
                 panic!("expected reply.out, got {frame:?}")
             };
             assert_eq!(in_reply_to, "peer-a:m1|peer-a:m1|peer-a");
-            assert_eq!(text, "IDFON-SPEAK/1\n{\"text\":\"hello\",\"correlation_id\":\"t-42\"}");
+            assert_eq!(
+                speak_envelope(&text),
+                json!({ "text": "hello", "correlation_id": "t-42" })
+            );
             h.holder_out
                 .send(IpcFrame::ReplyAck {
                     in_reply_to,
@@ -1838,8 +1855,8 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(
-            body["reply"]["text"],
-            "IDFON-SPEAK/1\n{\"text\":\"noon\",\"correlation_id\":\"t-7\"}"
+            speak_envelope(body["reply"]["text"].as_str().unwrap()),
+            json!({ "text": "noon", "correlation_id": "t-7" })
         );
         // Nothing went through the holder.
         assert!(h.holder_in.try_recv().is_err());
@@ -1894,6 +1911,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stream_and_audio_posts_carry_their_turn_and_call() {
+        let mut h = harness().await;
+        let api = h.api.clone();
+        let post = tokio::spawn(async move {
+            api.post_json(
+                "/stream/append",
+                json!({ "peer_id": "peer-a", "in_reply_to": "peer-a:m1", "turn_id": "t1",
+                        "step_index": 0, "sequence": 1, "text": "Hel" }),
+            )
+            .await
+        });
+        let IpcFrame::StreamAppend {
+            request_id,
+            peer_id,
+            reply_to,
+            text,
+            ..
+        } = h.next_frame().await
+        else {
+            panic!("expected stream.append")
+        };
+        assert_eq!(
+            (peer_id.as_deref(), reply_to.as_deref(), text.as_str()),
+            (Some("peer-a"), Some("peer-a:m1"), "Hel")
+        );
+        h.holder_out
+            .send(IpcFrame::StreamAppendResult {
+                request_id,
+                accepted: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(post.await.unwrap().0, 200);
+
+        let api = h.api.clone();
+        let post = tokio::spawn(async move {
+            api.post_json(
+                "/live/audio",
+                json!({ "peer_id": "peer-a", "call_id": "call-1", "pcm_base64": "AAAA" }),
+            )
+            .await
+        });
+        let IpcFrame::AudioAppend {
+            request_id, call_id, ..
+        } = h.next_frame().await
+        else {
+            panic!("expected audio.append")
+        };
+        assert_eq!(call_id.as_deref(), Some("call-1"));
+        h.holder_out
+            .send(IpcFrame::AudioAppendResult {
+                request_id,
+                accepted: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(post.await.unwrap().0, 200);
+    }
+
+    #[tokio::test]
     async fn the_live_stream_sends_keepalives_and_caller_audio() {
         let h = harness_with(fake_eve().await, Duration::from_millis(100)).await;
         let api = h.api.clone();
@@ -1915,11 +1992,19 @@ mod tests {
                 .send(IpcFrame::AudioFrameOut {
                     peer_id: "peer-a".into(),
                     endpoint_id: String::new(),
+                    call_id: "call-1".into(),
                     pcm_base64: "AAAA".into(),
                 })
                 .await
                 .unwrap();
-            while !text.contains("data: ") {
+            h.holder_out
+                .send(IpcFrame::LiveCallEnd {
+                    peer_id: "peer-a".into(),
+                    call_id: "call-1".into(),
+                })
+                .await
+                .unwrap();
+            while !text.contains("live.call.end") {
                 text.push_str(&String::from_utf8_lossy(&response.chunk().await.unwrap().unwrap()));
             }
         };
@@ -1927,17 +2012,20 @@ mod tests {
             .await
             .expect("keepalive and audio within 3 s");
         assert!(text.starts_with(": connected\n\n"), "{text}");
-        let data = text.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
-        let frame: Value = serde_json::from_str(data).unwrap();
-        assert_eq!(
-            frame,
-            json!({ "type": "audio.frame", "peer_id": "peer-a", "pcm_base64": "AAAA" })
-        );
-        // A keepalive is a comment line, never a data event.
-        assert!(text
+        let frames: Vec<Value> = text
             .lines()
-            .filter(|line| line.starts_with("data: "))
-            .all(|line| line.contains("audio.frame")));
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        // The call's frames carry its id, and its end follows them (a
+        // keepalive is a comment line, never a data event).
+        assert_eq!(
+            frames,
+            [
+                json!({ "type": "audio.frame", "peer_id": "peer-a", "call_id": "call-1", "pcm_base64": "AAAA" }),
+                json!({ "type": "live.call.end", "peer_id": "peer-a", "call_id": "call-1" }),
+            ]
+        );
     }
 
     #[tokio::test]

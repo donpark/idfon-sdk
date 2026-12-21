@@ -1,7 +1,8 @@
 // Relay caller text to the wrapped agent (`IDFON_VOICE_ENGINE.wrap`) over the
 // served agent's bridge and return its reply text. Shared by live-relay.mjs and
-// tyger-relay.mjs; plain Node, no package imports.
-export async function forwardToWrap({ bridge, secret, wrap }, text) {
+// tyger-relay.mjs; plain Node, no package imports. `signal` aborts the wait
+// (live-relay.mjs: the call ended, its turn must not answer into the next).
+export async function forwardToWrap({ bridge, secret, wrap }, text, signal) {
   const replyTo = `wrap-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const response = await fetch(`${bridge}/send`, {
     method: "POST",
@@ -14,6 +15,7 @@ export async function forwardToWrap({ bridge, secret, wrap }, text) {
       text, a2a_depth: 1, await_reply: true, reply_to: replyTo, reply_timeout_ms: 60_000,
       local: wrap.local === true, // wrap = this instance's own agent: bridge routes locally
     }),
+    signal,
   });
   if (!response.ok) throw new Error(`send HTTP ${response.status}`);
   return ((await response.json()).reply?.text ?? "").trim();

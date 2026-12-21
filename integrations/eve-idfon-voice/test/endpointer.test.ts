@@ -64,3 +64,28 @@ test("endpoint survives a turn reset (second turn fires again)", async () => {
   assert.deepEqual(seen, ["endpoint", "endpoint"], `events: ${seen}`);
   assert.ok(engine.resetCalled >= 1, "reset plumbs to the engine");
 });
+
+test("a call reset leaves nothing of the last call behind", async () => {
+  // The pushes until ENDPOINT for a voiced run, from a given endpointer.
+  const voiced = new Uint8Array(2400);
+  const view = new DataView(voiced.buffer);
+  for (let i = 0; i < voiced.length / 2; i++) view.setInt16(i * 2, 8000, true);
+  const odd = voiced.subarray(0, 1000); // leaves resampler phase and a part hop behind
+  const pushesToEndpoint = async (ep: TygerEndpointer) => {
+    for (let i = 1; i <= 40; i++) {
+      if ((await ep.push(voiced)).includes("endpoint")) return i;
+    }
+    return -1;
+  };
+  const fresh = await pushesToEndpoint(new TygerEndpointer(stubEngine() as never, new TurnSession()));
+
+  const engine = stubEngine();
+  const ep = new TygerEndpointer(engine as never, new TurnSession());
+  // The last call: half an utterance, odd-sized chunks, the agent speaking.
+  ep.setMode("speaking");
+  await ep.push(odd);
+  await ep.push(odd);
+  ep.reset();
+  assert.equal(await pushesToEndpoint(ep), fresh);
+  assert.ok(engine.resetCalled >= 1);
+});

@@ -9,6 +9,18 @@
 // Engine blocks are OpenAI-compatible here (see eve-idfon-voice providers for
 // the full seam). `wrap` names the agent to relay to; without it the relay
 // echoes the transcript (a connectivity check).
+//
+// One relay process outlives many calls: the holder keeps the audio stream
+// open between them. Everything a call carries (its audio buffer, endpointer
+// state, greeting, turns and speech in flight, transcript ids, record) lives
+// in a Call made when its first frame arrives and dropped when it ends, so
+// every call starts clean however the last one ended. A call ends on the
+// holder's `live.call.end`, when a newer call from the same caller starts, or
+// when its frames stop for IDLE_END_MS (the holder paces caller audio, silence
+// included, for the whole call, so a gap means the call is gone). Calls are
+// keyed by the caller's peer id and call id together. Frames that come back
+// for an ended call (a re-publish keeps the call id) resume it, clean and
+// without a second greeting.
 
 import { CallRecorder } from "./src/observe/collector.ts";
 import { appendCallRecord, callRecordPath } from "./src/observe/emitter.ts";
@@ -54,7 +66,7 @@ function wavWrap(pcm) {
   return Buffer.concat([header, pcm]);
 }
 
-async function transcribe(pcm) {
+async function transcribe(pcm, signal) {
   const cfg = engine.stt || {};
   const base = (cfg.base_url || "https://ai-gateway.vercel.sh/v1").replace(/\/$/, "");
   // the language knob (IDFON_VOICE_LANG, BCP-47); unset = provider auto-detect
@@ -72,6 +84,7 @@ async function transcribe(pcm) {
         "content-type": "audio/wav",
       },
       body: wavWrap(pcm),
+      signal,
     });
     if (!response.ok) throw new Error(`stt HTTP ${response.status}: ${await response.text()}`);
     return (await response.json()).results?.channels?.[0]?.alternatives?.[0]?.transcript ?? "";
@@ -83,13 +96,13 @@ async function transcribe(pcm) {
   if (lang) form.append("language", lang.split("-")[0]);
   const key = apiKey(cfg);
   const response = await fetch(`${base}/audio/transcriptions`, {
-    method: "POST", headers: key ? { authorization: `Bearer ${key}` } : {}, body: form,
+    method: "POST", headers: key ? { authorization: `Bearer ${key}` } : {}, body: form, signal,
   });
   if (!response.ok) throw new Error(`stt HTTP ${response.status}: ${await response.text()}`);
   return (await response.json()).text ?? "";
 }
 
-async function synthesize(text) {
+async function synthesize(text, signal) {
   const cfg = engine.tts || {};
   const base = (cfg.base_url || "https://ai-gateway.vercel.sh/v1").replace(/\/$/, "");
   const key = apiKey(cfg);
@@ -100,24 +113,34 @@ async function synthesize(text) {
       model: cfg.tts_model || "openai/tts-1", input: text,
       voice: cfg.voice || "alloy", response_format: "pcm",
     }),
+    signal,
   });
   if (!response.ok) throw new Error(`tts HTTP ${response.status}: ${await response.text()}`);
   return Buffer.from(await response.arrayBuffer());
 }
 
-async function forward(text) {
+async function forward(text, signal) {
   if (!engine.wrap) return text; // no wrapped agent: echo the transcript back (check)
-  return forwardToWrap({ bridge, secret, wrap: engine.wrap }, text);
+  return forwardToWrap({ bridge, secret, wrap: engine.wrap }, text, signal);
 }
 
-async function play(peerId, pcm) {
+/// Post one chunk to the call's return leg. The holder drops a chunk whose
+/// call is no longer the caller's current one, and an ended call posts none.
+async function play(call, pcm) {
+  if (call.ended) return;
   // #202 P1: the turn's exact replay audio is the chunks as posted (a barge
   // keeps the played prefix). Only a reply turn collects (`doSpeak`).
-  if (captureSink) captureSink.push(Buffer.from(pcm));
+  if (call.captureSink) call.captureSink.push(Buffer.from(pcm));
   const response = await fetch(`${bridge}/live/audio`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-idfon-channel-secret": secret },
-    body: JSON.stringify({ peer_id: peerId, pcm_base64: pcm.toString("base64") }),
+    // The holder's call id, as it registered the call; none from an older
+    // holder (it then plays to the caller's current call).
+    body: JSON.stringify({
+      peer_id: call.peerId, ...(call.holderCallId ? { call_id: call.holderCallId } : {}),
+      pcm_base64: pcm.toString("base64"),
+    }),
+    signal: call.abort.signal,
   });
   if (!response.ok) throw new Error(`live audio HTTP ${response.status}`);
 }
@@ -258,7 +281,7 @@ async function cuePcm(cfg, text, signal) {
 /// The long reply streams: pace chunks for barge cancellability, estimate the
 /// level from the first 200 ms and apply it to the whole utterance, fade the
 /// first and last chunk.
-async function speakStreamed(cfg, text, peerId, signal) {
+async function speakStreamed(cfg, text, call, signal) {
   const reader = await streamingTts(cfg)(cfg, text, signal);
   let carry = Buffer.alloc(0);
   let clock = 0;
@@ -280,7 +303,7 @@ async function speakStreamed(cfg, text, peerId, signal) {
     const wait = due - Date.now();
     if (wait > 1) await new Promise((resolve) => setTimeout(resolve, wait));
     if (signal.aborted) return;
-    await play(peerId, chunk);
+    await play(call, chunk);
   };
   const flushPre = async (final = false) => {
     if (gain === null) {
@@ -323,74 +346,6 @@ async function speakStreamed(cfg, text, peerId, signal) {
   else if (pending) await post(pending, true);
 }
 
-/** Speak text on the call, streaming when the TTS provider supports it.
- * Serialized and generation-stamped: a barge invalidates queued speech. */
-// #202 P1: the chunk collector for the speaking reply turn (null otherwise).
-let captureSink = null;
-function speak(text, peerId, kind = "reply") {
-  const generation = speechGeneration;
-  const run = speechChain.then(async () => {
-    if (generation !== speechGeneration) return [];
-    return await doSpeak(text, peerId, kind);
-  });
-  speechChain = run.catch(() => {});
-  return run;
-}
-
-async function doSpeak(text, peerId, kind) {
-  const controller = new AbortController();
-  botAbort = controller;
-  botSpeech.speaking = true;
-  botSpeech.kind = kind;
-  botSpeech.onsetMs = Date.now() - callStartedAt;
-  bargePending = false;
-  // #202 P1: collect the chunks as posted — the turn's exact replay audio.
-  const capture = kind === "reply" ? [] : null;
-  captureSink = capture;
-  try {
-    const cfg = engine.tts || {};
-    const spoken = spokenText(text);
-    if (streamingTts(cfg)) {
-      if (isCue(kind)) {
-        let pcm = cueCache.get(text);
-        if (!pcm) {
-          pcm = await cuePcm(cfg, spoken, controller.signal);
-          if (pcm) cueCache.set(text, pcm);
-        }
-        if (pcm && !controller.signal.aborted) await play(peerId, pcm);
-      } else {
-        await speakStreamed(cfg, spoken, peerId, controller.signal);
-      }
-    } else if (!controller.signal.aborted) {
-      const pcm = await synthesize(spoken);
-      normalizePcm(pcm);
-      fadeEdges(pcm);
-      await play(peerId, pcm);
-    }
-  } catch (error) {
-    if (error?.name !== "AbortError") throw error;
-  } finally {
-    captureSink = null;
-    botSpeech.speaking = false;
-    botSpeech.kind = null;
-    botSpeech.stopMs = Date.now() - callStartedAt;
-    if (botAbort === controller) botAbort = null;
-  }
-  return capture ?? [];
-}
-
-/** A floor take while the agent speaks: stop the TTS, drop the turn's reply
- * and any queued filler/backchannel. The already-posted tail (a few hundred
- * ms) plays out; no more PCM is posted. */
-function stopSpeaking(reason) {
-  // A barge during a filler/backchannel/greeting stops only that cue; only a
-  // barge on the reply cancels the turn. (The filler is not the answer.)
-  const cancelsTurn = botSpeech.speaking && botSpeech.kind === "reply";
-  speechGeneration += 1;
-  if (cancelsTurn) turnGeneration += 1;
-  botAbort?.abort();
-  if (botSpeech.speaking) log.info("barge", { reason, kind: botSpeech.kind });
-}
 
 /// The spoken form of a reply: `IDFON-SPEAK/1` carries it in its `text` field
 /// (docs/voice-multimodal.md); every other IDFON-*/1 envelope block is markup
@@ -406,34 +361,274 @@ function spokenText(reply) {
   return reply.replace(/IDFON-[A-Z-]+\/1\s*\n\{[^\n]*\}/g, "").trim();
 }
 
+// Energy endpointer (|s16| > 300, 800 ms quiet tail), mirroring idfon-voice.
+const THRESHOLD = 300;
+const QUIET_FRAMES = (RATE * 0.8);
+function isLoud(pcm) {
+  for (let i = 0; i + 1 < pcm.length; i += 2) {
+    const sample = pcm.readInt16LE(i);
+    if (sample > THRESHOLD || sample < -THRESHOLD) return true;
+  }
+  return false;
+}
+
+// The tyger chain is the authoritative endpointer (src/tyger/endpointer.ts);
+// the energy path stays as the fail-open fallback. IDFON_ENDPOINTER=energy opts out.
+// carried-state: scope=call, ends=the owning call's endCall releases it; the next owner resets it
+let tyger = null;
+// Shadow backchannel detector (src/bcd/): model events land in the call
+// record only, never in behavior. IDFON_BCD=off disables, =on requires the
+// bundle; default 'auto' loads it when present (fail-open).
+// carried-state: scope=call, ends=the owning call's endCall releases it; the next owner resets it
+let bcd = null;
+// The stateful models (tyger, bcd) serve one call at a time: the first call
+// to start claims them and resets them, and they are released at its end. A
+// call that overlaps it (another caller) uses the energy endpointer instead.
+// carried-state: scope=call, ends=endCall clears it
+let modelOwner = null;
+
+const BC_POOL = ["Yeah.", "Right.", "Got it.", "I see."];
+const GREETING_TEXT = process.env.IDFON_VOICE_GREETING || "Hello! I'm here whenever you're ready.";
+const FILLER_TEXTS = (process.env.IDFON_VOICE_FILLERS ?? "One moment.|Still checking.")
+  .split("|").map((s) => s.trim()).filter(Boolean);
+// Synthesized cues for this process's one voice (the engine config is fixed
+// per process).
+// carried-state: scope=process, ends=process exit; keyed by cue text for the process's one voice
+const cueCache = new Map();
+function isCue(kind) {
+  return kind === "greeting" || kind === "backchannel" || kind === "filler";
+}
+async function primeCues() {
+  const cfg = engine.tts || {};
+  if (!streamingTts(cfg)) return;
+  const texts = [...new Set([GREETING_TEXT, ...FILLER_TEXTS, ...BC_POOL])];
+  for (const text of texts) {
+    if (cueCache.has(text)) continue;
+    try {
+      const pcm = await cuePcm(cfg, spokenText(text));
+      if (pcm) cueCache.set(text, pcm);
+    } catch (error) {
+      log.warn("cue cache failed", { text, error: String(error) });
+    }
+  }
+  log.info("cues cached", { count: cueCache.size });
+}
+
+/// A call whose frames stop this long is over (its end event was lost: a
+/// lagging stream reader, a holder restart).
+const IDLE_END_MS = Number(process.env.IDFON_RELAY_CALL_IDLE_MS) || 10_000;
+/// How long an ended call is remembered: frames that come back for it (a
+/// re-publish keeps the call id: a route change or a stereo/mono switch
+/// sends a fresh start) resume it without a second greeting.
+const ENDED_KEEP_MS = 10 * 60_000;
+
+/// A call's key: the caller's peer id and the holder's call id. Call ids
+/// come from callers, so one alone could name another caller's call; an
+/// older holder sends none, and the peer id alone stands in (the idle limit
+/// then ends the call).
+function callKey(peerId, callId) {
+  return `${peerId ?? "?"}\u0000${callId ?? ""}`;
+}
+
+// Live calls by callKey.
+// carried-state: scope=call, ends=endCall removes the call (end event, newer call, or IDLE_END_MS without frames)
+const calls = new Map();
+// Ended call keys -> { at, how }, kept ENDED_KEEP_MS.
+// carried-state: scope=call, ends=each entry expires after ENDED_KEEP_MS (sweep)
+const ended = new Map();
+
+function newCall(key, frame, { greet = true } = {}) {
+  const call = {
+    key,
+    // Transcripts and the record carry the caller's call id, so the app
+    // groups each call's bubbles (and counts calls) correctly.
+    callId: frame.call_id || `call-${Date.now().toString(36)}`,
+    // The id the holder registered the call under (none from an older holder).
+    holderCallId: frame.call_id || null,
+    // Turn ids stay unique even if this process restarts mid-call.
+    nonce: Math.random().toString(36).slice(2, 6),
+    peerId: frame.peer_id ?? null,
+    endpointId: frame.endpoint_id || null,
+    startedAt: Date.now(),
+    lastFrameAt: Date.now(),
+    recorder: null,
+    turnSeq: 0,
+    frames: 0,
+    greeted: !greet,
+    speaking: false,
+    bargePending: false, // a floor take must last BARGE_MIN_MS before it cancels a reply
+    quiet: 0,
+    utterance: Buffer.alloc(0),
+    // Turn work runs off the frame loop, in order (see handleTurn).
+    turnChain: Promise.resolve(),
+    speechChain: Promise.resolve(),
+    speechGeneration: 0,
+    turnGeneration: 0,
+    // bcd bot_state (src/bcd/engine.ts botStateRow): the bot's speech clock.
+    // shortcut: each speak() is one utterance and the gap before it (the agent's
+    // round trip) is always >= 200 ms, so the "last >=200 ms pause" clock restarts
+    // at onset; pauses inside a streamed TTS run are invisible here.
+    botSpeech: { speaking: false, kind: null, onsetMs: null, stopMs: null },
+    botAbort: null,
+    // #202 P1: the chunk collector for the speaking reply turn (null otherwise).
+    captureSink: null,
+    bcIndex: 0,
+    lastBcAt: 0,
+    // Aborted at the call's end: every fetch and wait the call started.
+    abort: new AbortController(),
+    ended: false,
+    ownsModels: false,
+    recordEmitted: false,
+  };
+  call.recorder = new CallRecorder(call.callId, new Date(call.startedAt));
+  if (!modelOwner && (tyger || bcd)) {
+    modelOwner = call;
+    call.ownsModels = true;
+    tyger?.reset();
+    bcd?.reset();
+    if (bcd) call.recorder.markBcdActive();
+  }
+  calls.set(key, call);
+  log.info("call started", {
+    call_id: call.callId, peer_id: call.peerId, live_calls: calls.size,
+    endpointer: call.ownsModels && tyger ? "tyger" : "energy",
+  });
+  return call;
+}
+
+/** Ends a call: aborts its turns and speech (nothing more is posted for it),
+ * releases the shared models, and writes its record. */
+async function endCall(call, how) {
+  if (call.ended) return;
+  call.ended = true;
+  call.speechGeneration += 1;
+  call.turnGeneration += 1;
+  call.abort.abort();
+  call.botAbort?.abort();
+  calls.delete(call.key);
+  ended.set(call.key, { at: Date.now(), how });
+  const leftover = call.utterance.length;
+  if (call.ownsModels) {
+    modelOwner = null;
+    call.ownsModels = false;
+  }
+  log.info("call ended", {
+    call_id: call.callId, peer_id: call.peerId, how, frames: call.frames,
+    leftover_ms: Math.round((leftover / 2 / RATE) * 1000),
+  });
+  // In-flight turns settle quickly once aborted; their records still land.
+  await Promise.race([call.turnChain, new Promise((resolve) => setTimeout(resolve, 2000))]);
+  await emitCallRecord(call);
+}
+
+/// Ends calls whose frames stopped, and forgets old ended keys.
+function sweep() {
+  const now = Date.now();
+  for (const call of [...calls.values()]) {
+    if (now - call.lastFrameAt >= IDLE_END_MS) void endCall(call, "idle");
+  }
+  for (const [key, entry] of ended) {
+    if (now - entry.at >= ENDED_KEEP_MS) ended.delete(key);
+  }
+}
+
+/** Speak text on the call, streaming when the TTS provider supports it.
+ * Serialized and generation-stamped: a barge invalidates queued speech, and
+ * the call's end invalidates all of it. */
+function speak(call, text, kind = "reply") {
+  const generation = call.speechGeneration;
+  const run = call.speechChain.then(async () => {
+    if (generation !== call.speechGeneration || call.ended) return [];
+    return await doSpeak(call, text, kind);
+  });
+  call.speechChain = run.catch(() => {});
+  return run;
+}
+
+async function doSpeak(call, text, kind) {
+  const controller = new AbortController();
+  const onEnd = () => controller.abort();
+  call.abort.signal.addEventListener("abort", onEnd, { once: true });
+  call.botAbort = controller;
+  call.botSpeech.speaking = true;
+  call.botSpeech.kind = kind;
+  call.botSpeech.onsetMs = Date.now() - call.startedAt;
+  call.bargePending = false;
+  // #202 P1: collect the chunks as posted — the turn's exact replay audio.
+  const capture = kind === "reply" ? [] : null;
+  call.captureSink = capture;
+  try {
+    const cfg = engine.tts || {};
+    const spoken = spokenText(text);
+    if (streamingTts(cfg)) {
+      if (isCue(kind)) {
+        let pcm = cueCache.get(text);
+        if (!pcm) {
+          pcm = await cuePcm(cfg, spoken, controller.signal);
+          if (pcm) cueCache.set(text, pcm);
+        }
+        if (pcm && !controller.signal.aborted) await play(call, pcm);
+      } else {
+        await speakStreamed(cfg, spoken, call, controller.signal);
+      }
+    } else if (!controller.signal.aborted) {
+      const pcm = await synthesize(spoken, controller.signal);
+      normalizePcm(pcm);
+      fadeEdges(pcm);
+      if (!controller.signal.aborted) await play(call, pcm);
+    }
+  } catch (error) {
+    if (error?.name !== "AbortError") throw error;
+  } finally {
+    call.abort.signal.removeEventListener("abort", onEnd);
+    call.captureSink = null;
+    call.botSpeech.speaking = false;
+    call.botSpeech.kind = null;
+    call.botSpeech.stopMs = Date.now() - call.startedAt;
+    if (call.botAbort === controller) call.botAbort = null;
+  }
+  return capture ?? [];
+}
+
+/** A floor take while the agent speaks: stop the TTS, drop the turn's reply
+ * and any queued filler/backchannel. The already-posted tail (a few hundred
+ * ms) plays out; no more PCM is posted. */
+function stopSpeaking(call, reason) {
+  // A barge during a filler/backchannel/greeting stops only that cue; only a
+  // barge on the reply cancels the turn. (The filler is not the answer.)
+  const cancelsTurn = call.botSpeech.speaking && call.botSpeech.kind === "reply";
+  call.speechGeneration += 1;
+  if (cancelsTurn) call.turnGeneration += 1;
+  call.botAbort?.abort();
+  if (call.botSpeech.speaking) log.info("barge", { reason, kind: call.botSpeech.kind, call_id: call.callId });
+}
+
 /// The caller's chat shows spoken turns as bubbles: each transcript rides a
 /// plain message as an IDFON-CALL/1 envelope (Models.MessageKind.callTranscript).
 /// `call_id`/`turn_id` are required by the app's decoder (it upserts streaming
 /// snapshots per turn); `role` is "caller" | "agent". No capability ticket:
 /// the holder attaches only grants whose issuer is the target — a ticketless
 /// message rides the phone's signature + known-peer gate.
-// shortcut: one call per relay process (the greet-once and frame counters are
-// process-global) — mint a new call id when the relay learns call boundaries.
-let callId = `call-${Date.now().toString(36)}`;
-let turnSeq = 0;
-// Per-call observation record (src/observe/): turns and truncation marks feed a
-// CallRecorder, one JSONL line at teardown. Fully passive.
-const callStartedAt = Date.now();
-const recorder = new CallRecorder(callId, new Date());
 /// `turnId`/`audioTicket` (#202 P1): a replay re-send reuses the turn's id
 /// and carries the ticket for that turn's exact TTS audio.
-async function sendTranscript(peerId, role, text, isFinal, turnId = `${callId}-t${turnSeq++}`, audioTicket = null) {
+function nextTurnId(call) {
+  return `${call.callId}-${call.nonce}-t${call.turnSeq++}`;
+}
+
+async function sendTranscript(call, role, text, isFinal, turnId = nextTurnId(call), audioTicket = null) {
+  if (call.ended) return;
   const body = JSON.stringify({
-    call_id: callId, turn_id: turnId, role, text, final: isFinal,
+    call_id: call.callId, turn_id: turnId, role, text, final: isFinal,
     ...(audioTicket ? { audio_ticket: audioTicket } : {}),
   });
   await fetch(`${bridge}/send`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-idfon-channel-secret": secret },
     body: JSON.stringify({
-      peer_id: peerId, endpoint_id: endpointOf.get(peerId) ?? peerId, capability_ticket: null,
+      peer_id: call.peerId, endpoint_id: call.endpointId ?? call.peerId, capability_ticket: null,
       text: `IDFON-CALL/1\n${body}`, await_reply: false,
     }),
+    signal: call.abort.signal,
   });
 }
 
@@ -460,158 +655,127 @@ async function publishTurnAudio(chunks) {
   }
 }
 
-// Energy endpointer (|s16| > 300, 800 ms quiet tail), mirroring idfon-voice.
-const THRESHOLD = 300;
-const QUIET_FRAMES = (RATE * 0.8);
-function isLoud(pcm) {
-  for (let i = 0; i + 1 < pcm.length; i += 2) {
-    const sample = pcm.readInt16LE(i);
-    if (sample > THRESHOLD || sample < -THRESHOLD) return true;
-  }
-  return false;
-}
-
-let speaking = false;
-let bargePending = false; // a floor take must last BARGE_MIN_MS before it cancels a reply
-let quiet = 0;
-let utterance = Buffer.alloc(0);
-let frames = 0;
-let greeted = false;
-// Turn work runs off the frame loop, in order (see handleTurn).
-let turnChain = Promise.resolve();
-
-// The tyger chain is the authoritative endpointer (src/tyger/endpointer.ts);
-// the energy path above stays as the fail-open fallback. IDFON_ENDPOINTER=energy opts out.
-let tyger = null;
-// Shadow backchannel detector (src/bcd/): model events land in the call
-// record only, never in behavior. IDFON_BCD=off disables, =on requires the
-// bundle; default 'auto' loads it when present (fail-open).
-let bcd = null;
-// bcd bot_state (src/bcd/engine.ts botStateRow): the bot's speech clock.
-// shortcut: each speak() is one utterance and the gap before it (the agent's
-// round trip) is always >= 200 ms, so the "last >=200 ms pause" clock restarts
-// at onset; pauses inside a streamed TTS run are invisible here.
-const botSpeech = { speaking: false, kind: null, onsetMs: null, stopMs: null };
-let botAbort = null;
-let speechChain = Promise.resolve();
-let speechGeneration = 0;
-let turnGeneration = 0;
-let currentPeerId = null;
-// The caller's endpoint by account: a phone's endpoint is not its account id
-// (idfon-core docs/multi-device.md §5), and transcripts go to the endpoint.
-const endpointOf = new Map();
-const BC_POOL = ["Yeah.", "Right.", "Got it.", "I see."];
-const GREETING_TEXT = process.env.IDFON_VOICE_GREETING || "Hello! I'm here whenever you're ready.";
-const FILLER_TEXTS = (process.env.IDFON_VOICE_FILLERS ?? "One moment.|Still checking.")
-  .split("|").map((s) => s.trim()).filter(Boolean);
-const cueCache = new Map();
-function isCue(kind) {
-  return kind === "greeting" || kind === "backchannel" || kind === "filler";
-}
-async function primeCues() {
-  const cfg = engine.tts || {};
-  if (!streamingTts(cfg)) return;
-  const texts = [...new Set([GREETING_TEXT, ...FILLER_TEXTS, ...BC_POOL])];
-  for (const text of texts) {
-    if (cueCache.has(text)) continue;
-    try {
-      const pcm = await cuePcm(cfg, spokenText(text));
-      if (pcm) cueCache.set(text, pcm);
-    } catch (error) {
-      log.warn("cue cache failed", { text, error: String(error) });
-    }
-  }
-  log.info("cues cached", { count: cueCache.size });
-}
-let bcIndex = 0;
-let lastBcAt = 0;
-
 /** A short reaction while the caller still holds the floor (BCD decision). */
-function speakBackchannel() {
+function speakBackchannel(call) {
   const now = Date.now();
-  if (now - lastBcAt < 1500 || botSpeech.speaking || speaking || !currentPeerId) return;
-  lastBcAt = now;
-  const text = BC_POOL[bcIndex++ % BC_POOL.length];
+  if (now - call.lastBcAt < 1500 || call.botSpeech.speaking || call.speaking || call.ended) return;
+  call.lastBcAt = now;
+  const text = BC_POOL[call.bcIndex++ % BC_POOL.length];
   log.info("backchannel", { text });
-  speak(text, currentPeerId, "backchannel").catch((error) => log.warn("backchannel failed", { error: String(error) }));
+  speak(call, text, "backchannel").catch((error) => log.warn("backchannel failed", { error: String(error) }));
+}
+
+/// The call a frame belongs to, made when its first frame arrives.
+function callFor(frame) {
+  const key = callKey(frame.peer_id, frame.call_id);
+  const live = calls.get(key);
+  if (live) return live;
+  const peer = frame.peer_id ?? null;
+  const gone = ended.get(key);
+  if (gone) {
+    // A leftover frame of a call the caller has since replaced: no one's.
+    if ([...calls.values()].some((other) => other.peerId === peer)) return null;
+    // Frames came back for a call that ended: the holder sends frames only
+    // while a call runs, so this is the same call going on (a re-publish
+    // keeps the id; an idle end was a stall). It resumes, clean, without a
+    // second greeting; an ignored frame would leave the agent deaf and
+    // mute for the rest of the call.
+    ended.delete(key);
+    log.info("call resumed", { call_id: frame.call_id, peer_id: peer, after: gone.how });
+    return newCall(key, frame, { greet: false });
+  }
+  // A newer call from the same caller replaces any older one (the holder
+  // does the same), so its leftovers cannot reach the new call.
+  for (const other of [...calls.values()]) {
+    if (other.peerId === peer) void endCall(other, "replaced");
+  }
+  return newCall(key, frame);
 }
 
 async function onFrame(frame) {
+  const call = callFor(frame);
+  if (!call) return;
   const pcm = Buffer.from(frame.pcm_base64, "base64");
-  currentPeerId = frame?.peer_id ?? currentPeerId;
-  if (frame?.peer_id && frame?.endpoint_id) endpointOf.set(frame.peer_id, frame.endpoint_id);
-  frames += 1;
-  if (frames === 1 || frames % 500 === 0) log.info("frames", { count: frames, peer_id: frame?.peer_id });
+  call.lastFrameAt = Date.now();
+  if (frame.endpoint_id) call.endpointId = frame.endpoint_id;
+  call.frames += 1;
+  if (call.frames === 1 || call.frames % 500 === 0) log.info("frames", { count: call.frames, peer_id: call.peerId, call_id: call.callId });
   // Greet on connect: the live server-cascade plan has no greet turn — the
   // engine's greeting IS the "answer" the caller hears. Without it the call
   // is silent until the caller speaks (the "no sound at all" report).
-  if (frames === 1 && !greeted) {
-    greeted = true;
+  if (!call.greeted) {
+    call.greeted = true;
     const greeting = GREETING_TEXT;
-    log.info("greet", { text: greeting });
-    const greetStart = Date.now() - callStartedAt;
-    speak(greeting, frame?.peer_id, "greeting")
-      .then(() => recorder.addTurn({ text: greeting, role: "agent", started_ms: greetStart, duration_ms: Date.now() - callStartedAt - greetStart }))
+    log.info("greet", { text: greeting, call_id: call.callId });
+    const greetStart = Date.now() - call.startedAt;
+    speak(call, greeting, "greeting")
+      .then(() => call.recorder.addTurn({ text: greeting, role: "agent", started_ms: greetStart, duration_ms: Date.now() - call.startedAt - greetStart }))
       .catch((error) => log.error("greet failed", { error: String(error) }));
-    sendTranscript(frame?.peer_id, "agent", greeting, true).catch((error) => log.warn("transcript send failed", { error: String(error) }));
+    sendTranscript(call, "agent", greeting, true).catch((error) => log.warn("transcript send failed", { error: String(error) }));
   }
-  utterance = Buffer.concat([utterance, pcm]);
-  const decisions = tyger ? await tyger.push(pcm) : [];
+  call.utterance = Buffer.concat([call.utterance, pcm]);
+  const decisions = call.ownsModels && tyger ? await tyger.push(pcm) : [];
+  if (call.ended) return;
   const tygerEnd = decisions.includes("endpoint");
   if (decisions.includes("backchannel") || decisions.includes("barge")) {
     log.info("tyger", { decisions: decisions.join(",") });
   }
   if (decisions.includes("barge")) {
-    recorder.recordPlaybackTruncated(Date.now() - callStartedAt);
-    stopSpeaking("tyger barge");
+    call.recorder.recordPlaybackTruncated(Date.now() - call.startedAt);
+    stopSpeaking(call, "tyger barge");
   }
-  if (bcd) bcd.push(pcm);
+  if (call.ownsModels && bcd) bcd.push(pcm, call);
   if (isLoud(pcm)) {
-    if (!speaking) { speaking = true; utterance = pcm; }
-    quiet = 0;
-    if (bargePending && (!botSpeech.speaking || botSpeech.kind !== "reply" || !speaking)) {
-      bargePending = false; // the reply ended or the acknowledgement stopped
-    } else if (bargePending && utterance.length / 2 / RATE >= 0.4) {
-      bargePending = false;
-      stopSpeaking("bcd floor_take");
+    if (!call.speaking) { call.speaking = true; call.utterance = pcm; }
+    call.quiet = 0;
+    if (call.bargePending && (!call.botSpeech.speaking || call.botSpeech.kind !== "reply" || !call.speaking)) {
+      call.bargePending = false; // the reply ended or the acknowledgement stopped
+    } else if (call.bargePending && call.utterance.length / 2 / RATE >= 0.4) {
+      call.bargePending = false;
+      stopSpeaking(call, "bcd floor_take");
     }
     if (!tygerEnd) return;
   }
-  if (!speaking && !tygerEnd) { utterance = Buffer.alloc(0); return; }
-  quiet += pcm.length / 2;
-  if (quiet < QUIET_FRAMES && !tygerEnd) return;
-  speaking = false;
-  quiet = 0;
-  const speech = utterance;
-  utterance = Buffer.alloc(0);
+  if (!call.speaking && !tygerEnd) { call.utterance = Buffer.alloc(0); return; }
+  call.quiet += pcm.length / 2;
+  if (call.quiet < QUIET_FRAMES && !tygerEnd) return;
+  call.speaking = false;
+  call.quiet = 0;
+  const speech = call.utterance;
+  call.utterance = Buffer.alloc(0);
   if (speech.length < RATE) return; // ignore blips
   // Turn processing must not block frame intake: while STT + the agent + TTS
   // run, caller audio keeps arriving and the endpointer must see it in real
   // time. (Awaiting here compounded seconds of lag per turn — 500 frames of
   // ~10 s audio took 14-20 s wall.) Turns stay in order on a chain.
-  const peerId = frame?.peer_id;
   const trace = frame?.trace;
-  const turnEndMs = Date.now() - callStartedAt;
-  turnChain = turnChain.then(() => handleTurn(speech, peerId, trace, turnEndMs));
+  const turnEndMs = Date.now() - call.startedAt;
+  call.turnChain = call.turnChain.then(() => handleTurn(call, speech, trace, turnEndMs));
 }
 
-async function handleTurn(speech, peerId, trace, turnEndMs) {
+async function handleTurn(call, speech, trace, turnEndMs) {
+  if (call.ended) return;
   const started = Date.now();
-  const generation = turnGeneration;
+  const generation = call.turnGeneration;
+  const signal = call.abort.signal;
+  // A turn of an ended call stops wherever it is: nothing it produces may
+  // reach the next call.
+  const live = () => !call.ended && generation === call.turnGeneration;
   try {
-    const transcript = (await transcribe(speech)).trim();
-    if (!transcript) return;
+    const transcript = (await transcribe(speech, signal)).trim();
+    if (!transcript || call.ended) return;
     const sttMs = Date.now() - started;
     const captureMs = Math.round((speech.length / 2 / RATE) * 1000);
     log.info("heard", {
       transcript_chars: transcript.length,
       stt_ms: sttMs,
       capture_ms: captureMs,
+      call_id: call.callId,
     });
     // Observation record: the user turn is the captured utterance, timed from
     // its audio ([endpoint - capture, endpoint], call-relative).
-    recorder.addTurn({ text: transcript, role: "user", started_ms: turnEndMs - captureMs, duration_ms: captureMs });
-    sendTranscript(peerId, "caller", transcript, true).catch((error) => log.warn("transcript send failed", { error: String(error) }));
+    call.recorder.addTurn({ text: transcript, role: "user", started_ms: turnEndMs - captureMs, duration_ms: captureMs });
+    sendTranscript(call, "caller", transcript, true).catch((error) => log.warn("transcript send failed", { error: String(error) }));
     const replyStart = Date.now();
     // Cover a slow agent/tool turn without talking over the reply: a filler
     // after ~1.2 s and a second at ~6 s, chained so they never overlap, and
@@ -623,66 +787,76 @@ async function handleTurn(speech, peerId, trace, turnEndMs) {
       const text = fillers[i];
       if (replied || !text) return;
       fillerChain = fillerChain.then(async () => {
-        if (replied || generation !== turnGeneration) return;
+        if (replied || !live()) return;
         log.info("filler", { text, after_ms: ms });
-        await speak(text, peerId, "filler");
+        await speak(call, text, "filler");
       }).catch((error) => log.warn("filler failed", { error: String(error) }));
     }, ms));
     let reply;
     try {
-      reply = (await forward(transcript)).trim();
+      reply = (await forward(transcript, signal)).trim();
     } finally {
       replied = true;
       for (const timer of fillerTimers) clearTimeout(timer);
     }
     const replyMs = Date.now() - replyStart; // the agent turn, not the filler
     await fillerChain; // the reply must not start inside a filler
-    if (generation !== turnGeneration) {
-      log.info("turn dropped after barge", { peer_id: peerId });
+    if (!live()) {
+      log.info(call.ended ? "turn dropped: call ended" : "turn dropped after barge", { call_id: call.callId });
       return;
     }
     if (!reply) return;
-    const turnId = `${callId}-t${turnSeq++}`;
-    log.info("reply", { reply_chars: reply.length, turn_id: turnId, peer_id: peerId, trace, reply_ms: replyMs });
+    const turnId = nextTurnId(call);
+    log.info("reply", { reply_chars: reply.length, turn_id: turnId, peer_id: call.peerId, trace, reply_ms: replyMs });
     const spoken = spokenText(reply);
-    sendTranscript(peerId, "agent", spoken, true, turnId).catch((error) => log.warn("transcript send failed", { error: String(error) }));
+    sendTranscript(call, "agent", spoken, true, turnId).catch((error) => log.warn("transcript send failed", { error: String(error) }));
     const playStart = Date.now();
-    const played = await speak(reply, peerId, "reply");
+    const played = await speak(call, reply, "reply");
     // #202 P1: the turn's exact audio (what actually played, barge-trimmed):
     // publish it and re-send the final with the ticket so the bubble replays
     // it instead of re-synthesizing.
-    const ticket = await publishTurnAudio(played);
-    if (ticket) {
-      sendTranscript(peerId, "agent", spoken, true, turnId, ticket)
-        .catch((error) => log.warn("transcript send failed", { error: String(error) }));
+    if (!call.ended) {
+      const ticket = await publishTurnAudio(played);
+      if (ticket) {
+        sendTranscript(call, "agent", spoken, true, turnId, ticket)
+          .catch((error) => log.warn("transcript send failed", { error: String(error) }));
+      }
     }
     // Observation record: the agent turn is the delivery window (TTS + posting),
     // approximating when the caller hears the agent.
-    recorder.addTurn({ text: spokenText(reply), role: "agent", started_ms: playStart - callStartedAt, duration_ms: Date.now() - playStart });
+    call.recorder.addTurn({ text: spoken, role: "agent", started_ms: playStart - call.startedAt, duration_ms: Date.now() - playStart });
     log.info("turn timing", { stt_ms: sttMs, reply_ms: replyMs, total_ms: Date.now() - started });
   } catch (error) {
-    log.error("turn failed", { peer_id: peerId, trace, error: String(error) });
+    if (call.ended && error?.name === "AbortError") {
+      log.info("turn dropped: call ended", { call_id: call.callId });
+      return;
+    }
+    log.error("turn failed", { peer_id: call.peerId, trace, error: String(error) });
   }
 }
 
-// One observation record per call at teardown (src/observe/). Passive: a sink
+// One observation record per call at its end (src/observe/). Passive: a sink
 // failure is logged and dropped. shortcut: a process crash loses the call's
 // record — move to incremental flushes if records go missing in practice.
-let recordEmitted = false;
-async function emitCallRecord() {
-  if (recordEmitted) return;
-  recordEmitted = true;
+async function emitCallRecord(call) {
+  if (call.recordEmitted) return;
+  call.recordEmitted = true;
   try {
-    if (bcd) await bcd.flush();
+    if (bcd && call.recorder) await bcd.flush();
     const path = callRecordPath();
     if (path) {
-      const record = recorder.build();
+      const record = call.recorder.build();
       appendCallRecord(path, record);
       log.info("call record", { path, call_id: record.call_id, turn_count: record.turn_count });
     }
   } catch (error) {
     log.warn("call record failed", { error: String(error) });
   }
+}
+
+/// Ends every live call (the stream closed, or the process stops).
+async function endAll(how) {
+  await Promise.all([...calls.values()].map((call) => endCall(call, how)));
 }
 
 async function main() {
@@ -708,17 +882,21 @@ async function main() {
       const bundle = loadBundle();
       const model = new BcdEngine(await ort.InferenceSession.create(bundle.modelPath));
       const decider = new BcdDecisions();
-      const resample = makeResampler();
+      let resample = makeResampler();
       let pending = [];
       let pump = Promise.resolve(); // serializes the stateful engine
       bcd = {
-        push(pcm) {
-          pending.push(...resample(pcm16ToFloat(new Uint8Array(pcm))));
+        // Fed by the owning call only; its events go to that call.
+        push(pcm, call) {
+          const samples = pcm16ToFloat(new Uint8Array(pcm));
           pump = pump.then(async () => {
-            while (pending.length >= CHUNK_N) {
+            if (call.ended) return;
+            pending.push(...resample(samples));
+            while (pending.length >= CHUNK_N && !call.ended) {
               const chunk = pending.slice(0, CHUNK_N);
               pending = pending.slice(CHUNK_N);
-              const now = Date.now() - callStartedAt;
+              const botSpeech = call.botSpeech;
+              const now = Date.now() - call.startedAt;
               const sinceOnset = botSpeech.onsetMs === null ? 5 : (now - botSpeech.onsetMs) / 1000;
               const sinceStop = botSpeech.stopMs === null ? 5 : (now - botSpeech.stopMs) / 1000;
               const row = botStateRow(
@@ -726,36 +904,43 @@ async function main() {
                 botSpeech.kind === "filler");
               for (const f of await model.chunk(chunk, [...row, ...row])) {
                 const d = decider.onFrame(f.intent, f.vad);
-                if (d.kind !== "none") {
-                  recorder.recordBcdEvent(d.kind, now, d.p);
+                if (d.kind !== "none" && !call.ended) {
+                  call.recorder.recordBcdEvent(d.kind, now, d.p);
                   log.info("bcd", { kind: d.kind, p: d.p });
                   if (d.kind === "floor_take" && botSpeech.speaking) {
                     // A brief "yeah" is an acknowledgement, not a floor take;
                     // let the reply finish unless the caller keeps talking.
-                    if (botSpeech.kind === "reply") bargePending = true;
-                    else stopSpeaking("bcd floor_take");
+                    if (botSpeech.kind === "reply") call.bargePending = true;
+                    else stopSpeaking(call, "bcd floor_take");
                   } else if (d.kind === "backchannel" && !botSpeech.speaking) {
-                    speakBackchannel();
+                    speakBackchannel(call);
                   }
                 }
               }
             }
           }).catch((error) => log.warn("bcd", { error: String(error) }));
         },
+        // A new call: queued after the last call's work, before the new
+        // call's first push, so no state crosses over.
         reset() {
-          decider.reset();
+          pump = pump.then(() => {
+            model.reset();
+            decider.reset();
+            resample = makeResampler();
+            pending = [];
+          }).catch((error) => log.warn("bcd", { error: String(error) }));
         },
         flush() {
           return pump;
         },
       };
-      recorder.markBcdActive();
       log.info("bcd", { kind: "shadow", model: bundle.modelPath });
     } catch (error) {
       log[process.env.IDFON_BCD === "on" ? "warn" : "info"]("bcd off", { reason: String(error) });
     }
   }
-  log.info("listening", { bridge });
+  log.info("listening", { bridge, idle_end_ms: IDLE_END_MS });
+  setInterval(sweep, 1000).unref();
   void primeCues();
   // Declare the real pipeline: the holder's startup info lists the client's
   // on-device options; the info screen should show what this engine uses.
@@ -788,18 +973,26 @@ async function main() {
       let frame;
       try { frame = JSON.parse(line.slice(6)); } catch { continue; }
       if (frame.type === "audio.frame") await onFrame(frame);
+      else if (frame.type === "live.call.end") {
+        // Not awaited: the call's state is dropped at once, and its record
+        // waits for its aborted turns without holding up the next call.
+        const key = callKey(frame.peer_id, frame.call_id);
+        const call = calls.get(key);
+        if (call) void endCall(call, "hung up");
+        else ended.set(key, { at: Date.now(), how: "hung up" });
+      }
     }
   }
-  await turnChain; // in-flight turns still land in the record
-  await emitCallRecord();
+  // In-flight turns still land in their calls' records.
+  await endAll("stream closed");
 }
 
-main().catch(async (error) => { log.error("fatal", { error: String(error) }); await emitCallRecord(); process.exit(1); });
+main().catch(async (error) => { log.error("fatal", { error: String(error) }); await endAll("fatal"); process.exit(1); });
 
-// A supervised restart (or Ctrl-C) must not lose the call record: flush it
-// before exiting. SIGKILL still loses it, by design.
+// A supervised restart (or Ctrl-C) must not lose the calls' records: flush
+// them before exiting. SIGKILL still loses them, by design.
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {
-    emitCallRecord().finally(() => process.exit(0));
+    endAll("relay stopped").finally(() => process.exit(0));
   });
 }

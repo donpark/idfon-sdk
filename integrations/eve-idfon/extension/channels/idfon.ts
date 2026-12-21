@@ -7,6 +7,7 @@ import extension from "../extension";
 import { logger } from "../log";
 import { drainEnvelopes } from "../outbox";
 import { bridge as client } from "../bridge";
+import { lateTurnNote } from "../late";
 
 const log = logger("idfon.agent");
 
@@ -49,6 +50,9 @@ type TurnIn = {
   // active caller-side state (e.g. per-contact speech settings) when it
   // initiates the turn; the agent sees it as a data block, never instructions.
   context?: string;
+  // When the holder admitted the message (Unix ms); a turn replayed or resent
+  // late is labeled for the model (../late.ts).
+  received_at_ms?: number;
 };
 
 const MAX_CONTEXT_CHARS = 4096;
@@ -84,6 +88,7 @@ const INITIAL_STATE: RouteState = {
 
 type Ctx = { state: RouteState };
 
+// carried-state: scope=process, ends=each reply settles (it only orders deliveries; a failure is caught)
 let replyTail: Promise<void> = Promise.resolve();
 
 /**
@@ -224,9 +229,12 @@ export default defineChannel<RouteState, Ctx>({
       }
       const address = sessionAddress(completeTurn);
       const name = attachmentName(completeTurn.text);
+      const late = lateTurnNote(completeTurn.received_at_ms);
+      if (late) log.info("late turn", { message_id: turn.message_id, received_at_ms: turn.received_at_ms });
+      const text = late ? `${late}\n\n${completeTurn.text}` : completeTurn.text;
       const message = completeTurn.blob_ticket
         ? [
-            { type: "text" as const, text: completeTurn.text },
+            { type: "text" as const, text },
             {
               type: "file" as const,
               // The name rides the URL: `fetchFile` only sees the URL, and it
@@ -238,7 +246,7 @@ export default defineChannel<RouteState, Ctx>({
               mediaType: mediaTypeForName(name),
             },
           ]
-        : completeTurn.text;
+        : text;
       const member: SessionMember = {
         messageId: completeTurn.message_id,
         peerId: completeTurn.peer_id,
@@ -328,6 +336,10 @@ export default defineChannel<RouteState, Ctx>({
       if (!member) return;
       await bridge("/stream/append", {
         peer_id: member.peerId,
+        // The turn's own reply key: the holder streams to that turn's reply
+        // target, never to wherever the peer wrote last (a 1:1 reply must
+        // not stream into a group).
+        in_reply_to: member.messageId,
         turn_id: event.scope?.turnId ?? ctx.session.turn.id,
         step_index: ctx.position.line,
         sequence: ctx.position.index,

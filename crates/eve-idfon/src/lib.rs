@@ -31,6 +31,7 @@ pub mod live;
 pub mod live_audio;
 pub mod records;
 pub mod rooms;
+mod seen;
 mod stats;
 use tokio::{
     net::TcpListener,
@@ -39,10 +40,10 @@ use tokio::{
 
 const MAX_MESSAGES_PER_PEER_PER_MINUTE: usize = 120;
 const MAX_TARGETS: usize = 4096;
-const MAX_SEEN_MESSAGES: usize = 10_000;
 const MAX_LIVE_PUBLISHERS: usize = 8;
 const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_LIVE_TTL_SECS: u64 = 3600;
+// carried-state: scope=process, ends=process exit; ids pair it with PROCESS_TOKEN, so a restart never reuses one
 static NEXT_REPLY_ID: AtomicU64 = AtomicU64::new(1);
 /// A random token unique to this process. Holder-generated message ids used to
 /// be a bare in-process counter (`eve_reply_1`, `eve_reply_2`, …), so restarting
@@ -50,6 +51,7 @@ static NEXT_REPLY_ID: AtomicU64 = AtomicU64::new(1);
 /// do exactly that — then silently dropped a new message that happened to reuse
 /// a seen id, which is how a fresh contact invite went missing. The per-process
 /// token makes the ids globally unique across restarts.
+// carried-state: scope=process, ends=process exit (a new random token per process by design)
 static PROCESS_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn next_message_id(prefix: &str) -> String {
@@ -204,6 +206,12 @@ pub enum IpcFrame {
         /// attribute, never as instructions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
+        /// When the holder admitted the message (Unix ms). The journal drops
+        /// a turn past its age limit instead of replaying it, and a backend
+        /// tells its model when a turn reaches it late (`LATE_TURN_MS`).
+        /// Holder-injected turns (voice) are never journaled and leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received_at_ms: Option<u64>,
     },
     /// Bridge → holder: what Eve did with a `turn.in`. `accepted` (Eve has
     /// it) and `rejected` (it never will) close the turn in the journal;
@@ -329,6 +337,13 @@ pub enum IpcFrame {
         /// the call's TTS (absent on older bridges).
         #[serde(default)]
         peer_id: Option<String>,
+        /// The holder's reply key of the turn being answered (its
+        /// `turn.in` message id). Snapshots stream to that turn's own reply
+        /// target, never to wherever the peer wrote last: a 1:1 reply must
+        /// not stream into a group. Absent (an older extension), only a live
+        /// call's TTS gets the delta.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
         turn_id: String,
         step_index: u64,
         sequence: u64,
@@ -341,6 +356,11 @@ pub enum IpcFrame {
     AudioAppend {
         request_id: String,
         peer_id: String,
+        /// The call the audio belongs to (`audio.frame`'s `call_id`). A chunk
+        /// for a call that is no longer the peer's current one is dropped, so
+        /// speech left over from a hung-up call never plays into the next.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
         pcm_base64: String,
     },
     #[serde(rename = "audio.append.result")]
@@ -354,8 +374,18 @@ pub enum IpcFrame {
         /// is not its account id (idfon-core docs/multi-device.md §5).
         #[serde(default, skip_serializing_if = "String::is_empty")]
         endpoint_id: String,
+        /// The caller's call id: a standalone engine (live-relay.mjs) keeps
+        /// its per-call state under it and starts every call clean.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        call_id: String,
         pcm_base64: String,
     },
+    /// Holder → bridge: the call `call_id` ended (hang-up, a newer call from
+    /// the same caller, or a failed backend). Fanned out on the live audio
+    /// stream after the call's last `audio.frame`, so an engine drops the
+    /// call's state and aborts its in-flight turns.
+    #[serde(rename = "live.call.end")]
+    LiveCallEnd { peer_id: String, call_id: String },
     /// Holder → bridge: the voice pipeline this holder runs, sent once at
     /// startup so the agent can answer which model/STT/TTS it is using. The
     /// bridge caches it and serves `/voice/info` to the Eve extension.
@@ -447,7 +477,8 @@ type SharedStats = Arc<std::sync::Mutex<stats::Stats>>;
 fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-type Seen = Arc<Mutex<HashMap<(String, String), String>>>;
+// carried-state: scope=process, ends=each key expires after seen::SEEN_TTL; a full window evicts its oldest
+type Seen = Arc<Mutex<seen::SeenMessages>>;
 type RateLimits = Arc<Mutex<HashMap<String, VecDeque<Instant>>>>;
 type LivePublishers = Arc<Mutex<HashMap<String, LivePublisherEntry>>>;
 
@@ -1095,7 +1126,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
-                let frames = locked(&journal).due(Instant::now());
+                let frames = locked(&journal).due(Instant::now(), now_ms());
                 for frame in frames {
                     if out_tx.send(frame).await.is_err() {
                         return;
@@ -1276,6 +1307,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             IpcFrame::StreamAppend {
                 request_id,
                 peer_id,
+                reply_to,
                 turn_id,
                 step_index,
                 sequence,
@@ -1287,28 +1319,32 @@ async fn serve(options: ServeOptions) -> Result<()> {
                 // before, so the transport stays exercised for text turns.
                 let accepted = !text.is_empty();
                 if accepted {
-                    let routed = peer_id
-                        .as_deref()
-                        .map(|peer| deltas::route(peer, (turn_id.clone(), step_index, sequence, text.clone())))
-                        .unwrap_or(false);
-                    if !routed {
+                    let routed = match delta_route_for(&targets, reply_to.as_deref(), peer_id.as_deref()).await {
+                        DeltaRoute::Call(peer) => {
+                            deltas::route(&peer, (turn_id.clone(), step_index, sequence, text.clone()))
+                        }
                         // Client cascade: the calling app owns the mouth —
                         // forward the delta as a throttled IDFON-CALL/1
                         // transcript snapshot (the unit stream) so it can
                         // speak chunk-per-chunk and upsert the bubble.
-                        if let Some(peer) = peer_id.as_deref() {
+                        DeltaRoute::Snapshot { peer, route } => {
                             cascade::push_and_send(
                                 &key,
                                 &transport,
                                 reply_ticket.as_ref(),
-                                peer,
+                                &peer,
+                                &route,
                                 &turn_id,
                                 step_index,
                                 sequence,
                                 &text,
                             )
                             .await;
+                            false
                         }
+                        DeltaRoute::Drop => false,
+                    };
+                    if !routed {
                         tracing::info!(
                             target: "idfon.holder",
                             turn_id = %turn_id,
@@ -1327,6 +1363,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             IpcFrame::AudioAppend {
                 request_id,
                 peer_id,
+                call_id,
                 pcm_base64,
             } => {
                 let accepted = BASE64
@@ -1339,7 +1376,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                             .iter()
                             .map(|pair| i16::from_le_bytes(*pair))
                             .collect();
-                        live_audio::append(&peer_id, samples)
+                        live_audio::append(&peer_id, call_id.as_deref(), samples)
                     })
                     .unwrap_or(false);
                 out_tx
@@ -1528,6 +1565,7 @@ struct Inbound {
     seen: Seen,
     rate_limits: RateLimits,
     out_tx: mpsc::Sender<IpcFrame>,
+    // carried-state: scope=setting, ends=the --allow-file reload replaces it while the holder runs
     allow: Arc<RwLock<Vec<String>>>,
     holder_peer_id: String,
     transport: Arc<IrohTransport>,
@@ -1642,19 +1680,20 @@ async fn handle_message(
         rooms::registry().observe(conversation, &message.sender.peer_id);
     }
     let key = (message.sender.peer_id.clone(), message.idempotency_key.clone());
-    {
-        let mut seen_guard = seen.lock().await;
-        if let Some(existing) = seen_guard.get(&key) {
-            if existing != &wire_text {
-                let error = HolderError::IdempotencyConflict;
-                let _ = out_tx
-                    .send(IpcFrame::Error {
-                        code: error.code().into(),
-                        message: error.to_string(),
-                    })
-                    .await;
-                return Ok(error.reject(message.message_id));
-            }
+    let admitted = seen.lock().await.admit(key, &wire_text, Instant::now());
+    match admitted {
+        seen::Seen::New => {}
+        seen::Seen::Conflict => {
+            let error = HolderError::IdempotencyConflict;
+            let _ = out_tx
+                .send(IpcFrame::Error {
+                    code: error.code().into(),
+                    message: error.to_string(),
+                })
+                .await;
+            return Ok(error.reject(message.message_id));
+        }
+        seen::Seen::Duplicate => {
             if text.starts_with(idfon_protocol::live_control::LIVE_PREFIX) {
                 tracing::info!(
                     target: "idfon.holder",
@@ -1668,17 +1707,6 @@ async fn handle_message(
                 status: AckStatus::Duplicate,
             });
         }
-        if seen_guard.len() >= MAX_SEEN_MESSAGES {
-            let error = HolderError::ResourceLimit;
-            let _ = out_tx
-                .send(IpcFrame::Error {
-                    code: error.code().into(),
-                    message: error.to_string(),
-                })
-                .await;
-            return Ok(error.reject(message.message_id));
-        }
-        seen_guard.insert(key, wire_text);
     }
 
     // Canonical boundary event: one structured line per admitted crossing, so
@@ -1834,13 +1862,22 @@ async fn handle_message(
         source: None,
         trace: message.trace.clone(),
         context: holder_turn_context(message.context.as_deref(), &live_params),
+        received_at_ms: Some(now_ms()),
     };
     // No await while the journal is locked: its guard is not `Send`.
     let mut targets_guard = targets.lock().await;
     let recorded = {
         let mut journal = locked(&journal);
-        // Full: drop the oldest targets whose turns Eve already took. A live
-        // call's targets are not journaled and are never evicted here.
+        // Full: first the targets of calls that ended (a live call's turns
+        // are never journaled, and nothing else removes them: after 4096
+        // spoken turns every message was refused until a restart), then the
+        // oldest targets whose turns Eve already took.
+        if targets_guard.len() >= MAX_TARGETS {
+            let pruned = prune_ended_call_targets(&mut targets_guard);
+            if pruned > 0 {
+                tracing::warn!(target: "idfon.holder", pruned, "reply targets full; dropped those of ended calls");
+            }
+        }
         while targets_guard.len() >= MAX_TARGETS {
             let Some(old) = journal.evict_oldest() else { break };
             targets_guard.remove(&old);
@@ -1872,13 +1909,6 @@ async fn handle_message(
         return Err(TransportError::Failed(reason));
     }
     locked(&stats).turn(&reply_key, Instant::now());
-    cascade::remember_peer(
-        &message.sender.peer_id,
-        cascade::PeerRoute {
-            endpoint_id: remote_endpoint_id,
-            conversation: message.conversation.clone(),
-        },
-    );
     // A closed bridge loses nothing: the journal replays the turn at the next
     // start.
     if out_tx.send(frame).await.is_err() {
@@ -2797,10 +2827,219 @@ fn now_seconds() -> u64 {
         .as_secs()
 }
 
+/// Drops the reply targets of live-call turns whose call is gone: the
+/// call's commentary receiver closed when the call ended (the authority on
+/// whether it runs). Returns how many were dropped.
+fn prune_ended_call_targets(targets: &mut HashMap<String, ReplyTarget>) -> usize {
+    let before = targets.len();
+    targets.retain(|_, target| {
+        target
+            .live_commentary
+            .as_ref()
+            .is_none_or(|(_, commentary)| !commentary.is_closed())
+    });
+    before - targets.len()
+}
+
+/// Where an agent-output delta goes.
+#[derive(Debug, PartialEq)]
+enum DeltaRoute {
+    /// A live call's turn: the caller's call TTS, when a call runs.
+    Call(String),
+    /// A text turn: a transcript snapshot to the turn's own reply target.
+    Snapshot { peer: String, route: cascade::PeerRoute },
+    /// Nowhere: the reply key names no target this holder knows (unknown
+    /// is not fresh; the final reply still arrives).
+    Drop,
+}
+
+/// Looks up the reply target `reply_to` names (the holder's reply key, as
+/// the extension sends it in `in_reply_to`) and routes the delta by it.
+async fn delta_route_for(targets: &Targets, reply_to: Option<&str>, peer_id: Option<&str>) -> DeltaRoute {
+    let target = match reply_to {
+        Some(reply_to) => targets.lock().await.get(reply_to).cloned(),
+        None => None,
+    };
+    delta_route(reply_to, target.as_ref(), peer_id)
+}
+
+/// Routes a delta by the reply target of the turn it answers (`reply_to`,
+/// the turn's holder message id): never by where the peer wrote last, so a
+/// 1:1 reply cannot stream into a group, nor a text reply into a call. A
+/// delta without a reply key (an extension from before it sent one) reaches
+/// only a live call's TTS.
+fn delta_route(reply_to: Option<&str>, target: Option<&ReplyTarget>, peer_id: Option<&str>) -> DeltaRoute {
+    match (reply_to, target) {
+        (Some(_), Some(target)) if target.live_commentary.is_some() || target.live_only => {
+            DeltaRoute::Call(target.peer_id.clone())
+        }
+        (Some(_), Some(target)) => DeltaRoute::Snapshot {
+            peer: target.peer_id.clone(),
+            route: cascade::PeerRoute {
+                endpoint_id: target.endpoint_id.clone(),
+                conversation: target.conversation.clone(),
+            },
+        },
+        (Some(_), None) => DeltaRoute::Drop,
+        (None, _) => peer_id.map_or(DeltaRoute::Drop, |peer| DeltaRoute::Call(peer.to_owned())),
+    }
+}
+
+/// A turn that reaches its backend this long after the holder admitted it
+/// (a replay after a restart, a resend while the agent was down) is labeled
+/// late for the model. The Eve extension uses the same limit
+/// (`integrations/eve-idfon/extension/late.ts`).
+pub const LATE_TURN_MS: u64 = 2 * 60 * 1000;
+
+/// The note a backend puts before a late turn's text, so the model does not
+/// answer an hour-old "call me in 5 minutes" as if it just arrived. `None`
+/// for a turn on time or without a stamp.
+pub fn late_turn_note(received_at_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let late = now_ms.saturating_sub(received_at_ms?);
+    (late >= LATE_TURN_MS).then(|| {
+        let minutes = late / 60_000;
+        format!(
+            "[Delivered late: this message arrived {minutes} minute{} ago. Answer with that in mind.]",
+            if minutes == 1 { "" } else { "s" }
+        )
+    })
+}
+
+/// Wall-clock Unix milliseconds: stamps saved with a turn outlive the process,
+/// so they cannot be `Instant`s.
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use idfon_core::sign_message_with_ticket;
+
+    #[test]
+    fn a_full_target_map_drops_the_targets_of_ended_calls() {
+        let target = |commentary: Option<mpsc::UnboundedSender<(String, String)>>| ReplyTarget {
+            peer_id: "peer".into(),
+            endpoint_id: "peer-endpoint".into(),
+            conversation: None,
+            a2a_depth: None,
+            live_commentary: commentary.map(|tx| ("turn".to_string(), tx)),
+            live_only: true,
+            trace: None,
+        };
+        let (live_tx, _live_rx) = mpsc::unbounded_channel();
+        let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+        drop(ended_rx); // the call ended
+        let mut targets = HashMap::from([
+            ("text".to_string(), target(None)),
+            ("live".to_string(), target(Some(live_tx))),
+            ("ended-1".to_string(), target(Some(ended_tx.clone()))),
+            ("ended-2".to_string(), target(Some(ended_tx))),
+        ]);
+        assert_eq!(prune_ended_call_targets(&mut targets), 2);
+        let mut kept: Vec<_> = targets.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, ["live", "text"]);
+    }
+
+    #[test]
+    fn a_delta_streams_to_its_own_turn_never_the_peers_latest_route() {
+        let target = |conversation: Option<&str>| ReplyTarget {
+            peer_id: "peer".into(),
+            endpoint_id: "peer-endpoint".into(),
+            conversation: conversation.map(str::to_owned),
+            a2a_depth: None,
+            live_commentary: None,
+            live_only: false,
+            trace: None,
+        };
+        // The peer wrote 1:1, then in a group: the 1:1 reply streams 1:1.
+        let one_to_one = target(None);
+        let group = target(Some("group"));
+        for (turn, conversation) in [(&one_to_one, None), (&group, Some("group"))] {
+            assert_eq!(
+                delta_route(Some("peer:m"), Some(turn), Some("peer")),
+                DeltaRoute::Snapshot {
+                    peer: "peer".into(),
+                    route: cascade::PeerRoute {
+                        endpoint_id: "peer-endpoint".into(),
+                        conversation: conversation.map(str::to_owned),
+                    },
+                }
+            );
+        }
+        // A live call's turn goes to the call.
+        let mut live = target(None);
+        live.live_only = true;
+        assert_eq!(
+            delta_route(Some("voice_1"), Some(&live), Some("peer")),
+            DeltaRoute::Call("peer".into())
+        );
+        // A reply key this holder does not know: nowhere.
+        assert_eq!(delta_route(Some("gone"), None, Some("peer")), DeltaRoute::Drop);
+        // No reply key at all: only a live call may take it.
+        assert_eq!(delta_route(None, None, Some("peer")), DeltaRoute::Call("peer".into()));
+        assert_eq!(delta_route(None, None, None), DeltaRoute::Drop);
+    }
+
+    #[tokio::test]
+    async fn a_delta_finds_its_turns_target_by_the_reply_key() {
+        let target = |conversation: Option<&str>, live_only: bool| ReplyTarget {
+            peer_id: "peer".into(),
+            endpoint_id: "peer-endpoint".into(),
+            conversation: conversation.map(str::to_owned),
+            a2a_depth: None,
+            live_commentary: None,
+            live_only,
+            trace: None,
+        };
+        // Keyed as handle_message keys them: `<peer>:<message id>`.
+        let targets: Targets = Arc::new(Mutex::new(HashMap::from([
+            ("peer:m1".to_string(), target(None, false)),
+            ("peer:m2".to_string(), target(Some("group"), false)),
+            ("peer:voice".to_string(), target(None, true)),
+        ])));
+        let snapshot = |conversation: Option<&str>| DeltaRoute::Snapshot {
+            peer: "peer".into(),
+            route: cascade::PeerRoute {
+                endpoint_id: "peer-endpoint".into(),
+                conversation: conversation.map(str::to_owned),
+            },
+        };
+        // The 1:1 turn streams 1:1 although the group turn came after it.
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:m1"), Some("peer")).await,
+            snapshot(None)
+        );
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:m2"), Some("peer")).await,
+            snapshot(Some("group"))
+        );
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:voice"), Some("peer")).await,
+            DeltaRoute::Call("peer".into())
+        );
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:m9"), Some("peer")).await,
+            DeltaRoute::Drop
+        );
+    }
+
+    #[test]
+    fn a_turn_is_labeled_late_only_past_the_limit() {
+        let now = 1_700_000_000_000;
+        assert_eq!(late_turn_note(None, now), None);
+        assert_eq!(late_turn_note(Some(now - LATE_TURN_MS + 1), now), None);
+        assert_eq!(
+            late_turn_note(Some(now - 60 * 60 * 1000), now).as_deref(),
+            Some("[Delivered late: this message arrived 60 minutes ago. Answer with that in mind.]")
+        );
+        // A stamp in the future (clock skew) is not late.
+        assert_eq!(late_turn_note(Some(now + 5_000), now), None);
+    }
 
     /// A refused caller learns why and stops resending (a closed connection
     /// read as "invalid acknowledgment" and was retried, 2026-12-03); rate
@@ -3373,9 +3612,10 @@ mod tests {
             source: None,
             trace: Some("00-trace-1".into()),
             context: Some("Client STT=Apple Built-in".into()),
+            received_at_ms: Some(1_700_000_000_000),
         };
         assert!(
-            matches!(json_round_trip(&frame), IpcFrame::TurnIn { text, trace, context, .. } if text == "hello" && trace.as_deref() == Some("00-trace-1") && context.as_deref() == Some("Client STT=Apple Built-in"))
+            matches!(json_round_trip(&frame), IpcFrame::TurnIn { text, trace, context, received_at_ms, .. } if text == "hello" && trace.as_deref() == Some("00-trace-1") && context.as_deref() == Some("Client STT=Apple Built-in") && received_at_ms == Some(1_700_000_000_000))
         );
     }
 

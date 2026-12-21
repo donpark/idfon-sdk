@@ -1,8 +1,8 @@
 #!/usr/bin/env node
-import { spawn } from "node:child_process";
-import { existsSync, promises as fs } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, promises as fs, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { logger } from "./log.mjs";
 
@@ -41,6 +41,7 @@ function resolveHolder() {
   return resolve(dir, "bin", "eve-idfon");
 }
 const args = process.argv.slice(2);
+// carried-state: scope=launch, ends=process exit (this run's argv)
 const values = new Map();
 const allows = [];
 for (let i = 0; i < args.length; i += 1) {
@@ -88,9 +89,73 @@ function usage(error) {
 
 // One holder per home: the turn journal lives there.
 const lockPath = join(home, "holder.lock");
+// carried-state: scope=launch, ends=cleanup() at exit removes the lock and stops the holder
 let lockHeld = false;
 let holder;
 let stopping = false;
+
+/// A home path as one spelling: absolute (a relative one against `cwd`), no
+/// trailing slash, symlinks resolved when it exists.
+function canonicalHome(path, cwd = process.cwd()) {
+  const absolute = resolve(cwd, path);
+  try {
+    return realpathSync(absolute);
+  } catch {
+    return absolute;
+  }
+}
+
+/// The working directory of `pid`, when lsof can tell (for a relative
+/// `--home` on its command line).
+function cwdOf(pid) {
+  try {
+    const out = execFileSync("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"], { encoding: "utf8" });
+    return out.split("\n").find((line) => line.startsWith("n"))?.slice(1) || null;
+  } catch {
+    return null;
+  }
+}
+
+/// Whether `pid` still serves this home: alive, and its command line names
+/// `--home <home>` (every runner's does) in any spelling of the same path.
+/// A lock left by a crash (kill -9, a reboot) names a pid that may belong to
+/// anything by now; trusting any live pid kept such a home locked until
+/// someone deleted the file by hand.
+function servesHome(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+  } catch {
+    // Gone, or alive but another user's (EPERM): not our runner.
+    return false;
+  }
+  let command;
+  try {
+    command = execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
+  } catch {
+    // No `ps` to ask: a live pid keeps the lock (two holders on one
+    // journal is the worse failure).
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  // The value runs to the next ` --flag` (a home may hold spaces).
+  const named = /(?:^|\s)--home\s+(.+?)(?=\s+--\S|$)/.exec(command.trim())?.[1];
+  if (!named) return false;
+  let theirs;
+  if (isAbsolute(named)) {
+    theirs = canonicalHome(named);
+  } else {
+    const cwd = cwdOf(pid);
+    // A relative home we cannot place: a live runner keeps the lock.
+    if (!cwd) return true;
+    theirs = canonicalHome(named, cwd);
+  }
+  return theirs === canonicalHome(home);
+}
 
 async function acquireLock() {
   await fs.mkdir(home, { recursive: true });
@@ -101,14 +166,11 @@ async function acquireLock() {
       return;
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      try {
-        const pid = Number((await fs.readFile(lockPath, "utf8")).trim());
-        process.kill(pid, 0);
-        throw new Error(`managed holder already running (pid ${pid})`);
-      } catch (probe) {
-        if (probe?.message?.startsWith("managed holder already running")) throw probe;
-        await fs.rm(lockPath, { force: true });
-      }
+      const held = (await fs.readFile(lockPath, "utf8").catch(() => "")).trim();
+      const pid = Number(held);
+      if (servesHome(pid)) throw new Error(`managed holder already running (pid ${pid})`);
+      log.warn("stale holder lock removed", { lock: lockPath, pid: held || null });
+      await fs.rm(lockPath, { force: true });
     }
   }
 }

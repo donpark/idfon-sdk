@@ -201,14 +201,19 @@ AI_GATEWAY_API_KEY=... scripts/live-voice-serve.sh   # foreground
 
 The script stays in the foreground — run it in a terminal tab, tmux pane, or
 background it yourself; it is not a launchd/daemon service and dies with the
-shell that owns it. Re-running it is safe: it kills the previous instance's
+shell that owns it. Re-running it is safe: it stops the previous instance's
 processes (tracked via pid files in the home dir), rebuilds only when the
-agent source changed, and restarts on the same identity.
+agent source changed, and restarts on the same identity. A pid file is
+trusted only while its pid still runs the command it was started with
+(`scripts/lib/pidfile.sh`, `scripts/test-pidfile.sh`): a file left by a
+crash or a kill -9 is removed at the next start and never kills whatever
+process has that pid now. The voice relay runs under
+`scripts/lib/live-relay-supervisor.sh HOME/` (restarted when it exits).
 
 Check it is alive:
 
 ```sh
-ps -p "$(cat ~/.idfon/live-voice/holder.pid)" >/dev/null && echo up
+ps -p "$(cat ~/.idfon/live-voice/holder.pid)" -o command= | grep -q -- "--home" && echo up
 # or end to end:
 idfon --socket /tmp/idfon/idfond.sock send live-voice \
   --text "ping" --capability-ticket "$(cat ~/.idfon/live-voice/capability-ticket.json)"

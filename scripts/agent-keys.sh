@@ -14,6 +14,7 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+. "$root/scripts/lib/pidfile.sh"
 cli="${IDFON_CLI:-$core_target/release/idfon}"
 socket="${IDFON_SOCKET:-/tmp/idfon/idfond.sock}"
 action=${1:-}
@@ -22,7 +23,8 @@ action=${1:-}
 usage() { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 note() { printf '%s\n' "$*" >&2; }
 home_of() { printf '%s' "$HOME/.idfon/$1"; }
-running() { local pid; pid=$(cat "$(home_of "$1")/holder.pid" 2>/dev/null) && kill -0 "$pid" 2>/dev/null; }
+# The home's holder runs: its pid file names a live holder serving that home.
+running() { local home; home=$(home_of "$1"); pidfile_pid "$home/holder.pid" "* serve --home $home *" >/dev/null; }
 # Keys from the old serve script: `printf '%064d' $((RANDOM*RANDOM))`.
 weak_key() { grep -qE '^0{40}' "$(home_of "$1")/holder.key" 2>/dev/null; }
 served_agents() { bash "$root/scripts/agent.sh" served | tr '\n' ' '; }
