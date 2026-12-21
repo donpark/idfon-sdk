@@ -32,6 +32,7 @@ set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
+. "$root/scripts/lib/pidfile.sh"
 idfon_require_relay
 # The user's daemon: the CLI may start it (the mac app, else idfond), as before.
 export IDFON_NO_AUTOSTART=0
@@ -306,11 +307,42 @@ while IFS= read -r endpoint; do
   [ -n "$endpoint" ] && [ "$endpoint" != "$daemon_id" ] && allow_args+=(--allow "$endpoint")
 done < <(extra_senders | awk '!seen[$0]++')
 
-# Stop anything from a previous run of THIS script (bridge.pid: from before
-# the holder served the bridge itself).
-for pidfile in "$home"/holder.pid "$home"/bridge.pid "$home"/eve.pid; do
-  if [ -f "$pidfile" ]; then kill "$(cat "$pidfile")" 2>/dev/null || true; rm -f "$pidfile"; fi
-done
+# Stop anything left from a previous run of THIS home (a serve killed without
+# its trap), and drop pid files that name anything else: a stale file must
+# neither block the start nor kill a stranger (scripts/lib/pidfile.sh).
+# Each pid is checked against the command it was started with.
+eve_cwd="$home/eve"
+holder_pattern="* serve --home $home *"
+eve_pattern="*/.output/server/index.mjs*"
+relay_pattern="*live-relay-supervisor.sh $home/"
+tyger_pattern="*tyger-relay.mjs*"
+pidfile_clear "$home/holder.pid" "$holder_pattern"
+pidfile_clear "$home/bridge.pid" "*bridge.mjs*"  # from before the holder served the bridge
+pidfile_clear "$home/eve.pid" "$eve_pattern" "$eve_cwd"
+pidfile_clear "$home/live-relay.pid" "$relay_pattern"
+# tyger-relay.pid (the opt-in harness) is left as before: its command line
+# names no home, so a leftover cannot be told from another home's relay.
+# Every exit, a failed start included, stops what this run started (and
+# only that: a pid file a newer run rewrote is left alone).
+holder_child=""
+eve_child=""
+relay_pid=""
+relay_pidfile=""
+relay_pattern_used=""
+stop_children() {
+  pidfile_release "$home/holder.pid" "$holder_child" "$holder_pattern"
+  pidfile_release "$home/eve.pid" "$eve_child" "$eve_pattern" "$eve_cwd"
+  [ -n "$relay_pattern_used" ] && pidfile_release "$home/$relay_pidfile" "$relay_pid" "$relay_pattern_used"
+  # The agency provisioner (agency-serve.sh) belongs to the home, whichever
+  # run started it.
+  local provisioner
+  if provisioner=$(pidfile_pid "$home/agency-provisioner.pid" "*agency-provisioner.mjs*"); then
+    kill "$provisioner" 2>/dev/null || true
+  fi
+  rm -f "$home/agency-provisioner.pid"
+  return 0
+}
+trap stop_children EXIT
 sleep 0.5
 # Senders admitted after startup (e.g. an agency invite) are appended here by
 # the provisioner; the holder reloads the file while running.
@@ -375,7 +407,8 @@ IDFON_ENDPOINT_PORT="$endpoint_port" IDFON_LOG_FILE="$home/holder.log" RUST_LOG=
   ${live_args[@]+"${live_args[@]}"} \
   ${reply_args[@]+"${reply_args[@]}"} \
   >"$home/holder.ticket" 2>>"$home/holder.log" &
-echo $! > "$home/holder.pid"
+holder_child=$!
+echo "$holder_child" > "$home/holder.pid"
 for _ in $(seq 1 150); do [ -s "$home/holder.ticket" ] && break; sleep 0.1; done
 if [ ! -s "$home/holder.ticket" ]; then
   echo "holder failed to start; last lines of $home/holder.log:" >&2
@@ -396,7 +429,6 @@ printf '%s' "$IDFON_BRIDGE_URL" > "$home/bridge-url" 2>/dev/null || true
 # It binds the bridge URL at ITS start, so it must restart with the holder
 # (the stale-relay outage class). ENGINE=harness runs the tyger-s2s reference stack
 # instead (A/B oracle; needs its own run.sh + TYGER_URL).
-relay_pid=""
 if [ "$(jq -r '.backend // empty' "$live_config_path" 2>/dev/null)" = "relay" ]; then
   if [ "${ENGINE:-voice}" = "harness" ]; then
     TYGER_URL="${TYGER_URL:-ws://127.0.0.1:7860/ws}" \
@@ -405,6 +437,8 @@ if [ "$(jq -r '.backend // empty' "$live_config_path" 2>/dev/null)" = "relay" ];
       nohup node "$root/integrations/eve-idfon-voice/tyger-relay.mjs" \
         > "$home/tyger-relay.log" 2>&1 &
     relay_pid=$!
+    relay_pidfile=tyger-relay.pid
+    relay_pattern_used=$tyger_pattern
     echo "$relay_pid" > "$home/tyger-relay.pid"
     echo "companion: tyger relay ($relay_pid -> $TYGER_URL)"
   else
@@ -415,26 +449,14 @@ if [ "$(jq -r '.backend // empty' "$live_config_path" 2>/dev/null)" = "relay" ];
       stt: {provider: "deepgram", api_key_env: "DEEPGRAM_API_KEY"},
       tts: {provider: "deepgram", voice: "aura-2-thalia-en", api_key_env: "DEEPGRAM_API_KEY"},
       wrap: {peer_id: $pid, endpoint_id: $pid, ticket: $ticket, local: true}}')
-    # The relay exits when the holder's SSE stream terminates (a caller
-    # hangup used to kill it: `TypeError: terminated`, 2026-11-07), and an
-    # unsupervised exit leaves every later call silent. Restart it; the
-    # subshell's trap takes the child with it when the serve script stops.
-    (
-      child=""
-      stop() { [ -n "$child" ] && kill "$child" 2>/dev/null; exit 0; }
-      trap stop TERM INT
-      while :; do
-        IDFON_BRIDGE_URL="$IDFON_BRIDGE_URL" IDFON_BRIDGE_SECRET="$IDFON_BRIDGE_SECRET" \
-        IDFON_VOICE_ENGINE="$engine" IDFON_VOICE_HOME="$home" \
-          node "$root/integrations/eve-idfon-voice/live-relay.mjs" \
-            >> "$home/live-relay.log" 2>&1 &
-        child=$!
-        wait "$child" || true  # a killed child must not trip set -e and end the supervisor
-        echo "{\"ts\":\"$(date -u +%FT%TZ)\",\"level\":\"warn\",\"service\":\"eve-idfon-voice\",\"target\":\"idfon.live-relay\",\"message\":\"relay exited; restarting\"}" >> "$home/live-relay.log"
-        sleep 1
-      done
-    ) &
+    # Supervised (restarted when it exits): scripts/lib/live-relay-supervisor.sh.
+    # The serve script's exit stops the supervisor, and the relay with it.
+    IDFON_BRIDGE_URL="$IDFON_BRIDGE_URL" IDFON_BRIDGE_SECRET="$IDFON_BRIDGE_SECRET" \
+    IDFON_VOICE_ENGINE="$engine" \
+      bash "$root/scripts/lib/live-relay-supervisor.sh" "$home/" &
     relay_pid=$!
+    relay_pidfile=live-relay.pid
+    relay_pattern_used=$relay_pattern
     echo "$relay_pid" > "$home/live-relay.pid"
     echo "companion: live-relay ($relay_pid supervised, tyger endpointer, brain=self agent)"
   fi
@@ -479,7 +501,6 @@ fi
 # template from <cwd>/.eve/sandbox-cache, so that is linked to the build's.
 # 0700, like the holder's chat/ and turns-open/: an active session's world
 # holds its messages.
-eve_cwd="$home/eve"
 mkdir -p "$eve_cwd/.eve/sandbox-cache/just-bash"
 chmod 700 "$eve_cwd"
 ln -sfn "$agent_dir/.eve/sandbox-cache/just-bash/templates" "$eve_cwd/.eve/sandbox-cache/just-bash/templates"
@@ -489,7 +510,8 @@ eve_t0=$(ms_now)
   HOST=127.0.0.1 NITRO_HOST=127.0.0.1 PORT="$eve_port" NITRO_PORT="$eve_port" \
   node "$agent_dir/.output/server/index.mjs") \
   >"$home/eve.log" 2>&1 &
-echo $! > "$home/eve.pid"
+eve_child=$!
+echo "$eve_child" > "$home/eve.pid"
 eve_up=0
 for _ in $(seq 1 200); do
   curl -sS -o /dev/null "http://127.0.0.1:$eve_port/idfon/turn" 2>/dev/null && { eve_up=1; break; }
@@ -542,7 +564,6 @@ holder_pid=$(printf '%s' "$contact" | jq -r .id)
   echo "  (iOS: devicectl launch ... -- -pair-ticket $holder_pid \"\$(cat $home/capability-ticket-<ios-identity-key>.json)\")"
 } | tee "$home/pairing.txt"
 
-trap 'kill "$(cat "$home/holder.pid" 2>/dev/null)" "$(cat "$home/eve.pid" 2>/dev/null)" "$(cat "$home/tyger-relay.pid" 2>/dev/null)" "$(cat "$home/live-relay.pid" 2>/dev/null)" "$(cat "$home/agency-provisioner.pid" 2>/dev/null)" 2>/dev/null || true' EXIT
 echo
 echo "serving; Ctrl-C to stop"
 wait

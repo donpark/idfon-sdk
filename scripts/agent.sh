@@ -2,6 +2,7 @@
 set -euo pipefail
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+. "$root/scripts/lib/pidfile.sh"
 action=${1:-}
 name=${2:-}
 roster="$root/agents/agency/roster.json"
@@ -322,11 +323,12 @@ if [[ "$action" == kill ]]; then
     done < <(descendants "$serve_pid")
   fi
   # The agency provisioner is detached (no $home in its command line), so
-  # pgrep below cannot see it — reap it by pidfile.
-  if [[ -r "$home/agency-provisioner.pid" ]]; then
-    read -r pid < "$home/agency-provisioner.pid"
-    [[ "$pid" =~ ^[0-9]+$ ]] && pids+=("$pid")
+  # pgrep below cannot see it — reap it by pidfile, but only while that pid
+  # still runs the provisioner (a stale file may name anyone by now).
+  if pid=$(pidfile_pid "$home/agency-provisioner.pid" "*agency-provisioner.mjs*"); then
+    pids+=("$pid")
   fi
+  rm -f "$home/agency-provisioner.pid"
   while IFS= read -r child; do
     pids+=("$child")
   done < <(pgrep -f "$home/" 2>/dev/null || true)

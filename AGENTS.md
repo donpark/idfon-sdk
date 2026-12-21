@@ -155,6 +155,9 @@ Read this before pairing, renaming, rekeying or retiring an agent.
     is the audio twin.
   - `node scripts/radio-menu-check.mjs`: the radio-world station menu (OPML
     parse, `show=` paths, the `radio-menu` tool's json-render spec).
+  - `scripts/test-pidfile.sh`: `scripts/lib/pidfile.sh`, the pid-file checks
+    the serve scripts and `agent.sh` use (a stale file never kills a
+    stranger or blocks a start).
   - `node --test integrations/eve-idfon-voice/test/`: the voice toolkit and
     `live-relay.mjs` (`live-relay.test.ts` runs two calls through one relay
     process against a mock bridge).
