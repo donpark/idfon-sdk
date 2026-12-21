@@ -31,6 +31,7 @@ pub mod live;
 pub mod live_audio;
 pub mod records;
 pub mod rooms;
+mod seen;
 mod stats;
 use tokio::{
     net::TcpListener,
@@ -39,10 +40,10 @@ use tokio::{
 
 const MAX_MESSAGES_PER_PEER_PER_MINUTE: usize = 120;
 const MAX_TARGETS: usize = 4096;
-const MAX_SEEN_MESSAGES: usize = 10_000;
 const MAX_LIVE_PUBLISHERS: usize = 8;
 const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
 const DEFAULT_LIVE_TTL_SECS: u64 = 3600;
+// carried-state: scope=process, ends=process exit; ids pair it with PROCESS_TOKEN, so a restart never reuses one
 static NEXT_REPLY_ID: AtomicU64 = AtomicU64::new(1);
 /// A random token unique to this process. Holder-generated message ids used to
 /// be a bare in-process counter (`eve_reply_1`, `eve_reply_2`, …), so restarting
@@ -50,6 +51,7 @@ static NEXT_REPLY_ID: AtomicU64 = AtomicU64::new(1);
 /// do exactly that — then silently dropped a new message that happened to reuse
 /// a seen id, which is how a fresh contact invite went missing. The per-process
 /// token makes the ids globally unique across restarts.
+// carried-state: scope=process, ends=process exit (a new random token per process by design)
 static PROCESS_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn next_message_id(prefix: &str) -> String {
@@ -462,7 +464,8 @@ type SharedStats = Arc<std::sync::Mutex<stats::Stats>>;
 fn locked<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-type Seen = Arc<Mutex<HashMap<(String, String), String>>>;
+// carried-state: scope=process, ends=each key expires after seen::SEEN_TTL; a full window evicts its oldest
+type Seen = Arc<Mutex<seen::SeenMessages>>;
 type RateLimits = Arc<Mutex<HashMap<String, VecDeque<Instant>>>>;
 type LivePublishers = Arc<Mutex<HashMap<String, LivePublisherEntry>>>;
 
@@ -1544,6 +1547,7 @@ struct Inbound {
     seen: Seen,
     rate_limits: RateLimits,
     out_tx: mpsc::Sender<IpcFrame>,
+    // carried-state: scope=setting, ends=the --allow-file reload replaces it while the holder runs
     allow: Arc<RwLock<Vec<String>>>,
     holder_peer_id: String,
     transport: Arc<IrohTransport>,
@@ -1658,19 +1662,20 @@ async fn handle_message(
         rooms::registry().observe(conversation, &message.sender.peer_id);
     }
     let key = (message.sender.peer_id.clone(), message.idempotency_key.clone());
-    {
-        let mut seen_guard = seen.lock().await;
-        if let Some(existing) = seen_guard.get(&key) {
-            if existing != &wire_text {
-                let error = HolderError::IdempotencyConflict;
-                let _ = out_tx
-                    .send(IpcFrame::Error {
-                        code: error.code().into(),
-                        message: error.to_string(),
-                    })
-                    .await;
-                return Ok(error.reject(message.message_id));
-            }
+    let admitted = seen.lock().await.admit(key, &wire_text, Instant::now());
+    match admitted {
+        seen::Seen::New => {}
+        seen::Seen::Conflict => {
+            let error = HolderError::IdempotencyConflict;
+            let _ = out_tx
+                .send(IpcFrame::Error {
+                    code: error.code().into(),
+                    message: error.to_string(),
+                })
+                .await;
+            return Ok(error.reject(message.message_id));
+        }
+        seen::Seen::Duplicate => {
             if text.starts_with(idfon_protocol::live_control::LIVE_PREFIX) {
                 tracing::info!(
                     target: "idfon.holder",
@@ -1684,17 +1689,6 @@ async fn handle_message(
                 status: AckStatus::Duplicate,
             });
         }
-        if seen_guard.len() >= MAX_SEEN_MESSAGES {
-            let error = HolderError::ResourceLimit;
-            let _ = out_tx
-                .send(IpcFrame::Error {
-                    code: error.code().into(),
-                    message: error.to_string(),
-                })
-                .await;
-            return Ok(error.reject(message.message_id));
-        }
-        seen_guard.insert(key, wire_text);
     }
 
     // Canonical boundary event: one structured line per admitted crossing, so
@@ -1855,8 +1849,16 @@ async fn handle_message(
     let mut targets_guard = targets.lock().await;
     let recorded = {
         let mut journal = locked(&journal);
-        // Full: drop the oldest targets whose turns Eve already took. A live
-        // call's targets are not journaled and are never evicted here.
+        // Full: first the targets of calls that ended (a live call's turns
+        // are never journaled, and nothing else removes them: after 4096
+        // spoken turns every message was refused until a restart), then the
+        // oldest targets whose turns Eve already took.
+        if targets_guard.len() >= MAX_TARGETS {
+            let pruned = prune_ended_call_targets(&mut targets_guard);
+            if pruned > 0 {
+                tracing::warn!(target: "idfon.holder", pruned, "reply targets full; dropped those of ended calls");
+            }
+        }
         while targets_guard.len() >= MAX_TARGETS {
             let Some(old) = journal.evict_oldest() else { break };
             targets_guard.remove(&old);
@@ -2813,10 +2815,50 @@ fn now_seconds() -> u64 {
         .as_secs()
 }
 
+/// Drops the reply targets of live-call turns whose call is gone: the
+/// call's commentary receiver closed when the call ended (the authority on
+/// whether it runs). Returns how many were dropped.
+fn prune_ended_call_targets(targets: &mut HashMap<String, ReplyTarget>) -> usize {
+    let before = targets.len();
+    targets.retain(|_, target| {
+        target
+            .live_commentary
+            .as_ref()
+            .is_none_or(|(_, commentary)| !commentary.is_closed())
+    });
+    before - targets.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use idfon_core::sign_message_with_ticket;
+
+    #[test]
+    fn a_full_target_map_drops_the_targets_of_ended_calls() {
+        let target = |commentary: Option<mpsc::UnboundedSender<(String, String)>>| ReplyTarget {
+            peer_id: "peer".into(),
+            endpoint_id: "peer-endpoint".into(),
+            conversation: None,
+            a2a_depth: None,
+            live_commentary: commentary.map(|tx| ("turn".to_string(), tx)),
+            live_only: true,
+            trace: None,
+        };
+        let (live_tx, _live_rx) = mpsc::unbounded_channel();
+        let (ended_tx, ended_rx) = mpsc::unbounded_channel();
+        drop(ended_rx); // the call ended
+        let mut targets = HashMap::from([
+            ("text".to_string(), target(None)),
+            ("live".to_string(), target(Some(live_tx))),
+            ("ended-1".to_string(), target(Some(ended_tx.clone()))),
+            ("ended-2".to_string(), target(Some(ended_tx))),
+        ]);
+        assert_eq!(prune_ended_call_targets(&mut targets), 2);
+        let mut kept: Vec<_> = targets.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, ["live", "text"]);
+    }
 
     /// A refused caller learns why and stops resending (a closed connection
     /// read as "invalid acknowledgment" and was retried, 2026-12-03); rate

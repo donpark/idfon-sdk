@@ -178,6 +178,11 @@ the Eve server (`scripts/eve-durable-e2e.sh`):
   holder resends an open turn after 10, 20 and 40 s, then every 60 s, and
   replays open turns at its next start. An Eve outage never stops the holder;
   turns wait in the journal until Eve is back.
+- Inbound dedupe (a sender's transport retry, same idempotency key and
+  text, is acknowledged as a duplicate) keeps keys for 10 minutes and at most
+  10,000 of them; a full window evicts its oldest key instead of refusing
+  messages (`crates/eve-idfon/src/seen.rs`). It used to keep every key for
+  the life of the process and refuse every message after 10,000.
 - The channel sends it to Eve with a delivery `idempotencyKey` (a hash of the
   sender's peer id and idempotency key), so a resend is dropped.
 - Reply routing is saved with the session (`channel.state`: the members and
