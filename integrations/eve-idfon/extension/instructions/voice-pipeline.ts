@@ -13,6 +13,7 @@ const log = logger("idfon.agent");
 
 type VoiceInfo = Record<string, unknown>;
 
+// carried-state: scope=launch, ends=never reset before process exit; follow-up: the bridge merges a live engine's later /voice/info POST, which this first-answer cache never sees (fetch each turn)
 let cached: VoiceInfo | undefined;
 
 async function voiceInfo(): Promise<VoiceInfo | null> {

@@ -9,6 +9,7 @@ const MAX_ENTRIES = 32;
 const MAX_TOTAL_CHARS = 8_000;
 const MAX_VALUE_CHARS = 2_000;
 
+// carried-state: scope=session, ends=contextClear and contextCompact (the agent's context tool) and contextSet's oldest-first eviction empty a session's entries; nothing drops a session's map before process exit (a read creates one); follow-up: delete a session's map when it empties
 const bySession = new Map<string, Map<string, string>>();
 
 function session(sessionId: string): Map<string, string> {

@@ -127,6 +127,8 @@ Read this before pairing, renaming, rekeying or retiring an agent.
 - Rust: `cargo check --workspace --all-targets`; `cargo test -p <crate>`;
   `pnpm lint` (`cargo fmt --check`, then `cargo clippy --workspace
   --all-targets -- -D warnings`; keep it clean).
+- Carried state (statics, singleton fields, module-level state) needs a `carried-state: scope=…, ends=…`
+  comment (idfon-core `docs/carried-state.md`); `pnpm lint` and CI run its check (`pnpm carried-state`).
 - Run `pnpm fmt` (rustfmt, `rustfmt.toml`, 120 columns) before every commit
   that touches Rust; `pnpm lint` checks it. Bulk reformat commits go in
   `.git-blame-ignore-revs`; run `git config blame.ignoreRevsFile

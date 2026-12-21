@@ -48,6 +48,10 @@ jobs:
           repository: donpark/idfon-core
           path: idfon-core
           ref: ${{ startsWith(github.ref, 'refs/tags/npm-v') && github.ref_name || '' }}
+      # Every piece of carried state declares its scope and what ends it
+      # (idfon-core docs/carried-state.md); fails on an unannotated site.
+      - name: Carried-state check
+        run: python3 ../idfon-core/scripts/carried-state.py crates integrations scripts
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:

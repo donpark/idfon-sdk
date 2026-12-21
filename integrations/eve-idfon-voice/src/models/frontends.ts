@@ -15,6 +15,7 @@ export interface Frontend {
   reset(): void;
 }
 
+// carried-state: scope=process, ends=process exit; silentRow fills it once from the fixed mel constants and nothing writes it again
 let zeroRow: number[] | null = null;
 
 /// The row of an all-zero frame, computed once (rows are never written).

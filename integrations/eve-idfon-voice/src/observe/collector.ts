@@ -20,6 +20,7 @@ const HOW_NULLS = { emotion: null, sarcasm: null, delivery: null };
 // Mirrors src/turn.ts's isBackchannel word set (kept in sync by hand: turn.ts
 // is not loadable under plain-Node type stripping, which is how tests and
 // live-relay.mjs run). Backchannels are short acknowledgement-only turns.
+// carried-state: scope=build, ends=never written; a constant word list that changes only with the source (mirrors src/turn.ts)
 const BACKCHANNELS = new Set([
   "mm-hmm",
   "mmhmm",

@@ -15,6 +15,7 @@ pub type Delta = (String, u64, u64, String);
 
 type Sink = UnboundedSender<Delta>;
 
+// carried-state: scope=call, ends=handle_call (idfon-voice-agent) calls unregister when the call's backend loop ends; a newer call from the same peer replaces its sink
 static SINKS: OnceLock<Mutex<HashMap<String, Sink>>> = OnceLock::new();
 
 fn sinks() -> &'static Mutex<HashMap<String, Sink>> {
