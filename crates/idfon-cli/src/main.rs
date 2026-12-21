@@ -47,18 +47,22 @@ use serde_json::{json, Value};
 pub const SKILL: &str = include_str!("../../../skills/idfon/SKILL.md");
 
 /// The active profile (`--profile` / `IDFON_PROFILE`), set once in `run`.
+// carried-state: scope=launch, ends=process exit; run sets it once from this invocation's flags (the MCP server runs each tool as a new process)
 static PROFILE: OnceLock<Option<String>> = OnceLock::new();
 /// `--json`, and the command as a dotted path (`card.send`): the `operation`
 /// of the envelopes the CLI composes. Set once in `main`.
+// carried-state: scope=launch, ends=process exit; main sets both once from this invocation's argv
 static JSON: OnceLock<bool> = OnceLock::new();
 static COMMAND: OnceLock<String> = OnceLock::new();
 const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 /// Auto-started daemons exit after this long with no connected clients.
 const DAEMON_IDLE_EXIT_SECS: &str = "600";
 /// `idfon --keep-alive`: spawned daemon never idles out.
+// carried-state: scope=launch, ends=process exit; run sets it once from this invocation's flags
 static KEEP_ALIVE: OnceLock<bool> = OnceLock::new();
 /// Relay flags forwarded to an auto-started daemon (per-run parameter,
 /// docs/relay-config.md).
+// carried-state: scope=launch, ends=process exit; run sets it once from this invocation's flags
 static RELAY_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Locates idfond: next to the idfon binary first (cargo builds them
@@ -3065,6 +3069,7 @@ fn autostart_disabled() -> bool {
 }
 
 /// Checked once per CLI run: the first connection only.
+// carried-state: scope=launch, ends=process exit; restart_if_stale sets it at the first connection, so later connections in the same run skip the check
 static FRESHNESS_CHECKED: OnceLock<()> = OnceLock::new();
 
 /// Restarts a daemon this CLI autostarted whose code changed on disk since

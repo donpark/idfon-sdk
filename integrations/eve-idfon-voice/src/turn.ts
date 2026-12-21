@@ -143,6 +143,7 @@ export class EchoSuppressor {
   }
 }
 
+// carried-state: scope=build, ends=never written; a constant word list that changes only with the source (mirrored in observe/collector.ts)
 const BACKCHANNELS = new Set([
   "mm-hmm",
   "mmhmm",

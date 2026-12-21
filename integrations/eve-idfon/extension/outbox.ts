@@ -10,6 +10,7 @@
 const MAX_ENVELOPES = 16;
 const MAX_CHARS = 16_000;
 
+// carried-state: scope=session, ends=drainEnvelopes removes the session's list; the idfon channel calls it at each reply (deliverReply) and when a turn settles
 const bySession = new Map<string, string[]>();
 
 /** Queue one client-facing envelope for the session's current turn. */

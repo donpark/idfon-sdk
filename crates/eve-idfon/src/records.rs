@@ -143,6 +143,7 @@ struct PeerLog {
 /// File-backed record buffer. One JSON file per peer.
 pub struct RecordStore {
     root: PathBuf,
+    // carried-state: scope=contact, ends=never for a peer's entry (append trims records past MAX_RECORDS_PER_PEER and drain moves the cursor; the entry, its in-memory text and its file stay); follow-up: age out idle peers
     peers: Mutex<HashMap<String, PeerLog>>,
 }
 
@@ -232,6 +233,7 @@ impl RecordStore {
 
 /// The process-wide store used by the holder runtime.
 pub fn store() -> &'static RecordStore {
+    // carried-state: scope=process, ends=process exit; one store per holder process, its root read from the environment once (its per-peer logs are annotated on RecordStore::peers)
     static STORE: OnceLock<RecordStore> = OnceLock::new();
     STORE.get_or_init(|| RecordStore::open(default_root()))
 }

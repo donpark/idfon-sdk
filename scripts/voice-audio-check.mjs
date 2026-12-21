@@ -46,6 +46,7 @@ function wavWrap(pcm) {
 }
 // -----------------------------------------------------------------------------
 
+// carried-state: scope=test, ends=process exit at the end of this one check run
 let opusPath = process.argv[2];
 let opusBytes;
 if (!opusPath) {

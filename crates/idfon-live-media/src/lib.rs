@@ -108,6 +108,7 @@ pub fn control_return_addr(control: &LiveControl) -> Option<EndpointAddr> {
 /// Bounded, thread-safe PCM hand-off into the return-leg encoder.
 #[derive(Clone, Default)]
 pub struct AudioQueue {
+    // carried-state: scope=leg, ends=CallSession::start makes a new queue per return leg and it drops with the session after shutdown; clear() empties it on barge-in
     samples: Arc<Mutex<VecDeque<i16>>>,
     trailing_byte: Arc<Mutex<Option<u8>>>,
 }
@@ -642,6 +643,7 @@ pub async fn publish_audio(broadcast: LocalBroadcast, audio: AudioQueue, stop: A
 
 /// Eight hex digits from the sub-second clock; call-id suffix, not a secret.
 pub fn rand_suffix() -> String {
+    // carried-state: scope=process, ends=process exit; it only keeps call-id suffixes distinct and steers nothing
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

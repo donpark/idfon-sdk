@@ -547,6 +547,7 @@ async fn search_station(root: &Path, skip: &str) -> Option<(String, Source)> {
 /// stays live and a file keeps its length, so only a URL's first pick waits on
 /// ffprobe (~1-2 s for a live stream to report no length).
 fn probed() -> &'static Mutex<HashMap<String, Option<f64>>> {
+    // carried-state: scope=launch, ends=runner process exit only; no expiry, so a URL whose source turns from live to on-demand (or back) keeps its first answer until a restart
     static PROBED: OnceLock<Mutex<HashMap<String, Option<f64>>>> = OnceLock::new();
     PROBED.get_or_init(Default::default)
 }

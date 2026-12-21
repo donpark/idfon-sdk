@@ -18,6 +18,7 @@ use std::{
 /// External senders observed per conversation.
 #[derive(Default)]
 pub struct RoomRegistry {
+    // carried-state: scope=room, ends=never (observe only adds senders; nothing drops a conversation, or a sender who left, before the holder exits); follow-up: age out idle conversations or read the daemon's member list
     members: Mutex<HashMap<String, HashSet<String>>>,
 }
 
@@ -49,6 +50,7 @@ impl RoomRegistry {
 
 /// The process-wide registry fed by [`crate::handle_message`].
 pub fn registry() -> &'static RoomRegistry {
+    // carried-state: scope=process, ends=process exit; one registry per holder process (its per-conversation sets are annotated on RoomRegistry::members)
     static REGISTRY: OnceLock<RoomRegistry> = OnceLock::new();
     REGISTRY.get_or_init(RoomRegistry::default)
 }
