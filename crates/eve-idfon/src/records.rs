@@ -15,12 +15,20 @@
 //! kind, speaker, ids, timings and counts, with `text` replaced by its length
 //! (`text_chars`). Records still undrained when the holder restarts reach Eve
 //! without their text.
+//!
+//! Nothing here is kept for good: a drain drops the text it handed Eve, text
+//! nobody drained goes after [`MAX_TEXT_AGE`], and a peer with no record in
+//! [`MAX_PEER_IDLE`] is dropped from memory and disk. The store sweeps when it
+//! opens (healing files earlier runs left) and then hourly as it is used.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, OnceLock,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -29,6 +37,22 @@ use serde::{Deserialize, Serialize};
 /// advanced past them). ponytail: bounded file, raise if long audit retention
 /// is ever required.
 const MAX_RECORDS_PER_PEER: usize = 2000;
+/// Undrained text older than this leaves memory; its record stays, and
+/// reaches Eve without text as after a restart.
+pub const MAX_TEXT_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// A peer with no record this recent is dropped: its log, its text and its
+/// file.
+pub const MAX_PEER_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// How often use of the store sweeps it.
+const SWEEP_EVERY: Duration = Duration::from_secs(60 * 60);
+/// A record stamped further in the future than this has no readable age.
+const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+
+/// Whether `at_ms` is older than `max_age` at `now_ms`, or from the future.
+fn aged(at_ms: u64, now_ms: u64, max_age: Duration) -> bool {
+    at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW.as_millis() as u64)
+        || now_ms.saturating_sub(at_ms) > max_age.as_millis() as u64
+}
 
 /// One durable record: a final transcript line or a hangup summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +150,14 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// What one sweep dropped.
+#[derive(Debug, Default, PartialEq)]
+struct Swept {
+    texts: usize,
+    peers: usize,
+    unreadable: usize,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct PeerLog {
     #[serde(default)]
@@ -140,19 +172,98 @@ struct PeerLog {
     records: Vec<VoiceRecord>,
 }
 
+impl PeerLog {
+    /// When the newest record was written (0 with none).
+    fn newest_ms(&self) -> u64 {
+        self.records.iter().map(|record| record.at_ms).max().unwrap_or(0)
+    }
+}
+
 /// File-backed record buffer. One JSON file per peer.
 pub struct RecordStore {
     root: PathBuf,
-    // carried-state: scope=contact, ends=never for a peer's entry (append trims records past MAX_RECORDS_PER_PEER and drain moves the cursor; the entry, its in-memory text and its file stay); follow-up: age out idle peers
+    // carried-state: scope=contact, ends=a drain drops the text it returns, undrained text expires after MAX_TEXT_AGE, and a peer with no record in MAX_PEER_IDLE is dropped with its file (sweep, at open and hourly)
     peers: Mutex<HashMap<String, PeerLog>>,
+    /// When the store last swept (Unix ms).
+    swept_at_ms: AtomicU64,
 }
 
 impl RecordStore {
+    /// Opens the store at `root` and sweeps it: files an earlier run left for
+    /// idle peers, or that do not parse, are removed (and logged).
     pub fn open(root: PathBuf) -> Self {
-        Self {
+        let store = Self {
             root,
             peers: Mutex::new(HashMap::new()),
+            swept_at_ms: AtomicU64::new(0),
+        };
+        store.sweep(now_ms());
+        store
+    }
+
+    /// Drops what has aged (see the module docs) at `now_ms`, in memory and
+    /// on disk.
+    fn sweep(&self, now_ms: u64) -> Swept {
+        let mut peers = self.peers.lock().expect("record store poisoned");
+        self.sweep_locked(&mut peers, now_ms)
+    }
+
+    fn sweep_locked(&self, peers: &mut HashMap<String, PeerLog>, now_ms: u64) -> Swept {
+        self.swept_at_ms.store(now_ms, Ordering::Relaxed);
+        let mut swept = Swept::default();
+        let mut idle = Vec::new();
+        for (peer_id, log) in peers.iter_mut() {
+            if aged(log.newest_ms(), now_ms, MAX_PEER_IDLE) {
+                idle.push(peer_id.clone());
+                continue;
+            }
+            // In memory only: the file never holds text.
+            for record in &mut log.records {
+                if record.text.is_some() && aged(record.at_ms, now_ms, MAX_TEXT_AGE) {
+                    *record = record.without_text();
+                    swept.texts += 1;
+                }
+            }
         }
+        for peer_id in idle {
+            peers.remove(&peer_id);
+            let _ = std::fs::remove_file(self.file(&peer_id));
+            swept.peers += 1;
+        }
+        // Files of peers not loaded this run: an earlier run's leftovers.
+        let loaded: HashSet<PathBuf> = peers.keys().map(|peer_id| self.file(peer_id)).collect();
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|ext| ext != "json") || loaded.contains(&path) {
+                    continue;
+                }
+                match std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<PeerLog>(&bytes).ok())
+                {
+                    None => {
+                        let _ = std::fs::remove_file(&path);
+                        swept.unreadable += 1;
+                    }
+                    Some(log) if aged(log.newest_ms(), now_ms, MAX_PEER_IDLE) => {
+                        let _ = std::fs::remove_file(&path);
+                        swept.peers += 1;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if swept != Swept::default() {
+            tracing::info!(
+                target: "idfon.holder",
+                texts_dropped = swept.texts,
+                idle_peers_dropped = swept.peers,
+                unreadable_files_dropped = swept.unreadable,
+                "voice records swept"
+            );
+        }
+        swept
     }
 
     fn file(&self, peer_id: &str) -> PathBuf {
@@ -172,6 +283,10 @@ impl RecordStore {
 
     fn with_peer<T>(&self, peer_id: &str, f: impl FnOnce(&mut PeerLog) -> T) -> T {
         let mut peers = self.peers.lock().expect("record store poisoned");
+        let now = now_ms();
+        if now.saturating_sub(self.swept_at_ms.load(Ordering::Relaxed)) >= SWEEP_EVERY.as_millis() as u64 {
+            self.sweep_locked(&mut peers, now);
+        }
         let log = peers.entry(peer_id.to_string()).or_insert_with(|| {
             std::fs::read_to_string(self.file(peer_id))
                 .ok()
@@ -226,6 +341,12 @@ impl RecordStore {
                 .collect();
             log.drained_upto = log.next_seq;
             log.last_drained_turn = turn_id.to_string();
+            // Eve has the text now; nothing returns it again.
+            for record in &mut log.records {
+                if record.text.is_some() {
+                    *record = record.without_text();
+                }
+            }
             drained
         })
     }
@@ -331,6 +452,78 @@ mod tests {
         assert_eq!(store.drain("peer-b", "").len(), 1);
         store.append("peer-b", VoiceRecord::transcript("call-1", "agent", "two"));
         assert_eq!(store.drain("peer-b", "").len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+    fn record_at(text: &str, at_ms: u64) -> VoiceRecord {
+        let mut record = VoiceRecord::transcript("call-1", "caller", text);
+        record.at_ms = at_ms;
+        record
+    }
+
+    #[test]
+    fn a_drain_drops_the_text_it_handed_eve() {
+        let (store, dir) = temp_store();
+        store.append("peer-d", VoiceRecord::transcript("call-1", "caller", "private words"));
+        assert_eq!(
+            store.drain("peer-d", "turn-1")[0].text.as_deref(),
+            Some("private words")
+        );
+        let peers = store.peers.lock().unwrap();
+        let kept = &peers["peer-d"].records[0];
+        assert_eq!((kept.text.as_deref(), kept.text_chars), (None, Some(13)));
+        drop(peers);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn idle_peers_and_old_undrained_text_age_out() {
+        let (store, dir) = temp_store();
+        let now = now_ms();
+        let idle_ms = MAX_PEER_IDLE.as_millis() as u64;
+        store.append("peer-idle", record_at("long ago", now - idle_ms - DAY_MS));
+        store.append("peer-quiet", record_at("yesterday's call", now - 2 * DAY_MS));
+        store.append("peer-busy", record_at("just now", now));
+        assert!(store.file("peer-idle").exists());
+        let swept = store.sweep(now);
+        assert_eq!(
+            swept,
+            Swept {
+                texts: 1,
+                peers: 1,
+                unreadable: 0
+            }
+        );
+        // The idle peer is gone from memory and disk.
+        assert!(!store.file("peer-idle").exists());
+        assert!(!store.peers.lock().unwrap().contains_key("peer-idle"));
+        // The quiet peer keeps its record, without the day-old text.
+        let quiet = store.drain("peer-quiet", "turn-1");
+        assert_eq!((quiet.len(), quiet[0].text.as_deref()), (1, None));
+        assert_eq!(store.drain("peer-busy", "turn-1")[0].text.as_deref(), Some("just now"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn opening_the_store_heals_files_an_earlier_run_left() {
+        let (store, dir) = temp_store();
+        let now = now_ms();
+        let idle_ms = MAX_PEER_IDLE.as_millis() as u64;
+        store.append("peer-old", record_at("x", now - idle_ms - DAY_MS));
+        store.append("peer-new", record_at("y", now - DAY_MS));
+        // A clock that jumped back must not keep a peer forever.
+        store.append("peer-future", record_at("z", now + 30 * DAY_MS));
+        drop(store);
+        std::fs::write(dir.join("torn.json"), b"{\"records\": [").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"not ours").unwrap();
+        let reopened = RecordStore::open(dir.clone());
+        assert!(!reopened.file("peer-old").exists());
+        assert!(!reopened.file("peer-future").exists());
+        assert!(!dir.join("torn.json").exists());
+        assert!(dir.join("notes.txt").exists());
+        assert_eq!(reopened.drain("peer-new", "turn-1").len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

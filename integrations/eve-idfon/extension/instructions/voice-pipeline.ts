@@ -6,27 +6,37 @@ import { bridge } from "../bridge";
 const log = logger("idfon.agent");
 
 // Voice-pipeline introspection. The holder pushes what it runs (mode, backend,
-// model, STT/TTS engine) to the bridge once at startup (`voice.info`); this
+// model, STT/TTS engine) to the bridge at startup (`voice.info`), and the
+// bridge merges in what a live engine declares later on `/voice/info`; this
 // surfaces it at a turn boundary so the agent can answer "which model, STT, or
-// TTS are you using?". The block is static for the process, so it is fetched
-// once and cached (and re-fetched until the holder's push has arrived).
+// TTS are you using?". The answer can change while the agent runs, so it is
+// kept only briefly (it is read before every model call).
 
 type VoiceInfo = Record<string, unknown>;
 
-// carried-state: scope=launch, ends=never reset before process exit; follow-up: the bridge merges a live engine's later /voice/info POST, which this first-answer cache never sees (fetch each turn)
-let cached: VoiceInfo | undefined;
+/** How long one `/voice/info` answer stands. */
+export const VOICE_INFO_TTL_MS = 10_000;
 
-async function voiceInfo(): Promise<VoiceInfo | null> {
-  if (cached) return cached;
+// carried-state: scope=cache, ends=each answer expires VOICE_INFO_TTL_MS after its fetch; a failed or empty fetch leaves none
+let cached: { info: VoiceInfo; at: number } | undefined;
+
+/** The bridge's current pipeline, or null when it has none or is down. */
+export async function voiceInfo(
+  now = Date.now(),
+  fetchInfo: () => Promise<VoiceInfo> = () => bridge.json<VoiceInfo>("/voice/info"),
+): Promise<VoiceInfo | null> {
+  // A stamp from the future (a clock that stepped back) is not fresh either.
+  if (cached && now >= cached.at && now - cached.at < VOICE_INFO_TTL_MS) return cached.info;
+  cached = undefined;
   try {
-    const info = await bridge.json<VoiceInfo>("/voice/info");
-    // Don't cache the empty `{}` the bridge serves before the holder pushes.
-    if (info && Object.keys(info).length > 0) cached = info;
+    const info = await fetchInfo();
+    // The bridge serves an empty `{}` before the holder pushes: nothing to say.
+    if (info && Object.keys(info).length > 0) cached = { info, at: now };
   } catch (error) {
     // A down bridge must not fail the turn; try again next turn.
     log.error("voice info fetch failed", { error: String(error) });
   }
-  return cached ?? null;
+  return cached?.info ?? null;
 }
 
 export default defineDynamic(async (ctx) => {

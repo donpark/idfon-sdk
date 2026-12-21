@@ -559,8 +559,10 @@ when its frames stop for 10 s (`IDFON_RELAY_CALL_IDLE_MS`; the holder paces
 caller audio, silence included, so a gap means the end event was lost). At
 the end its turns and speech are aborted. The holder sends frames only while
 a call runs, so frames that come back for an ended call (same caller, same
-id) resume it, clean and without a second greeting; frames of a call the
-caller has since replaced are ignored. Transcripts carry the caller's call
+id) resume it, clean and without a second greeting, in the same observation
+record: a call's record is written once, 10 minutes after its last end
+(`IDFON_RELAY_ENDED_KEEP_MS`), when it can no longer resume, or when the relay
+stops. Frames of a call the caller has since replaced are ignored. Transcripts carry the caller's call
 id; audio posts carry the holder's call id, or none when an older holder
 sent none. The stateful models (tyger endpointer, BCD) are
 claimed and reset by one call at a time; a call that overlaps it (another

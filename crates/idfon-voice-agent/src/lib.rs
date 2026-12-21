@@ -227,6 +227,7 @@ impl TurnBridge {
                 // Voice turn: speak it, don't post a text copy to the caller.
                 live_only: true,
                 trace: Some(trace.clone()),
+                call_id: Some(self.call_id.clone()),
             },
         );
         let _ = self
@@ -715,9 +716,10 @@ async fn handle_call(
     )
     .with_continued(continued);
     // Register this call as the delta sink for the caller so agent-output
-    // deltas reach its TTS (F11). Replaced if a newer call for the peer starts.
+    // deltas of this call's turns reach its TTS (F11). Replaced if a newer
+    // call for the peer starts; a re-publish (same id) takes them over.
     let (delta_tx, deltas) = mpsc::unbounded_channel();
-    eve_idfon::deltas::register(&ctx.sender_peer_id, delta_tx.clone());
+    eve_idfon::deltas::register(&ctx.sender_peer_id, &call_id, delta_tx.clone());
     let call_peer = ctx.sender_peer_id.clone();
     let own_ticket = session.own_ticket.clone();
     let hang_up = (

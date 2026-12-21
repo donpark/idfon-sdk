@@ -168,8 +168,11 @@ impl GptLiveBackend {
             stop,
             profile,
             platform,
+            bridge,
             ..
         } = media;
+        // The caller's call id: a delegated turn's deltas reach this call only.
+        let caller_call_id = bridge.call_id().to_owned();
         let CallPlatform {
             transport,
             key,
@@ -189,6 +192,7 @@ impl GptLiveBackend {
             let peer_id = caller_peer_id.clone();
             let endpoint_id = caller_addr.id.to_string();
             let source = config.source.clone();
+            let call_id = caller_call_id.clone();
             tokio::spawn(async move {
                 while let Some(delegation) = delegation_rx.recv().await {
                     let reply_key = format!("{peer_id}:live-delegation-{}", delegation.delegation_id);
@@ -205,6 +209,7 @@ impl GptLiveBackend {
                             // A live-session delegation has no inbound message
                             // trace to continue.
                             trace: None,
+                            call_id: Some(call_id.clone()),
                         },
                     );
                     let frame = IpcFrame::TurnIn {

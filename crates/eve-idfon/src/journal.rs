@@ -12,7 +12,14 @@
 //! - `turns.jsonl`: the reply target of every journaled turn (peer, endpoint,
 //!   conversation; no text), so a reply Eve sends after a restart (a recovered
 //!   run) still reaches its peer. JSON lines, `turn` and `forget`; rewritten
-//!   at open and when it has grown well past what it holds.
+//!   at open and when it has grown well past what it holds. Each target
+//!   carries its turn's admit time (`at_ms`) and is forgotten
+//!   [`MAX_TARGET_AGE`] after it (at open and by [`Journal::expire_targets`]),
+//!   except a room member's latest target: a room's reply goes to every
+//!   member's latest turn, so it is held while the room's roster lists the
+//!   member, and for a room with no roster until a later turn of theirs or
+//!   the target cap replaces it (`rooms::RoomRegistry::holds_target`). The
+//!   cap evicts held targets last.
 //!
 //! Both are the holder's alone: `turns-open/` is 0700 and every file 0600.
 //!
@@ -62,6 +69,7 @@ impl SavedTarget {
             live_commentary: None,
             live_only: false,
             trace: self.trace.clone(),
+            call_id: None,
         }
     }
 }
@@ -69,8 +77,17 @@ impl SavedTarget {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Entry {
-    Turn { key: String, target: SavedTarget },
-    Forget { key: String },
+    Turn {
+        key: String,
+        target: SavedTarget,
+        /// When the holder admitted the turn (Unix ms). 0: written by a build
+        /// before targets aged, healed at open.
+        #[serde(default)]
+        at_ms: u64,
+    },
+    Forget {
+        key: String,
+    },
 }
 
 /// Which logic wrote a `turns-open/` file. 1: the frame carries
@@ -86,6 +103,10 @@ pub const MAX_SENDS: u32 = 60;
 /// A stamp further in the future than this is not trusted (a clock that
 /// jumped back): unknown is not fresh.
 const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+/// How long a journaled reply target outlives its turn. A reply comes within
+/// the run; a room member's latest target, which a room reply still uses
+/// however long ago they wrote, is held past it (see the module docs).
+pub const MAX_TARGET_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One open turn's file in `turns-open/`.
 #[derive(Serialize, Deserialize)]
@@ -112,9 +133,14 @@ fn stamp(frame: &mut IpcFrame, at_ms: u64) {
 
 /// Why a stamp no longer counts, or `None` while it does.
 fn stale(received_at_ms: u64, now_ms: u64) -> Option<&'static str> {
-    if received_at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW.as_millis() as u64) {
+    stale_after(received_at_ms, now_ms, MAX_TURN_AGE)
+}
+
+/// Why a stamp is no longer within `max_age` of `now_ms`, or `None`.
+fn stale_after(at_ms: u64, now_ms: u64, max_age: Duration) -> Option<&'static str> {
+    if at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW.as_millis() as u64) {
         Some("stamped in the future")
-    } else if now_ms.saturating_sub(received_at_ms) > MAX_TURN_AGE.as_millis() as u64 {
+    } else if now_ms.saturating_sub(at_ms) > max_age.as_millis() as u64 {
         Some("too old")
     } else {
         None
@@ -144,12 +170,17 @@ pub struct Journal {
     /// Journaled target keys, oldest first: the eviction order.
     order: VecDeque<String>,
     targets: HashMap<String, SavedTarget>,
+    /// Each target's turn admit time (Unix ms), for [`MAX_TARGET_AGE`].
+    admitted: HashMap<String, u64>,
     /// Turns Eve has not taken yet.
     pending: HashMap<String, IpcFrame>,
     /// Per pending turn: sends so far and when to send it again.
     due: HashMap<String, (u32, Instant)>,
     /// Log entries appended since the last rewrite.
     appended: usize,
+    /// Whether a member's latest target in a conversation is held past
+    /// [`MAX_TARGET_AGE`] (`rooms::holds_target` outside tests).
+    holds: fn(&str, &str) -> bool,
 }
 
 impl Journal {
@@ -157,10 +188,10 @@ impl Journal {
     /// enough is due at once, so the first [`Journal::due`] replays it; older
     /// ones are dropped (see the module docs).
     pub fn open(home: &Path) -> Result<Self> {
-        Self::open_at(home, wall_ms())
+        Self::open_at(home, wall_ms(), crate::rooms::holds_target)
     }
 
-    fn open_at(home: &Path, now_ms: u64) -> Result<Self> {
+    fn open_at(home: &Path, now_ms: u64, holds: fn(&str, &str) -> bool) -> Result<Self> {
         std::fs::create_dir_all(home).with_context(|| format!("create holder home {}", home.display()))?;
         let log_path = home.join("turns.jsonl");
         let open_dir = home.join("turns-open");
@@ -175,6 +206,7 @@ impl Journal {
 
         let mut order = VecDeque::new();
         let mut targets = HashMap::new();
+        let mut admitted = HashMap::new();
         if let Ok(file) = File::open(&log_path) {
             for line in BufReader::new(file).lines() {
                 let Ok(line) = line else { break };
@@ -183,13 +215,15 @@ impl Journal {
                     continue;
                 };
                 match entry {
-                    Entry::Turn { key, target } => {
+                    Entry::Turn { key, target, at_ms } => {
+                        admitted.insert(key.clone(), at_ms);
                         if targets.insert(key.clone(), target).is_none() {
                             order.push_back(key);
                         }
                     }
                     Entry::Forget { key } => {
                         targets.remove(&key);
+                        admitted.remove(&key);
                         order.retain(|existing| existing != &key);
                     }
                 }
@@ -258,6 +292,18 @@ impl Journal {
                 "turn journal healed at start"
             );
         }
+        // Reply targets: one an older build wrote has no admit time. It may
+        // route a reply Eve is about to send, so it gets one full window from
+        // now (an open turn's own stamp when it has one), written back by the
+        // rewrite below; after that it ages like any other.
+        let mut unstamped = 0usize;
+        for key in &order {
+            let at = admitted.entry(key.clone()).or_insert(0);
+            if *at == 0 {
+                *at = pending.get(key).and_then(received_at).unwrap_or(now_ms);
+                unstamped += 1;
+            }
+        }
         let now = Instant::now();
         let due = pending.keys().map(|key| (key.clone(), (0, now))).collect();
         let mut journal = Self {
@@ -266,12 +312,83 @@ impl Journal {
             open_dir,
             order,
             targets,
+            admitted,
             pending,
             due,
             appended: 0,
+            holds,
         };
+        let expired = journal.drop_aged_targets(now_ms);
+        if unstamped + expired.len() > 0 {
+            tracing::info!(
+                target: "idfon.holder",
+                stamped_now = unstamped,
+                expired = expired.len(),
+                kept = journal.order.len(),
+                max_age_s = MAX_TARGET_AGE.as_secs(),
+                "reply targets healed at start"
+            );
+        }
         journal.rewrite()?;
         Ok(journal)
+    }
+
+    /// The keys of held targets: each room member's latest target in its
+    /// conversation, while `holds` says so.
+    fn held(&self) -> std::collections::HashSet<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut held = std::collections::HashSet::new();
+        for key in self.order.iter().rev() {
+            let target = &self.targets[key];
+            let Some(conversation) = target.conversation.as_deref() else {
+                continue;
+            };
+            if seen.insert((conversation, target.peer_id.as_str())) && (self.holds)(conversation, &target.peer_id) {
+                held.insert(key.clone());
+            }
+        }
+        held
+    }
+
+    /// Removes, in memory only, every target past [`MAX_TARGET_AGE`] (or
+    /// stamped in the future) whose turn Eve already took, and returns their
+    /// keys. An open turn keeps its target: its own age limit ends it first.
+    /// A held target (see [`Self::held`]) is kept.
+    fn drop_aged_targets(&mut self, now_ms: u64) -> Vec<String> {
+        let held = self.held();
+        let expired: Vec<String> = self
+            .order
+            .iter()
+            .filter(|key| !self.pending.contains_key(*key) && !held.contains(*key))
+            .filter(|key| {
+                let at = self.admitted.get(*key).copied().unwrap_or(0);
+                stale_after(at, now_ms, MAX_TARGET_AGE).is_some()
+            })
+            .cloned()
+            .collect();
+        for key in &expired {
+            self.targets.remove(key);
+            self.admitted.remove(key);
+        }
+        if !expired.is_empty() {
+            self.order.retain(|key| self.targets.contains_key(key));
+        }
+        expired
+    }
+
+    /// Forgets every reply target past [`MAX_TARGET_AGE`] and returns their
+    /// keys, for the caller to drop from its reply map. The holder calls it
+    /// every minute.
+    pub fn expire_targets(&mut self, now_ms: u64) -> Vec<String> {
+        let expired = self.drop_aged_targets(now_ms);
+        if !expired.is_empty() {
+            if let Err(error) = self.rewrite() {
+                // Only costs the aged targets coming back at the next open,
+                // which drops them again.
+                tracing::warn!(target: "idfon.holder", error = %error, "journal rewrite failed");
+            }
+        }
+        expired
     }
 
     fn open_append(path: &Path) -> Result<File> {
@@ -313,6 +430,7 @@ impl Journal {
                 let entry = Entry::Turn {
                     key: key.clone(),
                     target: self.targets[key].clone(),
+                    at_ms: self.admitted.get(key).copied().unwrap_or(0),
                 };
                 writeln!(out, "{}", serde_json::to_string(&entry)?)?;
             }
@@ -365,15 +483,18 @@ impl Journal {
             })?)?;
             out.sync_all()?;
         }
+        let at_ms = received_at(&frame).unwrap_or_else(wall_ms);
         if !self.targets.contains_key(key) {
             self.append(&Entry::Turn {
                 key: key.to_owned(),
                 target: target.clone(),
+                at_ms,
             })?;
             self.order.push_back(key.to_owned());
         }
         std::fs::rename(&temp, &path).with_context(|| format!("replace {}", path.display()))?;
         self.targets.insert(key.to_owned(), target);
+        self.admitted.entry(key.to_owned()).or_insert(at_ms);
         self.pending.insert(key.to_owned(), frame);
         self.due.insert(key.to_owned(), (1, Instant::now() + backoff(1)));
         Ok(())
@@ -393,6 +514,7 @@ impl Journal {
     /// Drops a target (and its turn, if still open).
     pub fn forget(&mut self, key: &str) -> Result<()> {
         self.delivered(key)?;
+        self.admitted.remove(key);
         if self.targets.remove(key).is_none() {
             return Ok(());
         }
@@ -400,12 +522,19 @@ impl Journal {
         self.append(&Entry::Forget { key: key.to_owned() })
     }
 
-    /// Drops the oldest target whose turn Eve already took, and returns its
-    /// key; `None` when every journaled turn is still open.
+    /// Drops the oldest target whose turn Eve already took, a held one only
+    /// when no other is left, and returns its key; `None` when every
+    /// journaled turn is still open.
     pub fn evict_oldest(&mut self) -> Option<String> {
-        let index = self.order.iter().position(|key| !self.pending.contains_key(key))?;
+        let held = self.held();
+        let index = self
+            .order
+            .iter()
+            .position(|key| !self.pending.contains_key(key) && !held.contains(key))
+            .or_else(|| self.order.iter().position(|key| !self.pending.contains_key(key)))?;
         let key = self.order.remove(index)?;
         self.targets.remove(&key);
+        self.admitted.remove(&key);
         if let Err(error) = self.append(&Entry::Forget { key: key.clone() }) {
             // Only costs a stale target coming back at the next open.
             tracing::warn!(target: "idfon.holder", error = %error, "journal forget failed");
@@ -664,8 +793,9 @@ mod tests {
         assert_eq!(keys(&journal.due(Instant::now(), now)), vec!["young".to_string()]);
         assert_eq!(std::fs::read_dir(home.join("turns-open")).unwrap().count(), 1);
         assert!(!disk_text(&home).contains("secret text old"));
-        // Its reply target stays: a reply Eve already started still routes.
-        assert_eq!(journal.targets().count(), 3);
+        // The old turn's reply target stays (a reply Eve already started still
+        // routes); the future-stamped one's age is unknown, so it goes.
+        assert_eq!(target_keys(&journal), vec!["old".to_string(), "young".to_string()]);
     }
 
     #[test]
@@ -756,5 +886,123 @@ mod tests {
             .due(later + Duration::from_secs(120), now + HOUR_MS + 60_000)
             .is_empty());
         assert!(!disk_text(&home).contains("secret text aged"));
+    }
+
+    fn target_keys(journal: &Journal) -> Vec<String> {
+        journal.targets().map(|(key, _)| key.clone()).collect()
+    }
+
+    #[test]
+    fn a_reply_target_ages_out_unless_its_turn_is_still_open() {
+        let home = temp_home("target-age");
+        let now = wall_ms();
+        let max = MAX_TARGET_AGE.as_millis() as u64;
+        {
+            let mut journal = Journal::open(&home).unwrap();
+            journal
+                .record_turn("old", target("p1"), turn_at("old", now - max - HOUR_MS))
+                .unwrap();
+            journal.delivered("old").unwrap();
+            journal
+                .record_turn("recent", target("p2"), turn_at("recent", now - HOUR_MS))
+                .unwrap();
+            journal.delivered("recent").unwrap();
+            // Eve has not taken this one yet: its target stays while it is open.
+            journal
+                .record_turn("open", target("p3"), turn_at("open", now - max - HOUR_MS))
+                .unwrap();
+            assert_eq!(journal.expire_targets(now), vec!["old".to_string()]);
+            assert_eq!(target_keys(&journal), vec!["recent".to_string(), "open".to_string()]);
+        }
+        // At the next open the stale open turn is dropped, and its target with it.
+        let mut journal = Journal::open(&home).unwrap();
+        assert_eq!(target_keys(&journal), vec!["recent".to_string()]);
+        assert!(!std::fs::read_to_string(home.join("turns.jsonl"))
+            .unwrap()
+            .contains("p1"));
+        // A week on, the recent one goes too.
+        assert_eq!(journal.expire_targets(now + max), vec!["recent".to_string()]);
+        assert_eq!(journal.targets().count(), 0);
+        drop(journal);
+        assert_eq!(Journal::open(&home).unwrap().targets().count(), 0);
+    }
+
+    /// As a roster listing the holder and `silent` (and `chatty`) would.
+    fn roster_lists(conversation: &str, peer: &str) -> bool {
+        conversation == "room" && (peer == "silent" || peer == "chatty")
+    }
+
+    fn room_target(peer: &str) -> SavedTarget {
+        SavedTarget {
+            conversation: Some("room".into()),
+            ..target(peer)
+        }
+    }
+
+    #[test]
+    fn a_room_members_latest_target_is_held_while_the_roster_lists_them() {
+        let home = temp_home("target-held");
+        let now = wall_ms();
+        let old = now - MAX_TARGET_AGE.as_millis() as u64 - HOUR_MS;
+        let mut journal = Journal::open_at(&home, now, roster_lists).unwrap();
+        for (key, peer, at) in [
+            ("silent-1", "silent", old),
+            ("chatty-1", "chatty", old),
+            ("chatty-2", "chatty", now - HOUR_MS),
+            ("gone-1", "gone", old),
+        ] {
+            journal.record_turn(key, room_target(peer), turn_at(key, at)).unwrap();
+            journal.delivered(key).unwrap();
+        }
+        // A 1:1 target of the same peer is not held.
+        journal
+            .record_turn("silent-dm", target("silent"), turn_at("silent-dm", old))
+            .unwrap();
+        journal.delivered("silent-dm").unwrap();
+        // The silent member's only turn is held however old; the chatty one's
+        // older turn is superseded and the one the roster dropped ages out.
+        let mut expired = journal.expire_targets(now);
+        expired.sort();
+        assert_eq!(expired, ["chatty-1", "gone-1", "silent-dm"]);
+        assert_eq!(target_keys(&journal), ["silent-1", "chatty-2"]);
+        // Held across a restart too.
+        drop(journal);
+        let mut journal = Journal::open_at(&home, now, roster_lists).unwrap();
+        assert_eq!(target_keys(&journal), ["silent-1", "chatty-2"]);
+        // The cap takes the unheld oldest first, a held one only when no other is left.
+        journal
+            .record_turn("other", target("p9"), turn_at("other", now))
+            .unwrap();
+        journal.delivered("other").unwrap();
+        assert_eq!(journal.evict_oldest().as_deref(), Some("other"));
+        assert_eq!(journal.evict_oldest().as_deref(), Some("silent-1"));
+        // With no roster saying otherwise (the default), a room target is held.
+        drop(journal);
+        let journal = Journal::open_at(&home, now + 30 * 24 * HOUR_MS, |_, _| true).unwrap();
+        assert_eq!(target_keys(&journal), ["chatty-2"]);
+    }
+
+    #[test]
+    fn an_unstamped_target_from_an_older_build_gets_one_window_and_a_future_one_is_dropped() {
+        let home = temp_home("target-legacy");
+        std::fs::create_dir_all(&home).unwrap();
+        let now = wall_ms();
+        let legacy = serde_json::json!({"op": "turn", "key": "legacy", "target": target("p1")});
+        let future = serde_json::json!({
+            "op": "turn", "key": "future", "target": target("p2"), "at_ms": now + 24 * HOUR_MS,
+        });
+        std::fs::write(home.join("turns.jsonl"), format!("{legacy}\n{future}\n")).unwrap();
+        let mut journal = Journal::open(&home).unwrap();
+        assert_eq!(target_keys(&journal), vec!["legacy".to_string()]);
+        // Healed on disk: the rewrite stamped it with the open's time.
+        let line = std::fs::read_to_string(home.join("turns.jsonl")).unwrap();
+        let entry: serde_json::Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        let stamped = entry["at_ms"].as_u64().unwrap();
+        assert!(stamped.abs_diff(now) < 60_000, "{stamped} vs {now}");
+        assert!(journal.expire_targets(now + HOUR_MS).is_empty());
+        assert_eq!(
+            journal.expire_targets(stamped + MAX_TARGET_AGE.as_millis() as u64 + 1),
+            vec!["legacy".to_string()]
+        );
     }
 }

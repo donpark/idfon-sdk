@@ -543,21 +543,49 @@ async fn search_station(root: &Path, skip: &str) -> Option<(String, Source)> {
     })
 }
 
-/// Definitive probe answers by URL, for the runner's lifetime: a live station
-/// stays live and a file keeps its length, so only a URL's first pick waits on
-/// ffprobe (~1-2 s for a live stream to report no length).
-fn probed() -> &'static Mutex<HashMap<String, Option<f64>>> {
-    // carried-state: scope=launch, ends=runner process exit only; no expiry, so a URL whose source turns from live to on-demand (or back) keeps its first answer until a restart
-    static PROBED: OnceLock<Mutex<HashMap<String, Option<f64>>>> = OnceLock::new();
+/// How long a probe answer stands. A live station usually stays live and a
+/// file keeps its length, so most picks skip ffprobe (~1-2 s for a live
+/// stream to report no length); but a URL can turn from live to on-demand
+/// (a show that ended and became a recording), or back, so an answer is
+/// asked again after this.
+const PROBE_TTL: Duration = Duration::from_secs(60 * 60);
+
+/// Probe answers by URL, each with when it was asked.
+#[derive(Default)]
+struct Probes {
+    answers: HashMap<String, (Option<f64>, Instant)>,
+}
+
+impl Probes {
+    /// The answer for `url` while it is younger than [`PROBE_TTL`].
+    fn get(&self, url: &str, now: Instant) -> Option<Option<f64>> {
+        self.answers
+            .get(url)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < PROBE_TTL)
+            .map(|(duration, _)| *duration)
+    }
+
+    /// Keeps `url`'s answer and drops every expired one.
+    fn put(&mut self, url: &str, duration: Option<f64>, now: Instant) {
+        self.answers
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < PROBE_TTL);
+        self.answers.insert(url.to_owned(), (duration, now));
+    }
+}
+
+fn probed() -> &'static Mutex<Probes> {
+    // carried-state: scope=cache, ends=each answer expires PROBE_TTL after its probe (put drops expired ones); runner exit drops all
+    static PROBED: OnceLock<Mutex<Probes>> = OnceLock::new();
     PROBED.get_or_init(Default::default)
 }
 
 /// A far-end source's length in seconds, from ffprobe: finite for a file or a
 /// finished HLS playlist (on-demand); `None` for a live stream (ICY/MP3
 /// radio, live HLS) or a source that does not answer in time. Only a probe
-/// that answered is remembered; a failure is asked again next time.
+/// that answered is remembered, for [`PROBE_TTL`]; a failure is asked again
+/// next time.
 async fn probe_duration(url: &str) -> Option<f64> {
-    if let Some(known) = probed().lock().ok().and_then(|known| known.get(url).copied()) {
+    if let Some(known) = probed().lock().ok().and_then(|known| known.get(url, Instant::now())) {
         return known;
     }
     let output = tokio::time::timeout(
@@ -577,7 +605,7 @@ async fn probe_duration(url: &str) -> Option<f64> {
     }
     let duration = probe_seconds(&String::from_utf8_lossy(&output.stdout));
     if let Ok(mut known) = probed().lock() {
-        known.insert(url.to_owned(), duration);
+        known.put(url, duration, Instant::now());
     }
     duration
 }
@@ -1027,6 +1055,24 @@ mod tests {
             "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\n\
              audio_sample_rate=24000\nposition=754.2\nduration=1800.0"
         );
+    }
+
+    #[test]
+    fn probe_answers_expire() {
+        let start = Instant::now();
+        let mut probes = Probes::default();
+        probes.put("live", None, start);
+        probes.put("file", Some(1800.0), start + PROBE_TTL / 2);
+        assert_eq!(probes.get("live", start + PROBE_TTL / 2), Some(None));
+        assert_eq!(probes.get("unknown", start), None);
+        // Past its window the live answer is asked again; the file's still stands.
+        let later = start + PROBE_TTL + Duration::from_secs(1);
+        assert_eq!(probes.get("live", later), None);
+        assert_eq!(probes.get("file", later), Some(Some(1800.0)));
+        // The next answer drops the expired one.
+        probes.put("other", None, later);
+        assert!(!probes.answers.contains_key("live"));
+        assert_eq!(probes.answers.len(), 2);
     }
 
     #[test]

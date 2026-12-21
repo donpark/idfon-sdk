@@ -20,7 +20,9 @@
 // included, for the whole call, so a gap means the call is gone). Calls are
 // keyed by the caller's peer id and call id together. Frames that come back
 // for an ended call (a re-publish keeps the call id) resume it, clean and
-// without a second greeting.
+// without a second greeting, and continue its record: a call's record is
+// written once, when it can no longer resume (ENDED_KEEP_MS after its last
+// end) or when the relay stops.
 
 import { CallRecorder } from "./src/observe/collector.ts";
 import { appendCallRecord, callRecordPath } from "./src/observe/emitter.ts";
@@ -419,8 +421,9 @@ async function primeCues() {
 const IDLE_END_MS = Number(process.env.IDFON_RELAY_CALL_IDLE_MS) || 10_000;
 /// How long an ended call is remembered: frames that come back for it (a
 /// re-publish keeps the call id: a route change or a stereo/mono switch
-/// sends a fresh start) resume it without a second greeting.
-const ENDED_KEEP_MS = 10 * 60_000;
+/// sends a fresh start) resume it without a second greeting, in the same
+/// record. Its record is written when this runs out.
+const ENDED_KEEP_MS = Number(process.env.IDFON_RELAY_ENDED_KEEP_MS) || 10 * 60_000;
 
 /// A call's key: the caller's peer id and the holder's call id. Call ids
 /// come from callers, so one alone could name another caller's call; an
@@ -433,11 +436,14 @@ function callKey(peerId, callId) {
 // Live calls by callKey.
 // carried-state: scope=call, ends=endCall removes the call (end event, newer call, or IDLE_END_MS without frames)
 const calls = new Map();
-// Ended call keys -> { at, how }, kept ENDED_KEEP_MS.
-// carried-state: scope=call, ends=each entry expires after ENDED_KEEP_MS (sweep)
+// Ended call keys -> { at, how, call?, settled? }, kept ENDED_KEEP_MS; `call`
+// is the ended Call, whose record waits here for a resume.
+// carried-state: scope=call, ends=each entry expires after ENDED_KEEP_MS (sweep writes its record), a resume takes it over, endAll writes the rest at exit
 const ended = new Map();
 
-function newCall(key, frame, { greet = true } = {}) {
+/** A call: `resumes`, an ended Call that frames came back for, hands over its
+ * record (and the clock its record's times count from); all else starts clean. */
+function newCall(key, frame, { greet = true, resumes = null } = {}) {
   const call = {
     key,
     // Transcripts and the record carry the caller's call id, so the app
@@ -480,7 +486,13 @@ function newCall(key, frame, { greet = true } = {}) {
     ownsModels: false,
     recordEmitted: false,
   };
-  call.recorder = new CallRecorder(call.callId, new Date(call.startedAt));
+  if (resumes) {
+    call.callId = resumes.callId;
+    call.startedAt = resumes.startedAt;
+    call.recorder = resumes.recorder;
+  } else {
+    call.recorder = new CallRecorder(call.callId, new Date(call.startedAt));
+  }
   if (!modelOwner && (tyger || bcd)) {
     modelOwner = call;
     call.ownsModels = true;
@@ -496,17 +508,21 @@ function newCall(key, frame, { greet = true } = {}) {
   return call;
 }
 
-/** Ends a call: aborts its turns and speech (nothing more is posted for it),
- * releases the shared models, and writes its record. */
+/** Ends a call: aborts its turns and speech (nothing more is posted for it)
+ * and releases the shared models. Its record waits in `ended`, so frames that
+ * come back for it continue the same record (sweep and endAll write it). */
 async function endCall(call, how) {
   if (call.ended) return;
   call.ended = true;
+  call.endedAt = Date.now();
   call.speechGeneration += 1;
   call.turnGeneration += 1;
   call.abort.abort();
   call.botAbort?.abort();
   calls.delete(call.key);
-  ended.set(call.key, { at: Date.now(), how });
+  // In-flight turns settle quickly once aborted; their records still land.
+  const settled = Promise.race([call.turnChain, new Promise((resolve) => setTimeout(resolve, 2000))]);
+  ended.set(call.key, { at: call.endedAt, how, call, settled });
   const leftover = call.utterance.length;
   if (call.ownsModels) {
     modelOwner = null;
@@ -516,19 +532,28 @@ async function endCall(call, how) {
     call_id: call.callId, peer_id: call.peerId, how, frames: call.frames,
     leftover_ms: Math.round((leftover / 2 / RATE) * 1000),
   });
-  // In-flight turns settle quickly once aborted; their records still land.
-  await Promise.race([call.turnChain, new Promise((resolve) => setTimeout(resolve, 2000))]);
-  await emitCallRecord(call);
+  await settled;
 }
 
-/// Ends calls whose frames stopped, and forgets old ended keys.
+/** Writes an ended call's record, once its in-flight turns settled. */
+async function emitEnded(entry) {
+  if (!entry.call) return;
+  await entry.settled;
+  await emitCallRecord(entry.call);
+}
+
+/// Ends calls whose frames stopped, and forgets old ended keys (writing the
+/// records of calls that can no longer resume).
 function sweep() {
   const now = Date.now();
   for (const call of [...calls.values()]) {
     if (now - call.lastFrameAt >= IDLE_END_MS) void endCall(call, "idle");
   }
   for (const [key, entry] of ended) {
-    if (now - entry.at >= ENDED_KEEP_MS) ended.delete(key);
+    if (now - entry.at >= ENDED_KEEP_MS) {
+      ended.delete(key);
+      void emitEnded(entry);
+    }
   }
 }
 
@@ -682,7 +707,7 @@ function callFor(frame) {
     // mute for the rest of the call.
     ended.delete(key);
     log.info("call resumed", { call_id: frame.call_id, peer_id: peer, after: gone.how });
-    return newCall(key, frame, { greet: false });
+    return newCall(key, frame, { greet: false, resumes: gone.call ?? null });
   }
   // A newer call from the same caller replaces any older one (the holder
   // does the same), so its leftovers cannot reach the new call.
@@ -835,9 +860,10 @@ async function handleTurn(call, speech, trace, turnEndMs) {
   }
 }
 
-// One observation record per call at its end (src/observe/). Passive: a sink
-// failure is logged and dropped. shortcut: a process crash loses the call's
-// record — move to incremental flushes if records go missing in practice.
+// One observation record per call, written when the call can no longer
+// resume (src/observe/). Passive: a sink failure is logged and dropped.
+// shortcut: a process crash loses the records of calls live or ended within
+// ENDED_KEEP_MS — move to incremental flushes if records go missing in practice.
 async function emitCallRecord(call) {
   if (call.recordEmitted) return;
   call.recordEmitted = true;
@@ -845,7 +871,8 @@ async function emitCallRecord(call) {
     if (bcd && call.recorder) await bcd.flush();
     const path = callRecordPath();
     if (path) {
-      const record = call.recorder.build();
+      // The call's own end, not now: the record waited ENDED_KEEP_MS for a resume.
+      const record = call.recorder.build(new Date(call.endedAt ?? Date.now()));
       appendCallRecord(path, record);
       log.info("call record", { path, call_id: record.call_id, turn_count: record.turn_count });
     }
@@ -854,9 +881,13 @@ async function emitCallRecord(call) {
   }
 }
 
-/// Ends every live call (the stream closed, or the process stops).
+/// Ends every live call and writes every waiting record (the stream closed,
+/// or the process stops: nothing resumes after this).
 async function endAll(how) {
   await Promise.all([...calls.values()].map((call) => endCall(call, how)));
+  const waiting = [...ended.values()];
+  ended.clear();
+  await Promise.all(waiting.map(emitEnded));
 }
 
 async function main() {
@@ -975,11 +1006,12 @@ async function main() {
       if (frame.type === "audio.frame") await onFrame(frame);
       else if (frame.type === "live.call.end") {
         // Not awaited: the call's state is dropped at once, and its record
-        // waits for its aborted turns without holding up the next call.
+        // waits in `ended` without holding up the next call. A call that
+        // already ended (idle) keeps its entry, and with it its record.
         const key = callKey(frame.peer_id, frame.call_id);
         const call = calls.get(key);
         if (call) void endCall(call, "hung up");
-        else ended.set(key, { at: Date.now(), how: "hung up" });
+        else if (!ended.has(key)) ended.set(key, { at: Date.now(), how: "hung up" });
       }
     }
   }

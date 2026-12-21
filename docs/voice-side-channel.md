@@ -351,12 +351,14 @@ to the cascade.
   `SttSession::flush` (end utterance, keep session) used at hangup;
   `EndpointAuthority::Service` finalizes on `SpeechEnded` via `flush`. The
   seam separates `flush` (end utterance) from `finish` (end call).
-- **Voice is 1:1 only**: the holder tracks room membership by **distinct
-  senders** per `conversation` (`crates/eve-idfon/src/rooms.rs`) and
-  the live-call handler rejects a room control before parsing the invite, falling
-  through as a text turn. A threaded 1:1 (one sender) is allowed; a room (two
-  or more distinct senders) is not. Known ceiling: a room whose second member
-  has never posted looks like a thread. The exception is recorded in
+- **Voice is 1:1 only**: the holder takes a room's members from the
+  roster in the room's `IDFON-GROUP/1` invite (saved in `rooms.json`), and
+  from **distinct senders** per `conversation` for a room whose invite it
+  never got (`crates/eve-idfon/src/rooms.rs`). The live-call handler rejects
+  a room control before parsing the invite, falling through as a text turn.
+  A threaded 1:1 (one other member) is allowed; a room (two or more) is not.
+  Known ceiling, without a roster only: a room whose second member has never
+  posted looks like a thread. The exception is recorded in
   `docs/chatrooms.md`.
 
 ### P3 implementation

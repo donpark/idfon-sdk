@@ -22,7 +22,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Context, Result};
@@ -45,9 +45,13 @@ use crate::{locked, IpcFrame};
 
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 /// Turn ids kept for speak correlation. An answer does not remove its turn's
-/// id (a reply comes in parts, and once per member in a room), so the map is
-/// cleared past this.
+/// id (a reply comes in parts, and once per member in a room), so each id
+/// ages out [`TURN_ID_TTL`] after its turn reached the bridge, and past this
+/// many the oldest goes first.
 const MAX_TURN_IDS: usize = 5000;
+/// How long a turn's id answers its replies: a run's replies come well
+/// within it; a reply after it loses only its correlation id.
+const TURN_ID_TTL: Duration = Duration::from_secs(60 * 60);
 const SECRET_HEADER: &str = "x-idfon-channel-secret";
 const DEFAULT_SSE_HEARTBEAT_MS: f64 = 25_000.0;
 const DEFAULT_REPLY_TIMEOUT_MS: f64 = 60_000.0;
@@ -202,6 +206,39 @@ impl<T> Waiters<T> {
     }
 }
 
+/// Caller turn ids by the turn's message id ([`MAX_TURN_IDS`],
+/// [`TURN_ID_TTL`]).
+#[derive(Default)]
+struct TurnIds {
+    map: HashMap<String, (String, Instant)>,
+}
+
+impl TurnIds {
+    fn insert(&mut self, message_id: &str, turn_id: &str, now: Instant) {
+        self.map
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < TURN_ID_TTL);
+        self.map.insert(message_id.to_owned(), (turn_id.to_owned(), now));
+        while self.map.len() > MAX_TURN_IDS {
+            let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+    }
+
+    fn get(&self, message_id: &str, now: Instant) -> Option<String> {
+        self.map
+            .get(message_id)
+            .filter(|(_, at)| now.saturating_duration_since(*at) < TURN_ID_TTL)
+            .map(|(turn_id, _)| turn_id.clone())
+    }
+}
+
 struct Bridge {
     eve_url: String,
     secret: String,
@@ -219,8 +256,8 @@ struct Bridge {
     /// context has `Turn: <id>` is answered with that id as the reply's
     /// `speak.correlation_id`, applied here, never left to the model. Keyed
     /// by the turn's message id ([`answered_turn`]).
-    // carried-state: scope=session, ends=cleared whole past MAX_TURN_IDS (a lost entry costs only the correlation id)
-    turn_of: Mutex<HashMap<String, String>>,
+    // carried-state: scope=session, ends=each entry expires TURN_ID_TTL after its turn reached the bridge; past MAX_TURN_IDS the oldest is dropped (a lost entry costs only the correlation id)
+    turn_of: Mutex<TurnIds>,
     /// The pipeline this holder runs (`voice.info` at startup), merged with
     /// what a live engine declares on `/voice/info`.
     voice_info: Mutex<Option<Value>>,
@@ -353,12 +390,8 @@ impl Bridge {
                 return;
             }
             if !message_id.is_empty() {
-                let mut turn_of = locked(&self.turn_of);
                 if let Some(turn_id) = context.as_deref().and_then(turn_id_of) {
-                    turn_of.insert(message_id.clone(), turn_id.to_owned());
-                }
-                if turn_of.len() > MAX_TURN_IDS {
-                    turn_of.clear();
+                    locked(&self.turn_of).insert(&message_id, turn_id, Instant::now());
                 }
             }
         }
@@ -621,7 +654,7 @@ impl Bridge {
         // Before the post (bridge.mjs set it after): an agent that answers
         // fast must still get its reply correlated.
         if let Some(turn_id) = string(body, "context").and_then(turn_id_of) {
-            locked(&self.turn_of).insert(local_id.to_owned(), turn_id.to_owned());
+            locked(&self.turn_of).insert(local_id, turn_id, Instant::now());
         }
         let sent = self
             .http
@@ -1021,7 +1054,7 @@ impl Bridge {
             chars = text.encode_utf16().count(),
             "agent replied"
         );
-        let turn_id = locked(&self.turn_of).get(answered_turn(in_reply_to)).cloned();
+        let turn_id = locked(&self.turn_of).get(answered_turn(in_reply_to), Instant::now());
         let reply_text = with_speak_correlation(text, turn_id.as_deref());
         // A local turn (a voice engine wrapping this instance's agent) waits
         // on the reply itself: resolve it here, skipping the holder.
@@ -2078,6 +2111,32 @@ mod tests {
         assert_eq!(reply_to_of("hi\nreply_to=intro.1-x_y|z"), Some("intro.1-x_y"));
         assert_eq!(reply_to_of("reply_to= nope"), None);
         assert_eq!(reply_to_of("say reply_to=x"), None);
+    }
+
+    #[test]
+    fn turn_ids_age_out_one_by_one_and_the_oldest_goes_first_when_full() {
+        let start = Instant::now();
+        let mut ids = TurnIds::default();
+        ids.insert("m-old", "t-old", start);
+        ids.insert("m-new", "t-new", start + TURN_ID_TTL / 2);
+        assert_eq!(ids.get("m-old", start + TURN_ID_TTL / 2).as_deref(), Some("t-old"));
+        // Past its own window an id stops answering; the younger one still does.
+        let later = start + TURN_ID_TTL + Duration::from_secs(1);
+        assert_eq!(ids.get("m-old", later), None);
+        assert_eq!(ids.get("m-new", later).as_deref(), Some("t-new"));
+        // The next insert drops it from the map (not the whole map).
+        ids.insert("m-next", "t-next", later);
+        assert!(!ids.map.contains_key("m-old"));
+        assert_eq!(ids.map.len(), 2);
+        // Full: the oldest entry goes, the rest stay.
+        let mut full = TurnIds::default();
+        for n in 0..MAX_TURN_IDS {
+            full.insert(&format!("m{n}"), "t", start + Duration::from_millis(n as u64));
+        }
+        full.insert("one-more", "t", start + Duration::from_secs(60));
+        assert_eq!(full.map.len(), MAX_TURN_IDS);
+        assert!(!full.map.contains_key("m0"));
+        assert!(full.map.contains_key("m1") && full.map.contains_key("one-more"));
     }
 
     #[test]
