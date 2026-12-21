@@ -529,7 +529,9 @@ which:
 - hands each caller PCM frame to its bridge as `audio.frame`, with the
   caller's `call_id`, and sends `live.call.end` (`peer_id`, `call_id`) after
   the call's last frame, however it ended (hang-up, a newer call from the
-  same caller, a failed backend);
+  same caller, a failed backend). A re-publish of the same call (a route
+  change or a stereo/mono switch sends a fresh start under the same id)
+  sends none: the call goes on in the newer backend loop;
 - the bridge fans those out over SSE at `GET /live/stream` (requires the
   `x-idfon-channel-secret` header, like the POST routes). Between calls it
   sends a `: keepalive` comment every 25 s (`IDFON_BRIDGE_SSE_HEARTBEAT_MS`
@@ -550,15 +552,21 @@ One relay process serves call after call (the holder keeps the stream open
 between them), so nothing a call carries is process-wide: each call's audio
 buffer, endpointer state, greeting, turns and speech in flight, transcript
 ids and observation record live in a per-call object, made at its first
-frame and dropped at its end. A call ends on `live.call.end`, when a newer
-call from the same caller starts, or when its frames stop for 10 s
-(`IDFON_RELAY_CALL_IDLE_MS`; the holder paces caller audio, silence
-included, so a gap means the end event was lost). At the end its turns and
-speech are aborted, and late frames of that call are ignored. Transcripts
-carry the caller's call id. The stateful models (tyger endpointer, BCD) are
+frame and dropped at its end. Calls are keyed by the caller's peer id and
+call id together (a call id alone could name another caller's call). A call
+ends on `live.call.end`, when a newer call from the same caller starts, or
+when its frames stop for 10 s (`IDFON_RELAY_CALL_IDLE_MS`; the holder paces
+caller audio, silence included, so a gap means the end event was lost). At
+the end its turns and speech are aborted. The holder sends frames only while
+a call runs, so frames that come back for an ended call (same caller, same
+id) resume it, clean and without a second greeting; frames of a call the
+caller has since replaced are ignored. Transcripts carry the caller's call
+id; audio posts carry the holder's call id, or none when an older holder
+sent none. The stateful models (tyger endpointer, BCD) are
 claimed and reset by one call at a time; a call that overlaps it (another
 caller) uses the energy endpointer. `test/live-relay.test.ts` runs two calls
-through one relay process.
+through one relay process, a re-published call, and two callers with the
+same call id.
 
 ```sh
 # 1. voice agent with the relay backend (writes $home/bridge-url)

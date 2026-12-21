@@ -52,6 +52,11 @@ pub fn unregister(peer_id: &str, sink: &Sink) {
     }
 }
 
+/// The call id the peer's return leg is registered for, if any.
+pub fn current_call(peer_id: &str) -> Option<String> {
+    sinks().lock().ok()?.get(peer_id).map(|current| current.call_id.clone())
+}
+
 /// Push one chunk of agent PCM to the peer's return leg. Returns false when no
 /// call is listening, or when `call_id` names a call that is no longer the
 /// peer's current one: speech still in flight from a hung-up call must not

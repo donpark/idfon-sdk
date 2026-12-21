@@ -17,7 +17,10 @@
 // every call starts clean however the last one ended. A call ends on the
 // holder's `live.call.end`, when a newer call from the same caller starts, or
 // when its frames stop for IDLE_END_MS (the holder paces caller audio, silence
-// included, for the whole call, so a gap means the call is gone).
+// included, for the whole call, so a gap means the call is gone). Calls are
+// keyed by the caller's peer id and call id together. Frames that come back
+// for an ended call (a re-publish keeps the call id) resume it, clean and
+// without a second greeting.
 
 import { CallRecorder } from "./src/observe/collector.ts";
 import { appendCallRecord, callRecordPath } from "./src/observe/emitter.ts";
@@ -131,7 +134,12 @@ async function play(call, pcm) {
   const response = await fetch(`${bridge}/live/audio`, {
     method: "POST",
     headers: { "content-type": "application/json", "x-idfon-channel-secret": secret },
-    body: JSON.stringify({ peer_id: call.peerId, call_id: call.callId, pcm_base64: pcm.toString("base64") }),
+    // The holder's call id, as it registered the call; none from an older
+    // holder (it then plays to the caller's current call).
+    body: JSON.stringify({
+      peer_id: call.peerId, ...(call.holderCallId ? { call_id: call.holderCallId } : {}),
+      pcm_base64: pcm.toString("base64"),
+    }),
     signal: call.abort.signal,
   });
   if (!response.ok) throw new Error(`live audio HTTP ${response.status}`);
@@ -409,12 +417,20 @@ async function primeCues() {
 /// A call whose frames stop this long is over (its end event was lost: a
 /// lagging stream reader, a holder restart).
 const IDLE_END_MS = Number(process.env.IDFON_RELAY_CALL_IDLE_MS) || 10_000;
-/// How long an ended call id is remembered: a late frame of a hung-up call
-/// must not start it over (and greet again).
+/// How long an ended call is remembered: frames that come back for it (a
+/// re-publish keeps the call id: a route change or a stereo/mono switch
+/// sends a fresh start) resume it without a second greeting.
 const ENDED_KEEP_MS = 10 * 60_000;
 
-// Live calls by key (the holder's call id; an older holder sends none, so the
-// caller's peer id stands in and the idle limit ends the call).
+/// A call's key: the caller's peer id and the holder's call id. Call ids
+/// come from callers, so one alone could name another caller's call; an
+/// older holder sends none, and the peer id alone stands in (the idle limit
+/// then ends the call).
+function callKey(peerId, callId) {
+  return `${peerId ?? "?"}\u0000${callId ?? ""}`;
+}
+
+// Live calls by callKey.
 // carried-state: scope=call, ends=endCall removes the call (end event, newer call, or IDLE_END_MS without frames)
 const calls = new Map();
 // Ended call keys -> { at, how }, kept ENDED_KEEP_MS.
@@ -427,6 +443,8 @@ function newCall(key, frame, { greet = true } = {}) {
     // Transcripts and the record carry the caller's call id, so the app
     // groups each call's bubbles (and counts calls) correctly.
     callId: frame.call_id || `call-${Date.now().toString(36)}`,
+    // The id the holder registered the call under (none from an older holder).
+    holderCallId: frame.call_id || null,
     // Turn ids stay unique even if this process restarts mid-call.
     nonce: Math.random().toString(36).slice(2, 6),
     peerId: frame.peer_id ?? null,
@@ -647,25 +665,29 @@ function speakBackchannel(call) {
   speak(call, text, "backchannel").catch((error) => log.warn("backchannel failed", { error: String(error) }));
 }
 
-/// The call a frame belongs to, made when its first frame arrives. A frame
-/// of a call that ended (late, after the end event) belongs to none.
+/// The call a frame belongs to, made when its first frame arrives.
 function callFor(frame) {
-  const key = frame.call_id || `peer:${frame.peer_id ?? "?"}`;
+  const key = callKey(frame.peer_id, frame.call_id);
   const live = calls.get(key);
   if (live) return live;
+  const peer = frame.peer_id ?? null;
   const gone = ended.get(key);
-  if (gone && gone.how !== "idle") return null;
+  if (gone) {
+    // A leftover frame of a call the caller has since replaced: no one's.
+    if ([...calls.values()].some((other) => other.peerId === peer)) return null;
+    // Frames came back for a call that ended: the holder sends frames only
+    // while a call runs, so this is the same call going on (a re-publish
+    // keeps the id; an idle end was a stall). It resumes, clean, without a
+    // second greeting; an ignored frame would leave the agent deaf and
+    // mute for the rest of the call.
+    ended.delete(key);
+    log.info("call resumed", { call_id: frame.call_id, peer_id: peer, after: gone.how });
+    return newCall(key, frame, { greet: false });
+  }
   // A newer call from the same caller replaces any older one (the holder
   // does the same), so its leftovers cannot reach the new call.
   for (const other of [...calls.values()]) {
-    if (other.peerId === (frame.peer_id ?? null)) void endCall(other, "replaced");
-  }
-  if (gone) {
-    // Frames came back after an idle end: the same call, resumed without a
-    // second greeting.
-    ended.delete(key);
-    log.info("call resumed after idle", { call_id: frame.call_id, peer_id: frame.peer_id });
-    return newCall(key, frame, { greet: false });
+    if (other.peerId === peer) void endCall(other, "replaced");
   }
   return newCall(key, frame);
 }
@@ -954,9 +976,10 @@ async function main() {
       else if (frame.type === "live.call.end") {
         // Not awaited: the call's state is dropped at once, and its record
         // waits for its aborted turns without holding up the next call.
-        const call = calls.get(frame.call_id);
+        const key = callKey(frame.peer_id, frame.call_id);
+        const call = calls.get(key);
         if (call) void endCall(call, "hung up");
-        else ended.set(frame.call_id, { at: Date.now(), how: "hung up" });
+        else ended.set(key, { at: Date.now(), how: "hung up" });
       }
     }
   }

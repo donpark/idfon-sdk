@@ -19,7 +19,7 @@ const FRAME = 480; // 20 ms at 24 kHz
 // Sample values that tell the mock STT which call's audio it heard.
 const LEVELS: Record<number, string> = { 1000: "a", 2000: "b", 3000: "slow" };
 
-type Transcript = { call_id: string; turn_id: string; role: string; text: string };
+type Transcript = { peer_id: string; call_id: string; turn_id: string; role: string; text: string };
 
 function body(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve) => {
@@ -43,7 +43,7 @@ function heard(upload: Buffer): string {
 
 function mockBridge() {
   const transcripts: Transcript[] = [];
-  const audio: { call_id: string; at: number }[] = [];
+  const audio: { peer_id: string; call_id: string; at: number }[] = [];
   const spoken: string[] = [];
   let stream: ServerResponse | null = null;
   let connected: () => void = () => {};
@@ -74,12 +74,14 @@ function mockBridge() {
         spoken.push(JSON.parse(data.toString()).input);
         res.writeHead(200).end(Buffer.alloc(FRAME * 2 * 5, 1));
         return;
-      case "/live/audio":
-        audio.push({ call_id: JSON.parse(data.toString()).call_id, at: Date.now() });
+      case "/live/audio": {
+        const post = JSON.parse(data.toString());
+        audio.push({ peer_id: post.peer_id, call_id: post.call_id, at: Date.now() });
         return json({ accepted: true });
+      }
       case "/send": {
-        const text: string = JSON.parse(data.toString()).text;
-        transcripts.push(JSON.parse(text.slice(text.indexOf("\n") + 1)));
+        const { peer_id, text } = JSON.parse(data.toString());
+        transcripts.push({ peer_id, ...JSON.parse(text.slice(text.indexOf("\n") + 1)) });
         return json({ ok: true });
       }
       case "/blob/put":
@@ -92,12 +94,12 @@ function mockBridge() {
   return { server, transcripts, audio, spoken, ready, event };
 }
 
-function frames(event: (value: unknown) => void, callId: string, level: number, count: number) {
+function frames(event: (value: unknown) => void, callId: string, level: number, count: number, peer = "peer") {
   const pcm = Buffer.alloc(FRAME * 2);
   for (let i = 0; i < FRAME; i += 1) pcm.writeInt16LE(level, i * 2);
   const pcm_base64 = pcm.toString("base64");
   for (let i = 0; i < count; i += 1) {
-    event({ type: "audio.frame", peer_id: "peer", endpoint_id: "endpoint", call_id: callId, pcm_base64 });
+    event({ type: "audio.frame", peer_id: peer, endpoint_id: "endpoint", call_id: callId, pcm_base64 });
   }
 }
 
@@ -109,7 +111,8 @@ async function until(what: string, done: () => boolean, ms = 8000) {
   }
 }
 
-test("one relay process starts every call clean", async () => {
+/// A relay process against a fresh mock bridge.
+async function startRelay() {
   const bridge = mockBridge();
   await new Promise<void>((resolve) => bridge.server.listen(0, "127.0.0.1", resolve));
   const { port } = bridge.server.address() as { port: number };
@@ -133,8 +136,19 @@ test("one relay process starts every call clean", async () => {
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
-  let log = "";
-  relay.stderr.on("data", (chunk) => (log += chunk));
+  const output = { log: "" };
+  relay.stderr.on("data", (chunk) => (output.log += chunk));
+  const stop = async () => {
+    relay.kill("SIGTERM");
+    await new Promise((resolve) => relay.once("exit", resolve));
+    bridge.server.closeAllConnections();
+    bridge.server.close();
+  };
+  return { bridge, records, output, stop };
+}
+
+test("one relay process starts every call clean", async () => {
+  const { bridge, records, output, stop } = await startRelay();
   // The holder paces caller audio, silence included, for the whole call.
   let current: string | null = null;
   const pump = setInterval(() => current && frames(bridge.event, current, 0, 1), 20);
@@ -197,16 +211,65 @@ test("one relay process starts every call clean", async () => {
       .split("\n")
       .map((line) => JSON.parse(line).call_id);
     assert.deepEqual(ids2.slice(0, 2), ["call-a", "call-b"]);
-    assert.match(log, /"message":"call ended".*"how":"hung up"/);
-    assert.match(log, /"message":"call ended".*"how":"idle"/);
+    assert.match(output.log, /"message":"call ended".*"how":"hung up"/);
+    assert.match(output.log, /"message":"call ended".*"how":"idle"/);
   } catch (error) {
-    console.error(log);
+    console.error(output.log);
     throw error;
   } finally {
     clearInterval(pump);
-    relay.kill("SIGTERM");
-    await new Promise((resolve) => relay.once("exit", resolve));
-    bridge.server.closeAllConnections();
-    bridge.server.close();
+    await stop();
+  }
+});
+
+test("a re-published call goes on; another caller's same call id is theirs", async () => {
+  const { bridge, output, stop } = await startRelay();
+  // Two callers whose apps picked the same call id.
+  const running = new Set<string>(["peer", "other"]);
+  const pump = setInterval(() => {
+    for (const peer of running) frames(bridge.event, "call-x", 0, 1, peer);
+  }, 20);
+  const of = (peer: string, role: string) =>
+    bridge.transcripts.filter((t) => t.peer_id === peer && t.call_id === "call-x" && t.role === role).map((t) => t.text);
+  try {
+    await bridge.ready;
+    frames(bridge.event, "call-x", 1000, 60, "peer");
+    frames(bridge.event, "call-x", 0, 45, "peer");
+    frames(bridge.event, "call-x", 2000, 60, "other");
+    frames(bridge.event, "call-x", 0, 45, "other");
+    await until("peer's reply", () => of("peer", "agent").includes("a"));
+    await until("other's reply", () => of("other", "agent").includes("b"));
+    // Each caller's turn heard only their own audio.
+    assert.deepEqual(of("peer", "caller"), ["a"]);
+    assert.deepEqual(of("other", "caller"), ["b"]);
+
+    // The other caller hangs up; the first caller's call (same id) runs on.
+    running.delete("other");
+    bridge.event({ type: "live.call.end", peer_id: "other", call_id: "call-x" });
+    await until("other's call ended", () => /"message":"call ended".*"peer_id":"other".*"how":"hung up"/.test(output.log));
+    assert.doesNotMatch(output.log, /"message":"call ended"[^\n]*"peer_id":"peer"/);
+
+    // The first caller's route changes: the call is re-published under the
+    // same id. An end slipped out between the two loops; frames resume the
+    // call, and the agent still hears and answers, without a second greeting.
+    bridge.event({ type: "live.call.end", peer_id: "peer", call_id: "call-x" });
+    frames(bridge.event, "call-x", 2000, 60, "peer");
+    frames(bridge.event, "call-x", 0, 45, "peer");
+    await until("the resumed call's reply", () => of("peer", "agent").includes("b"));
+    assert.equal(of("peer", "agent").filter((text) => text === "hello").length, 1);
+    assert.match(output.log, /"message":"call resumed".*"after":"hung up"/);
+
+    // An older holder sends no call id: the relay invents none for the
+    // holder to match (its audio goes to the caller's current call).
+    frames(bridge.event, "", 1000, 60, "legacy");
+    frames(bridge.event, "", 0, 45, "legacy");
+    await until("the legacy caller's reply audio", () => bridge.audio.some((post) => post.peer_id === "legacy"));
+    assert.ok(bridge.audio.filter((post) => post.peer_id === "legacy").every((post) => post.call_id === undefined));
+  } catch (error) {
+    console.error(output.log);
+    throw error;
+  } finally {
+    clearInterval(pump);
+    await stop();
   }
 });
