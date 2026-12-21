@@ -14,8 +14,12 @@
 //!   run) still reaches its peer. JSON lines, `turn` and `forget`; rewritten
 //!   at open and when it has grown well past what it holds. Each target
 //!   carries its turn's admit time (`at_ms`) and is forgotten
-//!   [`MAX_TARGET_AGE`] after it (at open and by [`Journal::expire_targets`]):
-//!   a room member's latest turn is the oldest target a reply still uses.
+//!   [`MAX_TARGET_AGE`] after it (at open and by [`Journal::expire_targets`]),
+//!   except a room member's latest target: a room's reply goes to every
+//!   member's latest turn, so it is held while the room's roster lists the
+//!   member, and for a room with no roster until a later turn of theirs or
+//!   the target cap replaces it (`rooms::RoomRegistry::holds_target`). The
+//!   cap evicts held targets last.
 //!
 //! Both are the holder's alone: `turns-open/` is 0700 and every file 0600.
 //!
@@ -100,9 +104,8 @@ pub const MAX_SENDS: u32 = 60;
 /// jumped back): unknown is not fresh.
 const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
 /// How long a journaled reply target outlives its turn. A reply comes within
-/// the run, but a room's reply goes to every member's latest turn, so a
-/// member who has not written for this long stops getting the room's replies
-/// until they write again.
+/// the run; a room member's latest target, which a room reply still uses
+/// however long ago they wrote, is held past it (see the module docs).
 pub const MAX_TARGET_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// One open turn's file in `turns-open/`.
@@ -175,6 +178,9 @@ pub struct Journal {
     due: HashMap<String, (u32, Instant)>,
     /// Log entries appended since the last rewrite.
     appended: usize,
+    /// Whether a member's latest target in a conversation is held past
+    /// [`MAX_TARGET_AGE`] (`rooms::holds_target` outside tests).
+    holds: fn(&str, &str) -> bool,
 }
 
 impl Journal {
@@ -182,10 +188,10 @@ impl Journal {
     /// enough is due at once, so the first [`Journal::due`] replays it; older
     /// ones are dropped (see the module docs).
     pub fn open(home: &Path) -> Result<Self> {
-        Self::open_at(home, wall_ms())
+        Self::open_at(home, wall_ms(), crate::rooms::holds_target)
     }
 
-    fn open_at(home: &Path, now_ms: u64) -> Result<Self> {
+    fn open_at(home: &Path, now_ms: u64, holds: fn(&str, &str) -> bool) -> Result<Self> {
         std::fs::create_dir_all(home).with_context(|| format!("create holder home {}", home.display()))?;
         let log_path = home.join("turns.jsonl");
         let open_dir = home.join("turns-open");
@@ -310,6 +316,7 @@ impl Journal {
             pending,
             due,
             appended: 0,
+            holds,
         };
         let expired = journal.drop_aged_targets(now_ms);
         if unstamped + expired.len() > 0 {
@@ -326,14 +333,33 @@ impl Journal {
         Ok(journal)
     }
 
+    /// The keys of held targets: each room member's latest target in its
+    /// conversation, while `holds` says so.
+    fn held(&self) -> std::collections::HashSet<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut held = std::collections::HashSet::new();
+        for key in self.order.iter().rev() {
+            let target = &self.targets[key];
+            let Some(conversation) = target.conversation.as_deref() else {
+                continue;
+            };
+            if seen.insert((conversation, target.peer_id.as_str())) && (self.holds)(conversation, &target.peer_id) {
+                held.insert(key.clone());
+            }
+        }
+        held
+    }
+
     /// Removes, in memory only, every target past [`MAX_TARGET_AGE`] (or
     /// stamped in the future) whose turn Eve already took, and returns their
     /// keys. An open turn keeps its target: its own age limit ends it first.
+    /// A held target (see [`Self::held`]) is kept.
     fn drop_aged_targets(&mut self, now_ms: u64) -> Vec<String> {
+        let held = self.held();
         let expired: Vec<String> = self
             .order
             .iter()
-            .filter(|key| !self.pending.contains_key(*key))
+            .filter(|key| !self.pending.contains_key(*key) && !held.contains(*key))
             .filter(|key| {
                 let at = self.admitted.get(*key).copied().unwrap_or(0);
                 stale_after(at, now_ms, MAX_TARGET_AGE).is_some()
@@ -496,10 +522,16 @@ impl Journal {
         self.append(&Entry::Forget { key: key.to_owned() })
     }
 
-    /// Drops the oldest target whose turn Eve already took, and returns its
-    /// key; `None` when every journaled turn is still open.
+    /// Drops the oldest target whose turn Eve already took, a held one only
+    /// when no other is left, and returns its key; `None` when every
+    /// journaled turn is still open.
     pub fn evict_oldest(&mut self) -> Option<String> {
-        let index = self.order.iter().position(|key| !self.pending.contains_key(key))?;
+        let held = self.held();
+        let index = self
+            .order
+            .iter()
+            .position(|key| !self.pending.contains_key(key) && !held.contains(key))
+            .or_else(|| self.order.iter().position(|key| !self.pending.contains_key(key)))?;
         let key = self.order.remove(index)?;
         self.targets.remove(&key);
         self.admitted.remove(&key);
@@ -893,6 +925,61 @@ mod tests {
         assert_eq!(journal.targets().count(), 0);
         drop(journal);
         assert_eq!(Journal::open(&home).unwrap().targets().count(), 0);
+    }
+
+    /// As a roster listing the holder and `silent` (and `chatty`) would.
+    fn roster_lists(conversation: &str, peer: &str) -> bool {
+        conversation == "room" && (peer == "silent" || peer == "chatty")
+    }
+
+    fn room_target(peer: &str) -> SavedTarget {
+        SavedTarget {
+            conversation: Some("room".into()),
+            ..target(peer)
+        }
+    }
+
+    #[test]
+    fn a_room_members_latest_target_is_held_while_the_roster_lists_them() {
+        let home = temp_home("target-held");
+        let now = wall_ms();
+        let old = now - MAX_TARGET_AGE.as_millis() as u64 - HOUR_MS;
+        let mut journal = Journal::open_at(&home, now, roster_lists).unwrap();
+        for (key, peer, at) in [
+            ("silent-1", "silent", old),
+            ("chatty-1", "chatty", old),
+            ("chatty-2", "chatty", now - HOUR_MS),
+            ("gone-1", "gone", old),
+        ] {
+            journal.record_turn(key, room_target(peer), turn_at(key, at)).unwrap();
+            journal.delivered(key).unwrap();
+        }
+        // A 1:1 target of the same peer is not held.
+        journal
+            .record_turn("silent-dm", target("silent"), turn_at("silent-dm", old))
+            .unwrap();
+        journal.delivered("silent-dm").unwrap();
+        // The silent member's only turn is held however old; the chatty one's
+        // older turn is superseded and the one the roster dropped ages out.
+        let mut expired = journal.expire_targets(now);
+        expired.sort();
+        assert_eq!(expired, ["chatty-1", "gone-1", "silent-dm"]);
+        assert_eq!(target_keys(&journal), ["silent-1", "chatty-2"]);
+        // Held across a restart too.
+        drop(journal);
+        let mut journal = Journal::open_at(&home, now, roster_lists).unwrap();
+        assert_eq!(target_keys(&journal), ["silent-1", "chatty-2"]);
+        // The cap takes the unheld oldest first, a held one only when no other is left.
+        journal
+            .record_turn("other", target("p9"), turn_at("other", now))
+            .unwrap();
+        journal.delivered("other").unwrap();
+        assert_eq!(journal.evict_oldest().as_deref(), Some("other"));
+        assert_eq!(journal.evict_oldest().as_deref(), Some("silent-1"));
+        // With no roster saying otherwise (the default), a room target is held.
+        drop(journal);
+        let journal = Journal::open_at(&home, now + 30 * 24 * HOUR_MS, |_, _| true).unwrap();
+        assert_eq!(target_keys(&journal), ["chatty-2"]);
     }
 
     #[test]

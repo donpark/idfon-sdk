@@ -1,37 +1,276 @@
-//! Room membership for the voice 1:1 gate (P2, epic #17).
+//! Room membership: the voice 1:1 gate (P2, epic #17) and which room reply
+//! targets the holder keeps (journal.rs).
 //!
 //! Voice is **1:1 only**. `conversation` alone cannot decide this: a threaded
 //! 1:1 also sets it (`docs/chatrooms.md`), so the holder decides by
-//! **membership** — a conversation with two or more distinct external senders
-//! is a room. The holder sees every inbound envelope before Eve, so it can
-//! track this without the channel.
+//! **membership**: a conversation with two or more other members is a room.
 //!
-//! ponytail: membership is distinct *senders seen*, not the daemon's full
-//! member list (unavailable here); a room whose second member has never posted
-//! is treated as a thread. Tighten if a room-member signal reaches the holder.
-//! A sender counts for [`MEMBER_IDLE`] after their last message (the reply
-//! targets' window, `journal::MAX_TARGET_AGE`): one who left, or went quiet,
-//! stops counting, and a conversation with nobody left is dropped.
+//! The authority is the room's roster as its members announce it: the
+//! `IDFON-GROUP/1` invite (idfon-core `docs/chat-envelopes.md`) that a
+//! member's app sends 1:1 to every member, the agent included, whenever the
+//! group is created or changes. The agent has no daemon, so there is no
+//! `room.get` to read and nothing to poll: a roster is refreshed when an
+//! invite arrives, accepted for a known room only from a current member, and
+//! saved in the holder's home (`rooms.json`) so a restart keeps it. Time never
+//! trims a roster: a member stays until an invite leaves them out.
+//!
+//! Fallback, for a room whose invite the holder never got (made before this
+//! build, or by a client that sends none): distinct senders seen, each for
+//! [`MEMBER_IDLE`] after their last message. With a roster, a sender it does
+//! not list still counts while recent (the roster may be behind), so the
+//! gate errs toward "room".
 
 use std::{
-    collections::HashMap,
-    sync::{Mutex, OnceLock},
-    time::{Duration, Instant},
+    collections::{BTreeSet, HashMap},
+    fs::OpenOptions,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, OnceLock},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// How long a sender counts as a member after their last message.
-pub const MEMBER_IDLE: Duration = crate::journal::MAX_TARGET_AGE;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use serde::{Deserialize, Serialize};
 
-/// External senders observed per conversation, with when each last wrote.
+/// How long a sender seen in a room without a roster counts as a member
+/// after their last message.
+pub const MEMBER_IDLE: Duration = crate::journal::MAX_TARGET_AGE;
+/// Rosters kept; past it the one heard from longest ago is dropped (its
+/// room falls back to senders seen).
+pub const MAX_ROOMS: usize = 1024;
+/// The largest roster accepted; a larger invite is ignored.
+pub const MAX_ROSTER: usize = 1024;
+const ROSTERS_FILE: &str = "rooms.json";
+const ROSTERS_VERSION: u32 = 1;
+const GROUP_HEADER: &str = "IDFON-GROUP/1";
+
+/// A room's members as its latest accepted invite listed them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Roster {
+    /// Every member but the holder.
+    members: BTreeSet<String>,
+    /// Whether the invite listed the holder (false: it was removed).
+    listed: bool,
+    /// When the invite arrived (Unix ms): the eviction order past
+    /// [`MAX_ROOMS`].
+    at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RostersFile {
+    version: u32,
+    rooms: HashMap<String, Roster>,
+}
+
+#[derive(Default)]
+struct Rosters {
+    /// Where they are saved; `None` keeps them in memory (tests).
+    path: Option<PathBuf>,
+    rooms: HashMap<String, Roster>,
+}
+
+impl Rosters {
+    /// Drops the rosters heard from longest ago past [`MAX_ROOMS`].
+    fn evict(&mut self) -> usize {
+        let mut evicted = 0;
+        while self.rooms.len() > MAX_ROOMS {
+            let Some(oldest) = self
+                .rooms
+                .iter()
+                .min_by_key(|(_, roster)| roster.at_ms)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            self.rooms.remove(&oldest);
+            evicted += 1;
+        }
+        evicted
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let file = RostersFile {
+            version: ROSTERS_VERSION,
+            rooms: self.rooms.clone(),
+        };
+        let temp = path.with_extension("tmp");
+        let written = serde_json::to_vec(&file)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                let mut out = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .open(&temp)?;
+                out.write_all(&bytes)?;
+                out.sync_all()
+            })
+            .and_then(|()| std::fs::rename(&temp, path));
+        if let Err(error) = written {
+            // Only costs the change until the room's next invite.
+            tracing::warn!(target: "idfon.holder", error = %error, "room rosters not saved");
+        }
+    }
+}
+
+/// What an `IDFON-GROUP/1` invite did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Invite {
+    /// The room's roster is now the invite's.
+    Applied { members: usize, listed: bool },
+    /// Ignored: a known room changes only by a current member's invite.
+    NotAMember,
+    /// Ignored: its room id is not the conversation it came in.
+    WrongRoom,
+    /// Ignored: more than [`MAX_ROSTER`] members.
+    TooLarge,
+}
+
+#[derive(Deserialize)]
+struct GroupInvite {
+    id: String,
+    members: Vec<InviteMember>,
+}
+
+#[derive(Deserialize)]
+struct InviteMember {
+    id: String,
+}
+
+/// An `IDFON-GROUP/1` envelope's room id and member ids; the rest of the
+/// payload (names, addresses, photo) is not read.
+fn parse_invite(text: &str) -> Option<GroupInvite> {
+    let mut lines = text.lines();
+    if lines.next()?.trim_end() != GROUP_HEADER {
+        return None;
+    }
+    let payload = lines.find_map(|line| line.trim_end().strip_prefix("payload="))?;
+    serde_json::from_slice(&BASE64.decode(payload).ok()?).ok()
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_millis() as u64)
+}
+
+/// Room rosters from invites, and the senders seen per conversation.
 #[derive(Default)]
 pub struct RoomRegistry {
     // carried-state: scope=room, ends=a sender stops counting MEMBER_IDLE after their last message; observe drops idle senders and empty conversations
     members: Mutex<HashMap<String, HashMap<String, Instant>>>,
+    // carried-state: scope=room, ends=the room's next IDFON-GROUP/1 invite from a current member replaces it; past MAX_ROOMS the roster heard from longest ago is dropped; saved with a version in rooms.json
+    rosters: Mutex<Rosters>,
 }
 
 impl RoomRegistry {
-    /// Record `sender` in `conversation`; returns whether it is now a room
-    /// (two or more distinct senders).
+    fn rosters(&self) -> MutexGuard<'_, Rosters> {
+        self.rosters.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn senders(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, Instant>>> {
+        self.members.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Loads the rosters saved in `home` and saves there from now on. A
+    /// file that does not parse, or that another build wrote, is not
+    /// trusted: every room falls back to senders seen until its next invite.
+    pub fn load(&self, home: &Path) {
+        let path = home.join(ROSTERS_FILE);
+        let mut rosters = self.rosters();
+        rosters.path = Some(path.clone());
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let (rooms, mut dropped) = match serde_json::from_slice::<RostersFile>(&bytes) {
+            Ok(file) if file.version == ROSTERS_VERSION => {
+                let total = file.rooms.len();
+                let rooms: HashMap<String, Roster> = file
+                    .rooms
+                    .into_iter()
+                    .filter(|(id, roster)| !id.is_empty() && roster.members.len() <= MAX_ROSTER)
+                    .collect();
+                let dropped = total - rooms.len();
+                (rooms, dropped)
+            }
+            Ok(file) => {
+                tracing::warn!(target: "idfon.holder", version = file.version, "room rosters from another build ignored");
+                (HashMap::new(), 0)
+            }
+            Err(error) => {
+                tracing::warn!(target: "idfon.holder", error = %error, "room rosters unreadable; dropped");
+                (HashMap::new(), 1)
+            }
+        };
+        rosters.rooms = rooms;
+        dropped += rosters.evict();
+        tracing::info!(target: "idfon.holder", rooms = rosters.rooms.len(), dropped, "room rosters loaded");
+        if dropped > 0 {
+            rosters.save();
+        }
+    }
+
+    /// Reads `text` as an `IDFON-GROUP/1` invite from `sender`, which came
+    /// in `conversation`; `own` is the holder's peer id. `None`: not an
+    /// invite.
+    pub fn apply_invite(&self, conversation: Option<&str>, sender: &str, own: &str, text: &str) -> Option<Invite> {
+        let invite = parse_invite(text)?;
+        Some(self.apply_at(conversation, sender, own, invite, wall_ms()))
+    }
+
+    fn apply_at(
+        &self,
+        conversation: Option<&str>,
+        sender: &str,
+        own: &str,
+        invite: GroupInvite,
+        now_ms: u64,
+    ) -> Invite {
+        // Sent scoped to the room (`conversation` = the room id).
+        if invite.id.is_empty() || conversation != Some(invite.id.as_str()) {
+            return Invite::WrongRoom;
+        }
+        if invite.members.len() > MAX_ROSTER {
+            return Invite::TooLarge;
+        }
+        let mut rosters = self.rosters();
+        // A change only from a current member (chat-envelopes.md); a new room
+        // from anyone the holder admitted.
+        if rosters
+            .rooms
+            .get(&invite.id)
+            .is_some_and(|known| !known.members.contains(sender))
+        {
+            return Invite::NotAMember;
+        }
+        let listed = invite.members.iter().any(|member| member.id == own);
+        let members: BTreeSet<String> = invite
+            .members
+            .into_iter()
+            .map(|member| member.id)
+            .filter(|id| !id.is_empty() && id != own)
+            .collect();
+        let applied = Invite::Applied {
+            members: members.len(),
+            listed,
+        };
+        rosters.rooms.insert(
+            invite.id,
+            Roster {
+                members,
+                listed,
+                at_ms: now_ms,
+            },
+        );
+        rosters.evict();
+        rosters.save();
+        applied
+    }
+
+    /// Record `sender` in `conversation`; returns whether it is now a room.
     pub fn observe(&self, conversation: &str, sender: &str) -> bool {
         self.observe_at(conversation, sender, Instant::now())
     }
@@ -40,17 +279,21 @@ impl RoomRegistry {
         if conversation.is_empty() {
             return false;
         }
-        let mut members = self.members.lock().expect("room registry poisoned");
-        members.retain(|_, senders| {
-            senders.retain(|_, last| now.saturating_duration_since(*last) < MEMBER_IDLE);
-            !senders.is_empty()
-        });
-        let senders = members.entry(conversation.to_string()).or_default();
-        senders.insert(sender.to_string(), now);
-        senders.len() >= 2
+        {
+            let mut members = self.senders();
+            members.retain(|_, senders| {
+                senders.retain(|_, last| now.saturating_duration_since(*last) < MEMBER_IDLE);
+                !senders.is_empty()
+            });
+            members
+                .entry(conversation.to_string())
+                .or_default()
+                .insert(sender.to_string(), now);
+        }
+        self.is_room_at(Some(conversation), now)
     }
 
-    /// Whether this conversation is a room (>= 2 distinct recent senders).
+    /// Whether this conversation is a room (two or more other members).
     pub fn is_room(&self, conversation: Option<&str>) -> bool {
         self.is_room_at(conversation, Instant::now())
     }
@@ -59,30 +302,65 @@ impl RoomRegistry {
         let Some(conversation) = conversation.filter(|id| !id.is_empty()) else {
             return false;
         };
-        self.members
-            .lock()
-            .expect("room registry poisoned")
+        let rosters = self.rosters();
+        let listed = rosters.rooms.get(conversation).map(|roster| &roster.members);
+        let senders = self.senders();
+        let recent = senders
             .get(conversation)
-            .is_some_and(|senders| {
-                senders
-                    .values()
-                    .filter(|last| now.saturating_duration_since(**last) < MEMBER_IDLE)
-                    .count()
-                    >= 2
-            })
+            .into_iter()
+            .flatten()
+            .filter(|(_, last)| now.saturating_duration_since(**last) < MEMBER_IDLE)
+            .map(|(peer, _)| peer);
+        match listed {
+            Some(listed) => listed.len() + recent.filter(|peer| !listed.contains(*peer)).count() >= 2,
+            None => recent.count() >= 2,
+        }
+    }
+
+    /// Whether `peer`'s latest reply target in `conversation` outlives
+    /// `journal::MAX_TARGET_AGE`: a room's reply goes to every member's
+    /// latest turn, however long ago they wrote. With a roster, while it
+    /// lists the holder and `peer`; without one, yes (nobody said they left;
+    /// a later turn of theirs, the target cap or a roster ends it).
+    pub fn holds_target(&self, conversation: &str, peer: &str) -> bool {
+        match self.rosters().rooms.get(conversation) {
+            Some(roster) => roster.listed && roster.members.contains(peer),
+            None => true,
+        }
     }
 }
 
 /// The process-wide registry fed by [`crate::handle_message`].
 pub fn registry() -> &'static RoomRegistry {
-    // carried-state: scope=process, ends=process exit; one registry per holder process (its per-conversation sets are annotated on RoomRegistry::members)
+    // carried-state: scope=process, ends=process exit; one registry per holder process (its per-conversation state is annotated on RoomRegistry's fields)
     static REGISTRY: OnceLock<RoomRegistry> = OnceLock::new();
     REGISTRY.get_or_init(RoomRegistry::default)
+}
+
+/// [`RoomRegistry::holds_target`] on the process-wide registry.
+pub fn holds_target(conversation: &str, peer: &str) -> bool {
+    registry().holds_target(conversation, peer)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn invite(room: &str, members: &[&str]) -> String {
+        let members: Vec<_> = members
+            .iter()
+            .map(|id| serde_json::json!({"id": id, "name": "x"}))
+            .collect();
+        let payload = serde_json::json!({"id": room, "name": "Weekend", "kind": "group", "members": members});
+        format!("{GROUP_HEADER}\npayload={}", BASE64.encode(payload.to_string()))
+    }
+
+    fn temp_home(name: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("eve-idfon-rooms-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
 
     #[test]
     fn threaded_1to1_is_not_a_room_but_a_second_sender_makes_one() {
@@ -111,7 +389,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sender_who_went_quiet_stops_counting_and_empty_rooms_are_dropped() {
+    fn without_a_roster_a_sender_who_went_quiet_stops_counting() {
         let registry = RoomRegistry::default();
         let start = Instant::now();
         assert!(!registry.observe_at("room", "peer-a", start));
@@ -123,7 +401,115 @@ mod tests {
         assert!(registry.observe_at("room", "peer-a", later));
         // Another conversation's observe drops conversations nobody wrote in.
         assert!(!registry.observe_at("other", "peer-c", later + MEMBER_IDLE + Duration::from_secs(60)));
-        let members = registry.members.lock().unwrap();
+        let members = registry.senders();
         assert_eq!(members.keys().collect::<Vec<_>>(), ["other"]);
+    }
+
+    #[test]
+    fn a_roster_member_counts_and_keeps_their_target_however_long_they_are_silent() {
+        let registry = RoomRegistry::default();
+        let start = Instant::now();
+        let applied = registry.apply_invite(
+            Some("room"),
+            "peer-a",
+            "agent",
+            &invite("room", &["peer-a", "peer-b", "agent"]),
+        );
+        assert_eq!(
+            applied,
+            Some(Invite::Applied {
+                members: 2,
+                listed: true
+            })
+        );
+        // peer-b never wrote: still a room, and a month later too.
+        assert!(registry.is_room_at(Some("room"), start));
+        assert!(registry.observe_at("room", "peer-a", start));
+        assert!(registry.is_room_at(Some("room"), start + MEMBER_IDLE * 4));
+        assert!(registry.holds_target("room", "peer-b"));
+        // A sender the roster does not list counts while recent (the roster
+        // may be behind) but has no held target.
+        assert!(!registry.holds_target("room", "peer-x"));
+        // Without a roster every member's latest target is held.
+        assert!(registry.holds_target("unknown-room", "peer-x"));
+        // Not an invite: nothing to apply.
+        assert_eq!(registry.apply_invite(Some("room"), "peer-a", "agent", "hello"), None);
+    }
+
+    #[test]
+    fn only_a_current_member_changes_a_roster_and_a_removed_member_lets_go() {
+        let registry = RoomRegistry::default();
+        let own = "agent";
+        let first = invite("room", &["peer-a", "peer-b", own]);
+        assert!(matches!(
+            registry.apply_invite(Some("room"), "peer-a", own, &first),
+            Some(Invite::Applied { .. })
+        ));
+        // Scoped to another conversation, or from a non-member: ignored.
+        let forged = invite("room", &["peer-x", own]);
+        assert_eq!(
+            registry.apply_invite(Some("other"), "peer-a", own, &forged),
+            Some(Invite::WrongRoom)
+        );
+        assert_eq!(
+            registry.apply_invite(Some("room"), "peer-x", own, &forged),
+            Some(Invite::NotAMember)
+        );
+        assert!(registry.holds_target("room", "peer-b"));
+        // peer-a removes peer-b: the room is 1:1 now and peer-b's target ages.
+        let second = invite("room", &["peer-a", own]);
+        assert_eq!(
+            registry.apply_invite(Some("room"), "peer-a", own, &second),
+            Some(Invite::Applied {
+                members: 1,
+                listed: true
+            })
+        );
+        assert!(!registry.is_room(Some("room")));
+        assert!(!registry.holds_target("room", "peer-b"));
+        // The agent removed: no target in the room is held.
+        let third = invite("room", &["peer-a", "peer-c"]);
+        assert_eq!(
+            registry.apply_invite(Some("room"), "peer-a", own, &third),
+            Some(Invite::Applied {
+                members: 2,
+                listed: false
+            })
+        );
+        assert!(!registry.holds_target("room", "peer-a"));
+    }
+
+    #[test]
+    fn rosters_survive_a_restart_and_a_bad_file_falls_back() {
+        let home = temp_home("restart");
+        let first = RoomRegistry::default();
+        first.load(&home);
+        first.apply_invite(
+            Some("room"),
+            "peer-a",
+            "agent",
+            &invite("room", &["peer-a", "peer-b", "agent"]),
+        );
+        let mode = std::fs::metadata(home.join(ROSTERS_FILE)).unwrap().permissions();
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
+
+        let second = RoomRegistry::default();
+        second.load(&home);
+        assert!(second.is_room(Some("room")));
+        assert!(!second.holds_target("room", "peer-x"));
+
+        // Another build's file is not trusted: back to senders seen.
+        std::fs::write(home.join(ROSTERS_FILE), r#"{"version":99,"rooms":{}}"#).unwrap();
+        let third = RoomRegistry::default();
+        third.load(&home);
+        assert!(!third.is_room(Some("room")));
+        assert!(third.holds_target("room", "peer-x"));
+        // An unreadable one is dropped and rewritten.
+        std::fs::write(home.join(ROSTERS_FILE), "not json").unwrap();
+        RoomRegistry::default().load(&home);
+        let healed: RostersFile = serde_json::from_slice(&std::fs::read(home.join(ROSTERS_FILE)).unwrap()).unwrap();
+        assert_eq!(healed.version, ROSTERS_VERSION);
+        assert!(healed.rooms.is_empty());
+        let _ = std::fs::remove_dir_all(home);
     }
 }

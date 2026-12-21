@@ -1101,7 +1101,9 @@ async fn serve(options: ServeOptions) -> Result<()> {
 
     // Turns and their reply targets survive a restart (journal.rs); timings
     // feed each agent's idle timeout (stats.rs). Both live in the instance's
-    // home.
+    // home. Room rosters load first: they decide which old room targets the
+    // journal keeps at open (rooms.rs).
+    rooms::registry().load(&home);
     let journal: SharedJournal = Arc::new(std::sync::Mutex::new(journal::Journal::open(&home)?));
     // Opened now, not at the first call, so its sweep heals what earlier runs
     // left at start (records.rs).
@@ -1141,7 +1143,8 @@ async fn serve(options: ServeOptions) -> Result<()> {
             }
         })
     };
-    // A journaled reply target ends MAX_TARGET_AGE after its turn (journal.rs).
+    // A journaled reply target ends MAX_TARGET_AGE after its turn, unless it
+    // is a room member's latest (journal.rs).
     // (A live call's are dropped when the map is full, in handle_message.)
     let target_sweep = {
         let journal = Arc::clone(&journal);
@@ -1703,9 +1706,10 @@ async fn handle_message(
         return Ok(error.reject(message.message_id));
     }
     let attachment = parse_data_envelope(&text);
-    // Voice is 1:1 only: track room membership by distinct senders so a
-    // conversation-addressed call can be rejected without assuming that any
-    // set `conversation` is a room (a threaded 1:1 sets one too).
+    // Room membership (rooms.rs): senders seen here, the fallback; a member's
+    // group invite (read below, once per message) carries the room's roster.
+    // It gates voice (1:1 only, and a threaded 1:1 sets `conversation` too)
+    // and holds each member's latest reply target for the room's replies.
     if let Some(conversation) = &message.conversation {
         rooms::registry().observe(conversation, &message.sender.peer_id);
     }
@@ -1737,6 +1741,21 @@ async fn handle_message(
                 status: AckStatus::Duplicate,
             });
         }
+    }
+    // Only a new message: a repeat of an older invite must not undo a newer one.
+    if let Some(applied) = rooms::registry().apply_invite(
+        message.conversation.as_deref(),
+        &message.sender.peer_id,
+        &holder_peer_id,
+        &text,
+    ) {
+        tracing::info!(
+            target: "idfon.holder",
+            message_id = %message.message_id,
+            peer_id = %message.sender.peer_id,
+            result = ?applied,
+            "room invite read"
+        );
     }
 
     // Canonical boundary event: one structured line per admitted crossing, so
@@ -2127,8 +2146,8 @@ async fn reply_target(targets: &Targets, in_reply_to: &str) -> Option<ReplyTarge
     targets.lock().await.get(key).cloned()
 }
 
-/// The ack for a reply whose target is gone: aged out (a room member who has
-/// not written for `journal::MAX_TARGET_AGE`) or evicted. That reply is
+/// The ack for a reply whose target is gone: aged out (`journal::MAX_TARGET_AGE`;
+/// a room member's latest is held while the roster lists them) or evicted. That reply is
 /// answered alone; an error frame would fail every bridge request in flight,
 /// and Eve would retry it.
 fn unknown_target_ack(in_reply_to: String) -> IpcFrame {
