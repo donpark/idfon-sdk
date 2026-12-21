@@ -163,8 +163,8 @@ HTTP channel's continuation token use.
 
 ## Delivery: durable turns
 
-A turn is never lost and never run twice, across restarts of the holder or
-the Eve server (`scripts/eve-durable-e2e.sh`):
+A turn is never lost while it can still be answered, and never run twice,
+across restarts of the holder or the Eve server (`scripts/eve-durable-e2e.sh`):
 
 - The holder writes each turn to disk in its home (`serve --home`;
   `crates/eve-idfon/src/journal.rs`), synced, before it acknowledges the
@@ -178,6 +178,17 @@ the Eve server (`scripts/eve-durable-e2e.sh`):
   holder resends an open turn after 10, 20 and 40 s, then every 60 s, and
   replays open turns at its next start. An Eve outage never stops the holder;
   turns wait in the journal until Eve is back.
+- An open turn does not wait forever. Each carries the time the holder
+  admitted it (`received_at_ms`): one older than an hour is dropped at start
+  and at its next resend instead of reaching the agent as new, and a turn is
+  sent at most 60 times per run. A turn that reaches the agent more than
+  2 minutes late carries a note saying so, before its text ("[Delivered
+  late: this message arrived N minutes ago. …]": `extension/late.ts`, and
+  the chat backend's `late_turn_note`), so a stale "call me in 5 minutes" is
+  not answered as if it just came. A `turns-open/` file from a build before
+  the stamp is stamped from its file time at the first start after the
+  update (and dropped if that is too old); the holder logs what it dropped
+  and healed ("turn journal healed at start").
 - Inbound dedupe (a sender's transport retry, same idempotency key and
   text, is acknowledged as a duplicate) keeps keys for 10 minutes and at most
   10,000 of them; a full window evicts its oldest key instead of refusing

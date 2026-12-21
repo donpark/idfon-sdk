@@ -15,6 +15,14 @@
 //!   at open and when it has grown well past what it holds.
 //!
 //! Both are the holder's alone: `turns-open/` is 0700 and every file 0600.
+//!
+//! An open turn is not kept forever. Each carries the time the holder
+//! admitted it (`received_at_ms`); one older than [`MAX_TURN_AGE`] is dropped
+//! at open and at its next resend instead of reaching the agent as new (a
+//! "call me in 5 minutes" answered the next day), and a turn is sent at most
+//! [`MAX_SENDS`] times per run. A file an older build wrote has no stamp: the
+//! first open after the update stamps it from the file's modification time
+//! (written when the turn arrived) and drops it if that is too old.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -22,7 +30,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result};
@@ -65,11 +73,62 @@ enum Entry {
     Forget { key: String },
 }
 
+/// Which logic wrote a `turns-open/` file. 1: the frame carries
+/// `received_at_ms` and the age and send limits apply. A file without it
+/// (0) came from an older build and is healed at open; one from a newer
+/// build is dropped (it may mean something this build does not know).
+const OPEN_TURN_VERSION: u32 = 1;
+/// The oldest an open turn may be and still reach the agent.
+pub const MAX_TURN_AGE: Duration = Duration::from_secs(60 * 60);
+/// Sends of one turn per run (about an hour of backoff); a restart replays
+/// it once more if it is still young enough.
+pub const MAX_SENDS: u32 = 60;
+/// A stamp further in the future than this is not trusted (a clock that
+/// jumped back): unknown is not fresh.
+const MAX_CLOCK_SKEW: Duration = Duration::from_secs(5 * 60);
+
 /// One open turn's file in `turns-open/`.
 #[derive(Serialize, Deserialize)]
 struct OpenTurn {
+    #[serde(default)]
+    version: u32,
     key: String,
     frame: IpcFrame,
+}
+
+/// When the holder admitted the turn (Unix ms).
+fn received_at(frame: &IpcFrame) -> Option<u64> {
+    match frame {
+        IpcFrame::TurnIn { received_at_ms, .. } => *received_at_ms,
+        _ => None,
+    }
+}
+
+fn stamp(frame: &mut IpcFrame, at_ms: u64) {
+    if let IpcFrame::TurnIn { received_at_ms, .. } = frame {
+        *received_at_ms = Some(at_ms);
+    }
+}
+
+/// Why a stamp no longer counts, or `None` while it does.
+fn stale(received_at_ms: u64, now_ms: u64) -> Option<&'static str> {
+    if received_at_ms > now_ms.saturating_add(MAX_CLOCK_SKEW.as_millis() as u64) {
+        Some("stamped in the future")
+    } else if now_ms.saturating_sub(received_at_ms) > MAX_TURN_AGE.as_millis() as u64 {
+        Some("too old")
+    } else {
+        None
+    }
+}
+
+fn wall_ms() -> u64 {
+    crate::now_ms()
+}
+
+/// A file's modification time (Unix ms): when an older build wrote the turn.
+fn modified_ms(path: &Path) -> Option<u64> {
+    let modified = std::fs::metadata(path).and_then(|meta| meta.modified()).ok()?;
+    Some(modified.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
 /// When an unacknowledged turn is sent again: 10 s after the first send, then
@@ -94,9 +153,14 @@ pub struct Journal {
 }
 
 impl Journal {
-    /// Opens (or creates) the journal in `home`. Every open turn is due at
-    /// once, so the first [`Journal::due`] replays it.
+    /// Opens (or creates) the journal in `home`. Every open turn young
+    /// enough is due at once, so the first [`Journal::due`] replays it; older
+    /// ones are dropped (see the module docs).
     pub fn open(home: &Path) -> Result<Self> {
+        Self::open_at(home, wall_ms())
+    }
+
+    fn open_at(home: &Path, now_ms: u64) -> Result<Self> {
         std::fs::create_dir_all(home).with_context(|| format!("create holder home {}", home.display()))?;
         let log_path = home.join("turns.jsonl");
         let open_dir = home.join("turns-open");
@@ -132,21 +196,67 @@ impl Journal {
             }
         }
         let mut pending = HashMap::new();
+        let (mut healed, mut dropped) = (0usize, 0usize);
         for entry in std::fs::read_dir(&open_dir)?.flatten() {
             let path = entry.path();
             // A file that does not parse was never fully written (written to a
             // temp name and renamed), so its turn was never acknowledged.
-            match std::fs::read(&path)
+            let Some(mut open) = std::fs::read(&path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<OpenTurn>(&bytes).ok())
-            {
-                Some(open) if targets.contains_key(&open.key) => {
-                    pending.insert(open.key, open.frame);
+                .filter(|open| targets.contains_key(&open.key))
+            else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            // An older build's file has no stamp: the file was written when
+            // the turn arrived, so its modification time stands in.
+            let mut stamped = false;
+            let at = match (open.version, received_at(&open.frame)) {
+                (OPEN_TURN_VERSION, Some(at)) => Some(at),
+                (0, _) => {
+                    stamped = true;
+                    modified_ms(&path)
                 }
-                _ => {
-                    let _ = std::fs::remove_file(&path);
+                _ => None,
+            };
+            let why = match at {
+                None if open.version > OPEN_TURN_VERSION => Some("written by a newer build"),
+                None => Some("no readable age"),
+                Some(at) => stale(at, now_ms),
+            };
+            if let Some(why) = why {
+                tracing::warn!(
+                    target: "idfon.holder",
+                    message_id = %open.key,
+                    age_s = at.map(|at| now_ms.saturating_sub(at) / 1000),
+                    reason = why,
+                    "open turn dropped at start instead of replayed"
+                );
+                dropped += 1;
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            if stamped {
+                // Healed on disk: from here the file is current.
+                stamp(&mut open.frame, at.unwrap_or(now_ms));
+                open.version = OPEN_TURN_VERSION;
+                healed += 1;
+                if let Err(error) = Self::write_open(&path, &open) {
+                    tracing::warn!(target: "idfon.holder", error = %error, "open turn restamp failed");
                 }
             }
+            pending.insert(open.key, open.frame);
+        }
+        if healed + dropped > 0 {
+            tracing::info!(
+                target: "idfon.holder",
+                replayed = pending.len(),
+                stamped_from_file_time = healed,
+                dropped,
+                max_age_s = MAX_TURN_AGE.as_secs(),
+                "turn journal healed at start"
+            );
         }
         let now = Instant::now();
         let due = pending.keys().map(|key| (key.clone(), (0, now))).collect();
@@ -226,14 +336,30 @@ impl Journal {
         Ok(())
     }
 
+    /// Writes an open-turn file through a temp name, synced.
+    fn write_open(path: &Path, open: &OpenTurn) -> Result<()> {
+        let temp = path.with_extension("tmp");
+        {
+            let mut out = Self::create_private(&temp)?;
+            out.write_all(&serde_json::to_vec(open)?)?;
+            out.sync_all()?;
+        }
+        std::fs::rename(&temp, path).with_context(|| format!("replace {}", path.display()))
+    }
+
     /// Records a turn the holder is about to send, before its sender is
     /// acknowledged. The caller sends it once; resends come from [`Self::due`].
-    pub fn record_turn(&mut self, key: &str, target: SavedTarget, frame: IpcFrame) -> Result<()> {
+    /// A frame without `received_at_ms` is stamped now.
+    pub fn record_turn(&mut self, key: &str, target: SavedTarget, mut frame: IpcFrame) -> Result<()> {
+        if received_at(&frame).is_none() {
+            stamp(&mut frame, wall_ms());
+        }
         let path = self.open_file(key);
         let temp = path.with_extension("tmp");
         {
             let mut out = Self::create_private(&temp)?;
             out.write_all(&serde_json::to_vec(&OpenTurn {
+                version: OPEN_TURN_VERSION,
                 key: key.to_owned(),
                 frame: frame.clone(),
             })?)?;
@@ -288,9 +414,12 @@ impl Journal {
     }
 
     /// Open turns whose resend time has come, each scheduled for its next
-    /// resend. The caller sends them.
-    pub fn due(&mut self, now: Instant) -> Vec<IpcFrame> {
+    /// resend. The caller sends them. A turn past [`MAX_TURN_AGE`] (wall
+    /// clock `now_ms`) or already sent [`MAX_SENDS`] times is dropped here,
+    /// so a turn Eve never takes stops being sent.
+    pub fn due(&mut self, now: Instant, now_ms: u64) -> Vec<IpcFrame> {
         let mut frames = Vec::new();
+        let mut expired = Vec::new();
         for (key, (attempts, at)) in &mut self.due {
             if *at > now {
                 continue;
@@ -298,9 +427,31 @@ impl Journal {
             let Some(frame) = self.pending.get(key) else {
                 continue;
             };
+            let why = match received_at(frame) {
+                Some(received) => stale(received, now_ms),
+                None => Some("no age"),
+            }
+            .or((*attempts >= MAX_SENDS).then_some("sent too many times"));
+            if let Some(why) = why {
+                expired.push((key.clone(), *attempts, received_at(frame), why));
+                continue;
+            }
             *attempts += 1;
             *at = now + backoff(*attempts);
             frames.push(frame.clone());
+        }
+        for (key, attempts, received, why) in expired {
+            tracing::warn!(
+                target: "idfon.holder",
+                message_id = %key,
+                sends = attempts,
+                age_s = received.map(|at| now_ms.saturating_sub(at) / 1000),
+                reason = why,
+                "open turn dropped: the agent never took it"
+            );
+            if let Err(error) = self.delivered(&key) {
+                tracing::warn!(target: "idfon.holder", error = %error, "open turn drop failed");
+            }
         }
         frames
     }
@@ -348,6 +499,7 @@ mod tests {
             source: None,
             trace: None,
             context: None,
+            received_at_ms: None,
         }
     }
 
@@ -382,7 +534,7 @@ mod tests {
             journal.delivered("a").unwrap();
         }
         let mut journal = Journal::open(&home).unwrap();
-        assert_eq!(keys(&journal.due(Instant::now())), vec!["b".to_string()]);
+        assert_eq!(keys(&journal.due(Instant::now(), wall_ms())), vec!["b".to_string()]);
         // Both targets survive, so a reply to either still routes.
         let targets: Vec<_> = journal
             .targets()
@@ -408,18 +560,18 @@ mod tests {
         let start = Instant::now();
         journal.record_turn("a", target("p"), turn("a")).unwrap();
         // Sent once by the caller: nothing due before the first backoff.
-        assert!(journal.due(start).is_empty());
+        assert!(journal.due(start, wall_ms()).is_empty());
         assert_eq!(
-            keys(&journal.due(start + Duration::from_secs(11))),
+            keys(&journal.due(start + Duration::from_secs(11), wall_ms())),
             vec!["a".to_string()]
         );
-        assert!(journal.due(start + Duration::from_secs(12)).is_empty());
+        assert!(journal.due(start + Duration::from_secs(12), wall_ms()).is_empty());
         assert_eq!(
-            keys(&journal.due(start + Duration::from_secs(32))),
+            keys(&journal.due(start + Duration::from_secs(32), wall_ms())),
             vec!["a".to_string()]
         );
         journal.delivered("a").unwrap();
-        assert!(journal.due(start + Duration::from_secs(600)).is_empty());
+        assert!(journal.due(start + Duration::from_secs(600), wall_ms()).is_empty());
     }
 
     #[test]
@@ -439,7 +591,10 @@ mod tests {
         let mut journal = Journal::open(&home).unwrap();
         let targets: Vec<_> = journal.targets().map(|(key, _)| key.clone()).collect();
         assert_eq!(targets, vec!["old-open".to_string()]);
-        assert_eq!(keys(&journal.due(Instant::now())), vec!["old-open".to_string()]);
+        assert_eq!(
+            keys(&journal.due(Instant::now(), wall_ms())),
+            vec!["old-open".to_string()]
+        );
     }
 
     #[test]
@@ -475,7 +630,131 @@ mod tests {
             .unwrap();
         std::fs::write(home.join("turns-open").join("partial.json"), b"{\"key\":\"b\",").unwrap();
         let mut journal = Journal::open(&home).unwrap();
-        assert_eq!(keys(&journal.due(Instant::now())), vec!["a".to_string()]);
+        assert_eq!(keys(&journal.due(Instant::now(), wall_ms())), vec!["a".to_string()]);
         assert!(!home.join("turns-open").join("partial.json").exists());
+    }
+
+    fn turn_at(key: &str, received_at_ms: u64) -> IpcFrame {
+        let mut frame = turn(key);
+        stamp(&mut frame, received_at_ms);
+        frame
+    }
+
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+
+    #[test]
+    fn a_turn_past_its_age_is_dropped_at_start_not_replayed() {
+        let home = temp_home("stale");
+        let now = wall_ms();
+        {
+            let mut journal = Journal::open(&home).unwrap();
+            // Yesterday's "call me in 5 minutes", left open by a down agent.
+            journal
+                .record_turn("old", target("p1"), turn_at("old", now - 24 * HOUR_MS))
+                .unwrap();
+            journal
+                .record_turn("young", target("p2"), turn_at("young", now - 60_000))
+                .unwrap();
+            // A clock that jumped back must not make a turn look fresh forever.
+            journal
+                .record_turn("future", target("p3"), turn_at("future", now + HOUR_MS))
+                .unwrap();
+        }
+        let mut journal = Journal::open(&home).unwrap();
+        assert_eq!(keys(&journal.due(Instant::now(), now)), vec!["young".to_string()]);
+        assert_eq!(std::fs::read_dir(home.join("turns-open")).unwrap().count(), 1);
+        assert!(!disk_text(&home).contains("secret text old"));
+        // Its reply target stays: a reply Eve already started still routes.
+        assert_eq!(journal.targets().count(), 3);
+    }
+
+    #[test]
+    fn an_unstamped_turn_from_an_older_build_is_healed_from_its_file_time() {
+        let home = temp_home("legacy");
+        {
+            let mut journal = Journal::open(&home).unwrap();
+            journal.record_turn("old", target("p1"), turn("old")).unwrap();
+            journal.record_turn("recent", target("p2"), turn("recent")).unwrap();
+        }
+        // Rewrite both files the way an older build wrote them: no version,
+        // no stamp. The old one's file time is two hours back.
+        let now = wall_ms();
+        for entry in std::fs::read_dir(home.join("turns-open")).unwrap().flatten() {
+            let path = entry.path();
+            let mut open: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            open.as_object_mut().unwrap().remove("version");
+            open["frame"].as_object_mut().unwrap().remove("received_at_ms");
+            std::fs::write(&path, serde_json::to_vec(&open).unwrap()).unwrap();
+            if open["key"] == "old" {
+                let back = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+                File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(back)
+                    .unwrap();
+            }
+        }
+        let mut journal = Journal::open(&home).unwrap();
+        let frames = journal.due(Instant::now(), now);
+        assert_eq!(keys(&frames), vec!["recent".to_string()]);
+        // The survivor now carries its stamp and the current version, on disk too.
+        let stamped = received_at(&frames[0]).expect("stamped from the file time");
+        assert!(now.abs_diff(stamped) < 60_000, "{now} vs {stamped}");
+        let files: Vec<PathBuf> = std::fs::read_dir(home.join("turns-open"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let open: OpenTurn = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+        assert_eq!(open.version, OPEN_TURN_VERSION);
+        assert_eq!(received_at(&open.frame), Some(stamped));
+    }
+
+    #[test]
+    fn a_file_from_a_newer_build_is_not_replayed() {
+        let home = temp_home("newer");
+        {
+            let mut journal = Journal::open(&home).unwrap();
+            journal.record_turn("a", target("p"), turn("a")).unwrap();
+        }
+        for entry in std::fs::read_dir(home.join("turns-open")).unwrap().flatten() {
+            let mut open: serde_json::Value = serde_json::from_slice(&std::fs::read(entry.path()).unwrap()).unwrap();
+            open["version"] = (OPEN_TURN_VERSION + 1).into();
+            std::fs::write(entry.path(), serde_json::to_vec(&open).unwrap()).unwrap();
+        }
+        let mut journal = Journal::open(&home).unwrap();
+        assert!(journal.due(Instant::now(), wall_ms()).is_empty());
+    }
+
+    #[test]
+    fn resends_stop_at_the_send_cap_and_the_age_limit() {
+        let home = temp_home("caps");
+        let mut journal = Journal::open(&home).unwrap();
+        let start = Instant::now();
+        let now = wall_ms();
+        journal
+            .record_turn("capped", target("p1"), turn_at("capped", now))
+            .unwrap();
+        // The caller sent it once; MAX_SENDS - 1 resends follow, then none.
+        let mut resends = 0;
+        for minute in 1..=3 * MAX_SENDS as u64 {
+            let at = start + Duration::from_secs(60 * minute);
+            // Wall time held still: only the send cap can stop it.
+            resends += journal.due(at, now).len();
+        }
+        assert_eq!(resends, MAX_SENDS as usize - 1);
+        assert!(!disk_text(&home).contains("secret text capped"));
+
+        journal.record_turn("aged", target("p2"), turn_at("aged", now)).unwrap();
+        let later = start + Duration::from_secs(3600 * 5);
+        assert_eq!(
+            keys(&journal.due(later, now + 30 * 60 * 1000)),
+            vec!["aged".to_string()]
+        );
+        assert!(journal
+            .due(later + Duration::from_secs(120), now + HOUR_MS + 60_000)
+            .is_empty());
+        assert!(!disk_text(&home).contains("secret text aged"));
     }
 }

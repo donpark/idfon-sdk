@@ -221,6 +221,7 @@ impl GptLiveBackend {
                         source: Some(source.clone()),
                         trace: None,
                         context: None,
+                        received_at_ms: None,
                     };
                     if out_tx.send(frame).await.is_err() {
                         break;

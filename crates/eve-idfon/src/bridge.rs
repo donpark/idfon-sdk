@@ -1484,6 +1484,7 @@ mod tests {
             source: None,
             trace: None,
             context: context.map(str::to_owned),
+            received_at_ms: None,
         }
     }
 

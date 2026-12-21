@@ -206,6 +206,12 @@ pub enum IpcFrame {
         /// attribute, never as instructions.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<String>,
+        /// When the holder admitted the message (Unix ms). The journal drops
+        /// a turn past its age limit instead of replaying it, and a backend
+        /// tells its model when a turn reaches it late (`LATE_TURN_MS`).
+        /// Holder-injected turns (voice) are never journaled and leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received_at_ms: Option<u64>,
     },
     /// Bridge → holder: what Eve did with a `turn.in`. `accepted` (Eve has
     /// it) and `rejected` (it never will) close the turn in the journal;
@@ -1113,7 +1119,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
-                let frames = locked(&journal).due(Instant::now());
+                let frames = locked(&journal).due(Instant::now(), now_ms());
                 for frame in frames {
                     if out_tx.send(frame).await.is_err() {
                         return;
@@ -1844,6 +1850,7 @@ async fn handle_message(
         source: None,
         trace: message.trace.clone(),
         context: holder_turn_context(message.context.as_deref(), &live_params),
+        received_at_ms: Some(now_ms()),
     };
     // No await while the journal is locked: its guard is not `Send`.
     let mut targets_guard = targets.lock().await;
@@ -2829,6 +2836,35 @@ fn prune_ended_call_targets(targets: &mut HashMap<String, ReplyTarget>) -> usize
     before - targets.len()
 }
 
+/// A turn that reaches its backend this long after the holder admitted it
+/// (a replay after a restart, a resend while the agent was down) is labeled
+/// late for the model. The Eve extension uses the same limit
+/// (`integrations/eve-idfon/extension/late.ts`).
+pub const LATE_TURN_MS: u64 = 2 * 60 * 1000;
+
+/// The note a backend puts before a late turn's text, so the model does not
+/// answer an hour-old "call me in 5 minutes" as if it just arrived. `None`
+/// for a turn on time or without a stamp.
+pub fn late_turn_note(received_at_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let late = now_ms.saturating_sub(received_at_ms?);
+    (late >= LATE_TURN_MS).then(|| {
+        let minutes = late / 60_000;
+        format!(
+            "[Delivered late: this message arrived {minutes} minute{} ago. Answer with that in mind.]",
+            if minutes == 1 { "" } else { "s" }
+        )
+    })
+}
+
+/// Wall-clock Unix milliseconds: stamps saved with a turn outlive the process,
+/// so they cannot be `Instant`s.
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2858,6 +2894,19 @@ mod tests {
         let mut kept: Vec<_> = targets.keys().cloned().collect();
         kept.sort();
         assert_eq!(kept, ["live", "text"]);
+    }
+
+    #[test]
+    fn a_turn_is_labeled_late_only_past_the_limit() {
+        let now = 1_700_000_000_000;
+        assert_eq!(late_turn_note(None, now), None);
+        assert_eq!(late_turn_note(Some(now - LATE_TURN_MS + 1), now), None);
+        assert_eq!(
+            late_turn_note(Some(now - 60 * 60 * 1000), now).as_deref(),
+            Some("[Delivered late: this message arrived 60 minutes ago. Answer with that in mind.]")
+        );
+        // A stamp in the future (clock skew) is not late.
+        assert_eq!(late_turn_note(Some(now + 5_000), now), None);
     }
 
     /// A refused caller learns why and stops resending (a closed connection
@@ -3431,9 +3480,10 @@ mod tests {
             source: None,
             trace: Some("00-trace-1".into()),
             context: Some("Client STT=Apple Built-in".into()),
+            received_at_ms: Some(1_700_000_000_000),
         };
         assert!(
-            matches!(json_round_trip(&frame), IpcFrame::TurnIn { text, trace, context, .. } if text == "hello" && trace.as_deref() == Some("00-trace-1") && context.as_deref() == Some("Client STT=Apple Built-in"))
+            matches!(json_round_trip(&frame), IpcFrame::TurnIn { text, trace, context, received_at_ms, .. } if text == "hello" && trace.as_deref() == Some("00-trace-1") && context.as_deref() == Some("Client STT=Apple Built-in") && received_at_ms == Some(1_700_000_000_000))
         );
     }
 

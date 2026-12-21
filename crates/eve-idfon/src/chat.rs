@@ -427,9 +427,16 @@ impl Chat {
                 conversation,
                 text,
                 source: None,
+                received_at_ms,
                 ..
             } = frame
             {
+                // A replayed or resent turn says it is late (the journal
+                // drops it once it is too old to answer at all).
+                let text = match crate::late_turn_note(received_at_ms, crate::now_ms()) {
+                    Some(note) => format!("{note}\n\n{text}"),
+                    None => text,
+                };
                 let status = self.admit(&message_id, &peer_id, conversation.as_deref().unwrap_or(""), text);
                 self.ack(message_id, status);
             }
@@ -818,6 +825,7 @@ mod tests {
             source: None,
             trace: None,
             context: None,
+            received_at_ms: None,
         }
     }
 
@@ -886,6 +894,37 @@ mod tests {
             assert!(tokio::time::Instant::now() < deadline, "timed out waiting: {what}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn a_late_turn_reaches_the_model_labeled_late() {
+        let home = temp_home("late");
+        let mut model = fake_model(true).await;
+        let mut holder = start(&model, &home);
+        // Replayed by the journal 20 minutes after the holder admitted it.
+        let mut late = turn("p1", None, "m1", "call me in 5 minutes");
+        if let IpcFrame::TurnIn { received_at_ms, .. } = &mut late {
+            *received_at_ms = Some(crate::now_ms() - 20 * 60 * 1000);
+        }
+        holder.send(late).await;
+        holder.ack_and_reply("p1:m1").await;
+        let request = model.next_request().await;
+        let messages = request["messages"].as_array().unwrap();
+        let last = messages.last().unwrap()["content"].as_str().unwrap();
+        assert!(
+            last.starts_with("[Delivered late: this message arrived 20 minutes ago."),
+            "{last}"
+        );
+        assert!(last.ends_with("call me in 5 minutes"), "{last}");
+        // On time: the text alone.
+        let mut fresh = turn("p1", None, "m2", "hi");
+        if let IpcFrame::TurnIn { received_at_ms, .. } = &mut fresh {
+            *received_at_ms = Some(crate::now_ms());
+        }
+        holder.send(fresh).await;
+        holder.ack_and_reply("p1:m2").await;
+        let request = model.next_request().await;
+        assert_eq!(request["messages"].as_array().unwrap().last().unwrap()["content"], "hi");
     }
 
     #[tokio::test]

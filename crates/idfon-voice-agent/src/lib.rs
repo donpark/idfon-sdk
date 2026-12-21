@@ -228,6 +228,8 @@ impl TurnBridge {
                 source: Some(self.source.clone()),
                 trace: Some(trace),
                 context: self.context.clone(),
+                // A live call's turn is never journaled: no age to keep.
+                received_at_ms: None,
             })
             .await;
         turn_id
