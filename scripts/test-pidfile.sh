@@ -73,5 +73,7 @@ echo "$stranger" > "$work/home/eve.pid"
 pidfile_release "$work/home/eve.pid" "$stranger" "*index.mjs*"
 alive "$stranger" || fail "release killed a stranger"
 [[ ! -e "$work/home/eve.pid" ]] || fail "released pid file kept"
+# A release whose file is already gone says nothing.
+[[ -z "$(pidfile_release "$work/home/eve.pid" "$stranger" "*index.mjs*" 2>&1)" ]] || fail "release of a missing file printed"
 
 echo "pidfile: ok"

@@ -34,7 +34,7 @@ pid_runs() {
 pidfile_pid() {
   local file=$1 pid=""
   [[ -r "$file" ]] || return 1
-  read -r pid < "$file" 2>/dev/null || true
+  { read -r pid < "$file"; } 2>/dev/null || true
   pid_runs "$pid" "$2" "${3:-}" || return 1
   printf '%s' "$pid"
 }
@@ -62,7 +62,7 @@ pidfile_clear() {
     echo "stopping $(basename "$file" .pid) left from an earlier run (pid $pid)" >&2
     pid_stop "$pid" "$pattern"
   else
-    read -r pid < "$file" 2>/dev/null || true
+    { read -r pid < "$file"; } 2>/dev/null || true
     echo "removed stale $(basename "$file") (pid ${pid:-none} is not ours)" >&2
   fi
   rm -f "$file"
@@ -77,7 +77,9 @@ pidfile_release() {
   if pid_runs "$pid" "$pattern" "$cwd"; then
     kill -TERM "$pid" 2>/dev/null || true
   fi
-  read -r held < "$file" 2>/dev/null || true
+  # Quiet when the file is already gone (the redirect fails before a
+  # trailing 2>/dev/null would apply, hence the braces).
+  { read -r held < "$file"; } 2>/dev/null || true
   [[ "$held" == "$pid" ]] && rm -f "$file"
   return 0
 }
