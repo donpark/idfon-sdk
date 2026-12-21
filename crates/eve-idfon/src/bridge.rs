@@ -163,6 +163,7 @@ type Waiter<T> = oneshot::Sender<Outcome<T>>;
 /// request cleaning up never removes a newer waiter under the same key.
 struct Waiters<T> {
     next: AtomicU64,
+    // carried-state: scope=request, ends=the answer or the request's own timeout removes its waiter
     map: Mutex<HashMap<String, (u64, Waiter<T>)>>,
 }
 
@@ -218,6 +219,7 @@ struct Bridge {
     /// context has `Turn: <id>` is answered with that id as the reply's
     /// `speak.correlation_id`, applied here, never left to the model. Keyed
     /// by the turn's message id ([`answered_turn`]).
+    // carried-state: scope=session, ends=cleared whole past MAX_TURN_IDS (a lost entry costs only the correlation id)
     turn_of: Mutex<HashMap<String, String>>,
     /// The pipeline this holder runs (`voice.info` at startup), merged with
     /// what a live engine declares on `/voice/info`.

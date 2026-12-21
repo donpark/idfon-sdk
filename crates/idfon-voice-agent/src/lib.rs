@@ -771,6 +771,7 @@ struct CallHandle {
 
 type Calls = Mutex<HashMap<String, CallHandle>>;
 
+// carried-state: scope=call, ends=the call's end (or a newer call from the same caller) removes its handle
 static CALLS: OnceLock<Calls> = OnceLock::new();
 
 fn calls() -> &'static Calls {

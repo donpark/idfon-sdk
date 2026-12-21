@@ -400,6 +400,7 @@ struct Chat {
     dir: PathBuf,
     to_holder: mpsc::Sender<IpcFrame>,
     /// Conversations in memory, by file name; each has its own worker.
+    // carried-state: scope=session, ends=its worker retires it after IDLE with no open turn (the file is the authority)
     conversations: Mutex<HashMap<String, Arc<Conversation>>>,
 }
 

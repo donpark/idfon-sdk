@@ -88,6 +88,7 @@ const INITIAL_STATE: RouteState = {
 
 type Ctx = { state: RouteState };
 
+// carried-state: scope=process, ends=each reply settles (it only orders deliveries; a failure is caught)
 let replyTail: Promise<void> = Promise.resolve();
 
 /**

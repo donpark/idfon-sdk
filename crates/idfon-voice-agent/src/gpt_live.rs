@@ -653,6 +653,7 @@ async fn pump_caller_audio<S>(
     profile: AudioProfile,
     reply_max_seconds: u64,
     mut commentary_rx: mpsc::UnboundedReceiver<(String, String)>,
+    // carried-state: scope=call, ends=the live session ends and drops it
     delegated_spoken: Arc<Mutex<VecDeque<String>>>,
 ) -> Result<()>
 where
