@@ -1319,11 +1319,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                 // before, so the transport stays exercised for text turns.
                 let accepted = !text.is_empty();
                 if accepted {
-                    let target = match reply_to.as_deref() {
-                        Some(reply_to) => targets.lock().await.get(reply_to).cloned(),
-                        None => None,
-                    };
-                    let routed = match delta_route(reply_to.as_deref(), target.as_ref(), peer_id.as_deref()) {
+                    let routed = match delta_route_for(&targets, reply_to.as_deref(), peer_id.as_deref()).await {
                         DeltaRoute::Call(peer) => {
                             deltas::route(&peer, (turn_id.clone(), step_index, sequence, text.clone()))
                         }
@@ -2857,6 +2853,16 @@ enum DeltaRoute {
     Drop,
 }
 
+/// Looks up the reply target `reply_to` names (the holder's reply key, as
+/// the extension sends it in `in_reply_to`) and routes the delta by it.
+async fn delta_route_for(targets: &Targets, reply_to: Option<&str>, peer_id: Option<&str>) -> DeltaRoute {
+    let target = match reply_to {
+        Some(reply_to) => targets.lock().await.get(reply_to).cloned(),
+        None => None,
+    };
+    delta_route(reply_to, target.as_ref(), peer_id)
+}
+
 /// Routes a delta by the reply target of the turn it answers (`reply_to`,
 /// the turn's holder message id): never by where the peer wrote last, so a
 /// 1:1 reply cannot stream into a group, nor a text reply into a call. A
@@ -2977,6 +2983,49 @@ mod tests {
         // No reply key at all: only a live call may take it.
         assert_eq!(delta_route(None, None, Some("peer")), DeltaRoute::Call("peer".into()));
         assert_eq!(delta_route(None, None, None), DeltaRoute::Drop);
+    }
+
+    #[tokio::test]
+    async fn a_delta_finds_its_turns_target_by_the_reply_key() {
+        let target = |conversation: Option<&str>, live_only: bool| ReplyTarget {
+            peer_id: "peer".into(),
+            endpoint_id: "peer-endpoint".into(),
+            conversation: conversation.map(str::to_owned),
+            a2a_depth: None,
+            live_commentary: None,
+            live_only,
+            trace: None,
+        };
+        // Keyed as handle_message keys them: `<peer>:<message id>`.
+        let targets: Targets = Arc::new(Mutex::new(HashMap::from([
+            ("peer:m1".to_string(), target(None, false)),
+            ("peer:m2".to_string(), target(Some("group"), false)),
+            ("peer:voice".to_string(), target(None, true)),
+        ])));
+        let snapshot = |conversation: Option<&str>| DeltaRoute::Snapshot {
+            peer: "peer".into(),
+            route: cascade::PeerRoute {
+                endpoint_id: "peer-endpoint".into(),
+                conversation: conversation.map(str::to_owned),
+            },
+        };
+        // The 1:1 turn streams 1:1 although the group turn came after it.
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:m1"), Some("peer")).await,
+            snapshot(None)
+        );
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:m2"), Some("peer")).await,
+            snapshot(Some("group"))
+        );
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:voice"), Some("peer")).await,
+            DeltaRoute::Call("peer".into())
+        );
+        assert_eq!(
+            delta_route_for(&targets, Some("peer:m9"), Some("peer")).await,
+            DeltaRoute::Drop
+        );
     }
 
     #[test]

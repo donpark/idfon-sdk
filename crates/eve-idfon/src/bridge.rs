@@ -1438,6 +1438,13 @@ mod tests {
         }
     }
 
+    /// The JSON of a lone `IDFON-SPEAK/1` envelope, parsed: its key order is
+    /// serde_json's, not part of the format.
+    fn speak_envelope(text: &str) -> Value {
+        let body = text.strip_prefix("IDFON-SPEAK/1\n").expect("a speak envelope");
+        serde_json::from_str(body).unwrap()
+    }
+
     async fn harness() -> Harness {
         harness_with(fake_eve().await, Duration::from_secs(25)).await
     }
@@ -1723,7 +1730,10 @@ mod tests {
                 panic!("expected reply.out, got {frame:?}")
             };
             assert_eq!(in_reply_to, "peer-a:m1|peer-a:m1|peer-a");
-            assert_eq!(text, "IDFON-SPEAK/1\n{\"text\":\"hello\",\"correlation_id\":\"t-42\"}");
+            assert_eq!(
+                speak_envelope(&text),
+                json!({ "text": "hello", "correlation_id": "t-42" })
+            );
             h.holder_out
                 .send(IpcFrame::ReplyAck {
                     in_reply_to,
@@ -1845,8 +1855,8 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["ok"], true);
         assert_eq!(
-            body["reply"]["text"],
-            "IDFON-SPEAK/1\n{\"text\":\"noon\",\"correlation_id\":\"t-7\"}"
+            speak_envelope(body["reply"]["text"].as_str().unwrap()),
+            json!({ "text": "noon", "correlation_id": "t-7" })
         );
         // Nothing went through the holder.
         assert!(h.holder_in.try_recv().is_err());
@@ -1898,6 +1908,66 @@ mod tests {
         };
         let ((status, body), ()) = tokio::join!(card, holder);
         assert_eq!((status, body.as_str()), (502, "Error: ipc_request_failed: boom\n"));
+    }
+
+    #[tokio::test]
+    async fn stream_and_audio_posts_carry_their_turn_and_call() {
+        let mut h = harness().await;
+        let api = h.api.clone();
+        let post = tokio::spawn(async move {
+            api.post_json(
+                "/stream/append",
+                json!({ "peer_id": "peer-a", "in_reply_to": "peer-a:m1", "turn_id": "t1",
+                        "step_index": 0, "sequence": 1, "text": "Hel" }),
+            )
+            .await
+        });
+        let IpcFrame::StreamAppend {
+            request_id,
+            peer_id,
+            reply_to,
+            text,
+            ..
+        } = h.next_frame().await
+        else {
+            panic!("expected stream.append")
+        };
+        assert_eq!(
+            (peer_id.as_deref(), reply_to.as_deref(), text.as_str()),
+            (Some("peer-a"), Some("peer-a:m1"), "Hel")
+        );
+        h.holder_out
+            .send(IpcFrame::StreamAppendResult {
+                request_id,
+                accepted: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(post.await.unwrap().0, 200);
+
+        let api = h.api.clone();
+        let post = tokio::spawn(async move {
+            api.post_json(
+                "/live/audio",
+                json!({ "peer_id": "peer-a", "call_id": "call-1", "pcm_base64": "AAAA" }),
+            )
+            .await
+        });
+        let IpcFrame::AudioAppend {
+            request_id, call_id, ..
+        } = h.next_frame().await
+        else {
+            panic!("expected audio.append")
+        };
+        assert_eq!(call_id.as_deref(), Some("call-1"));
+        h.holder_out
+            .send(IpcFrame::AudioAppendResult {
+                request_id,
+                accepted: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(post.await.unwrap().0, 200);
     }
 
     #[tokio::test]
