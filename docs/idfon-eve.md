@@ -198,7 +198,12 @@ across restarts of the holder or the Eve server (`scripts/eve-durable-e2e.sh`):
   sender's peer id and idempotency key), so a resend is dropped.
 - Reply routing is saved with the session (`channel.state`: the members and
   the latest turn), and the holder journals every turn's reply target. A run
-  Eve resumes after a restart still answers its caller.
+  Eve resumes after a restart still answers its caller. Streamed partials
+  (`/stream/append`: a live call's TTS, or the client cascade's
+  `IDFON-CALL/1` snapshots) follow the reply target of the turn they answer
+  (`in_reply_to`), never the peer's latest inbound route: a 1:1 reply cannot
+  stream into a group the peer wrote to since. A delta naming no known turn
+  is not streamed (the final reply still arrives).
 - The holder logs timings to `stats.jsonl` (first reply, idle gaps; the serve
   script adds the Eve server's cold start): the input for each agent's idle
   timeout once agents start on demand (idfon-home

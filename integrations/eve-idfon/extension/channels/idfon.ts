@@ -335,6 +335,10 @@ export default defineChannel<RouteState, Ctx>({
       if (!member) return;
       await bridge("/stream/append", {
         peer_id: member.peerId,
+        // The turn's own reply key: the holder streams to that turn's reply
+        // target, never to wherever the peer wrote last (a 1:1 reply must
+        // not stream into a group).
+        in_reply_to: member.messageId,
         turn_id: event.scope?.turnId ?? ctx.session.turn.id,
         step_index: ctx.position.line,
         sequence: ctx.position.index,

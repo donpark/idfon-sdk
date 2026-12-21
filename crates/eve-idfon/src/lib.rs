@@ -337,6 +337,13 @@ pub enum IpcFrame {
         /// the call's TTS (absent on older bridges).
         #[serde(default)]
         peer_id: Option<String>,
+        /// The holder's reply key of the turn being answered (its
+        /// `turn.in` message id). Snapshots stream to that turn's own reply
+        /// target, never to wherever the peer wrote last: a 1:1 reply must
+        /// not stream into a group. Absent (an older extension), only a live
+        /// call's TTS gets the delta.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
         turn_id: String,
         step_index: u64,
         sequence: u64,
@@ -1300,6 +1307,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             IpcFrame::StreamAppend {
                 request_id,
                 peer_id,
+                reply_to,
                 turn_id,
                 step_index,
                 sequence,
@@ -1311,28 +1319,36 @@ async fn serve(options: ServeOptions) -> Result<()> {
                 // before, so the transport stays exercised for text turns.
                 let accepted = !text.is_empty();
                 if accepted {
-                    let routed = peer_id
-                        .as_deref()
-                        .map(|peer| deltas::route(peer, (turn_id.clone(), step_index, sequence, text.clone())))
-                        .unwrap_or(false);
-                    if !routed {
+                    let target = match reply_to.as_deref() {
+                        Some(reply_to) => targets.lock().await.get(reply_to).cloned(),
+                        None => None,
+                    };
+                    let routed = match delta_route(reply_to.as_deref(), target.as_ref(), peer_id.as_deref()) {
+                        DeltaRoute::Call(peer) => {
+                            deltas::route(&peer, (turn_id.clone(), step_index, sequence, text.clone()))
+                        }
                         // Client cascade: the calling app owns the mouth —
                         // forward the delta as a throttled IDFON-CALL/1
                         // transcript snapshot (the unit stream) so it can
                         // speak chunk-per-chunk and upsert the bubble.
-                        if let Some(peer) = peer_id.as_deref() {
+                        DeltaRoute::Snapshot { peer, route } => {
                             cascade::push_and_send(
                                 &key,
                                 &transport,
                                 reply_ticket.as_ref(),
-                                peer,
+                                &peer,
+                                &route,
                                 &turn_id,
                                 step_index,
                                 sequence,
                                 &text,
                             )
                             .await;
+                            false
                         }
+                        DeltaRoute::Drop => false,
+                    };
+                    if !routed {
                         tracing::info!(
                             target: "idfon.holder",
                             turn_id = %turn_id,
@@ -1897,13 +1913,6 @@ async fn handle_message(
         return Err(TransportError::Failed(reason));
     }
     locked(&stats).turn(&reply_key, Instant::now());
-    cascade::remember_peer(
-        &message.sender.peer_id,
-        cascade::PeerRoute {
-            endpoint_id: remote_endpoint_id,
-            conversation: message.conversation.clone(),
-        },
-    );
     // A closed bridge loses nothing: the journal replays the turn at the next
     // start.
     if out_tx.send(frame).await.is_err() {
@@ -2836,6 +2845,40 @@ fn prune_ended_call_targets(targets: &mut HashMap<String, ReplyTarget>) -> usize
     before - targets.len()
 }
 
+/// Where an agent-output delta goes.
+#[derive(Debug, PartialEq)]
+enum DeltaRoute {
+    /// A live call's turn: the caller's call TTS, when a call runs.
+    Call(String),
+    /// A text turn: a transcript snapshot to the turn's own reply target.
+    Snapshot { peer: String, route: cascade::PeerRoute },
+    /// Nowhere: the reply key names no target this holder knows (unknown
+    /// is not fresh; the final reply still arrives).
+    Drop,
+}
+
+/// Routes a delta by the reply target of the turn it answers (`reply_to`,
+/// the turn's holder message id): never by where the peer wrote last, so a
+/// 1:1 reply cannot stream into a group, nor a text reply into a call. A
+/// delta without a reply key (an extension from before it sent one) reaches
+/// only a live call's TTS.
+fn delta_route(reply_to: Option<&str>, target: Option<&ReplyTarget>, peer_id: Option<&str>) -> DeltaRoute {
+    match (reply_to, target) {
+        (Some(_), Some(target)) if target.live_commentary.is_some() || target.live_only => {
+            DeltaRoute::Call(target.peer_id.clone())
+        }
+        (Some(_), Some(target)) => DeltaRoute::Snapshot {
+            peer: target.peer_id.clone(),
+            route: cascade::PeerRoute {
+                endpoint_id: target.endpoint_id.clone(),
+                conversation: target.conversation.clone(),
+            },
+        },
+        (Some(_), None) => DeltaRoute::Drop,
+        (None, _) => peer_id.map_or(DeltaRoute::Drop, |peer| DeltaRoute::Call(peer.to_owned())),
+    }
+}
+
 /// A turn that reaches its backend this long after the holder admitted it
 /// (a replay after a restart, a resend while the agent was down) is labeled
 /// late for the model. The Eve extension uses the same limit
@@ -2894,6 +2937,46 @@ mod tests {
         let mut kept: Vec<_> = targets.keys().cloned().collect();
         kept.sort();
         assert_eq!(kept, ["live", "text"]);
+    }
+
+    #[test]
+    fn a_delta_streams_to_its_own_turn_never_the_peers_latest_route() {
+        let target = |conversation: Option<&str>| ReplyTarget {
+            peer_id: "peer".into(),
+            endpoint_id: "peer-endpoint".into(),
+            conversation: conversation.map(str::to_owned),
+            a2a_depth: None,
+            live_commentary: None,
+            live_only: false,
+            trace: None,
+        };
+        // The peer wrote 1:1, then in a group: the 1:1 reply streams 1:1.
+        let one_to_one = target(None);
+        let group = target(Some("group"));
+        for (turn, conversation) in [(&one_to_one, None), (&group, Some("group"))] {
+            assert_eq!(
+                delta_route(Some("peer:m"), Some(turn), Some("peer")),
+                DeltaRoute::Snapshot {
+                    peer: "peer".into(),
+                    route: cascade::PeerRoute {
+                        endpoint_id: "peer-endpoint".into(),
+                        conversation: conversation.map(str::to_owned),
+                    },
+                }
+            );
+        }
+        // A live call's turn goes to the call.
+        let mut live = target(None);
+        live.live_only = true;
+        assert_eq!(
+            delta_route(Some("voice_1"), Some(&live), Some("peer")),
+            DeltaRoute::Call("peer".into())
+        );
+        // A reply key this holder does not know: nowhere.
+        assert_eq!(delta_route(Some("gone"), None, Some("peer")), DeltaRoute::Drop);
+        // No reply key at all: only a live call may take it.
+        assert_eq!(delta_route(None, None, Some("peer")), DeltaRoute::Call("peer".into()));
+        assert_eq!(delta_route(None, None, None), DeltaRoute::Drop);
     }
 
     #[test]

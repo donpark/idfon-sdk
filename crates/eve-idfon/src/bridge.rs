@@ -910,6 +910,7 @@ impl Bridge {
             IpcFrame::StreamAppend {
                 request_id,
                 peer_id: string(&body, "peer_id").map(str::to_owned),
+                reply_to: string(&body, "in_reply_to").map(str::to_owned),
                 turn_id: turn_id.to_owned(),
                 step_index,
                 sequence,
