@@ -185,7 +185,11 @@ export default defineChannel<RouteState, Ctx>({
     return { state };
   },
   // Each turn carries its sender as per-delivery state; merge it into the
-  // saved route (a room session collects every member).
+  // saved route (a room session collects every member). Under "queue" a turn
+  // sent while another runs does not overwrite the running turn's
+  // `turnMessageId`: Eve (1.20) applies the state this hook writes when the
+  // queued delivery starts its own turn, not when it is sent (the
+  // `turn.started` it causes), so a running turn's replies keep their ids.
   deliver(payload, ctx) {
     const turn = payload.state;
     if (!turn?.lastPeerId || !turn.members) return;

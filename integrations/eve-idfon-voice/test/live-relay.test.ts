@@ -133,17 +133,22 @@ async function startRelay() {
       IDFON_VOICE_GREETING: "hello",
       IDFON_CALL_RECORDS: records,
       IDFON_RELAY_CALL_IDLE_MS: "600",
+      IDFON_RELAY_ENDED_KEEP_MS: "1500",
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
   const output = { log: "" };
   relay.stderr.on("data", (chunk) => (output.log += chunk));
-  const stop = async () => {
-    relay.kill("SIGTERM");
-    await new Promise((resolve) => relay.once("exit", resolve));
-    bridge.server.closeAllConnections();
-    bridge.server.close();
-  };
+  const exited = new Promise((resolve) => relay.once("exit", resolve));
+  // Idempotent: a test may stop the relay to read the records it writes.
+  let stopped: Promise<void> | null = null;
+  const stop = () =>
+    (stopped ??= (async () => {
+      relay.kill("SIGTERM");
+      await exited;
+      bridge.server.closeAllConnections();
+      bridge.server.close();
+    })());
   return { bridge, records, output, stop };
 }
 
@@ -199,20 +204,24 @@ test("one relay process starts every call clean", async () => {
 
     // Call B's end event is lost: its frames stop and the idle limit ends it.
     current = null;
-    await until("call B's record", () => existsSync(records) && readFileSync(records, "utf8").includes("call-b"), 5000);
-    // A late frame of call B resumes it without a second greeting.
+    await until("call B's idle end", () => /"message":"call ended".*"call_id":"call-b".*"how":"idle"/.test(output.log), 5000);
+    // A late frame of call B resumes it without a second greeting, in the
+    // same record: nothing is written while it can still resume.
     frames(bridge.event, "call-b", 0, 3);
+    await until("call B resumed", () => /"message":"call resumed".*"call_id":"call-b"/.test(output.log));
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(of("call-b", "agent").filter((text) => text === "hello").length, 1);
+    assert.ok(!existsSync(records) || !readFileSync(records, "utf8").includes("call-b"));
 
-    // One record per call, each its own.
-    const ids2 = readFileSync(records, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line).call_id);
-    assert.deepEqual(ids2.slice(0, 2), ["call-a", "call-b"]);
+    // One record per call, each its own; call B's holds its turns from before
+    // the resume, and is written once it can no longer resume.
+    const lines = () =>
+      existsSync(records) ? readFileSync(records, "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
+    await until("call B's record", () => lines().some((record) => record.call_id === "call-b"), 8000);
+    const written = lines();
+    assert.deepEqual(written.map((record) => record.call_id), ["call-a", "call-b"]);
+    assert.ok(written[1].turn_count >= 3, `call B's record: ${JSON.stringify(written[1])}`);
     assert.match(output.log, /"message":"call ended".*"how":"hung up"/);
-    assert.match(output.log, /"message":"call ended".*"how":"idle"/);
   } catch (error) {
     console.error(output.log);
     throw error;
@@ -223,7 +232,7 @@ test("one relay process starts every call clean", async () => {
 });
 
 test("a re-published call goes on; another caller's same call id is theirs", async () => {
-  const { bridge, output, stop } = await startRelay();
+  const { bridge, records, output, stop } = await startRelay();
   // Two callers whose apps picked the same call id.
   const running = new Set<string>(["peer", "other"]);
   const pump = setInterval(() => {
@@ -265,6 +274,14 @@ test("a re-published call goes on; another caller's same call id is theirs", asy
     frames(bridge.event, "", 0, 45, "legacy");
     await until("the legacy caller's reply audio", () => bridge.audio.some((post) => post.peer_id === "legacy"));
     assert.ok(bridge.audio.filter((post) => post.peer_id === "legacy").every((post) => post.call_id === undefined));
+
+    // Stopping the relay writes the waiting records: one per call. The first
+    // caller's call, hung up and resumed, is one record, not two.
+    clearInterval(pump);
+    await stop();
+    const ids = readFileSync(records, "utf8").trim().split("\n").map((line) => JSON.parse(line).call_id);
+    assert.equal(ids.filter((id) => id === "call-x").length, 2, `records: ${ids}`);
+    assert.equal(ids.length, 3, `records: ${ids}`);
   } catch (error) {
     console.error(output.log);
     throw error;

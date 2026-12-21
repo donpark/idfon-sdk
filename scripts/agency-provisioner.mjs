@@ -19,7 +19,7 @@
 //   AGENCY_REGISTRATIONS registered cards, kept across restarts
 //                        (default $IDFON_HOME/agency/registrations.json, 0600)
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import {
   appendFileSync,
   chmodSync,
@@ -83,21 +83,71 @@ export function saveRegistrations(path, registry) {
   renameSync(temp, path);
 }
 
-// A registered run is available while its holder runs (holder.pid in its home).
-export function isServing(entry, idfonHome) {
+// A pid's command line (`ps -o command=`), or "" when it has none.
+function psCommand(pid) {
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+// Whether the run's holder runs: holder.pid names a live process that still
+// runs this home's holder (`* serve --home <home> *`, the check
+// scripts/lib/pidfile.sh makes). A pid file outlives its process, and a
+// reused pid may name anything.
+export function holderRuns(entry, idfonHome, commandOf = psCommand) {
+  const home = entryHome(entry, idfonHome);
   let pid;
   try {
-    pid = Number(readFileSync(`${entryHome(entry, idfonHome)}/holder.pid`, "utf8").trim());
+    pid = Number(readFileSync(`${home}/holder.pid`, "utf8").trim());
   } catch {
     return false;
   }
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
-    return error.code === "EPERM";
+    if (error.code !== "EPERM") return false;
   }
+  return commandOf(pid).includes(` serve --home ${home} `);
+}
+
+// The endpoint id the run's holder serves: the first line of holder.ticket,
+// which the holder writes at start. null while unreadable (a start that has
+// not written it yet).
+export function servedEndpointId(entry, idfonHome) {
+  try {
+    const first = readFileSync(`${entryHome(entry, idfonHome)}/holder.ticket`, "utf8").split("\n")[0];
+    const id = JSON.parse(first)?.id;
+    return typeof id === "string" && id ? id : null;
+  } catch {
+    return null;
+  }
+}
+
+// A registered run is available while its holder runs and serves the
+// endpoint it registered. After a rekey whose re-registration failed, the
+// registration names an endpoint nobody serves: unknown is not fresh.
+export function isServing(entry, idfonHome, registration, commandOf = psCommand) {
+  if (!holderRuns(entry, idfonHome, commandOf)) return false;
+  const served = servedEndpointId(entry, idfonHome);
+  return served !== null && served === registration?.endpoint_addr?.id;
+}
+
+// Drops registrations whose run's home serves another endpoint (it was
+// rekeyed; its next start registers again) and returns their models.
+export function dropStaleRegistrations(registry, roster, idfonHome) {
+  const dropped = [];
+  for (const [model, registration] of registry) {
+    const entry = roster.find((e) => e.model === model);
+    const served = entry ? servedEndpointId(entry, idfonHome) : null;
+    if (served !== null && served !== registration.endpoint_addr?.id) {
+      registry.delete(model);
+      dropped.push(model);
+    }
+  }
+  return dropped;
 }
 
 // The reply leg needs a ticket the *agency* issued for the target (subject =
@@ -141,10 +191,19 @@ function serve() {
   const registrationsPath = expandHome(process.env.AGENCY_REGISTRATIONS ?? `${idfonHome}/agency/registrations.json`);
   /// model -> target-issued registration card (endpoint_addr + agency-subject ticket).
   const registered = loadRegistrations(registrationsPath, roster);
+  // Heals what is saved, at start and at each lookup: a registration for an
+  // endpoint its run no longer serves is dropped (and logged).
+  const heal = (when) => {
+    const dropped = dropStaleRegistrations(registered, roster, idfonHome);
+    if (dropped.length === 0) return;
+    saveRegistrations(registrationsPath, registered);
+    console.error(`[agency-provisioner] ${when}: dropped stale registrations (their run serves another endpoint): ${dropped.join(", ")}`);
+  };
+  heal("start");
 
   const serving = (model) => {
     const entry = roster.find((e) => e.model === model);
-    return Boolean(entry) && isServing(entry, idfonHome);
+    return Boolean(entry) && isServing(entry, idfonHome, registered.get(model));
   };
   const available = (e) => registered.has(e.model) && serving(e.model);
 
@@ -171,6 +230,7 @@ function serve() {
       return send(res, 401, { error: "unauthorized" });
     }
     if (req.method === "GET" && req.url === "/catalog") {
+      heal("catalog");
       return send(res, 200, {
         contacts: roster.map((e) => ({ name: e.name, model: e.model, available: available(e) })),
       });
@@ -190,6 +250,7 @@ function serve() {
     }
     if (req.url === "/target") {
       return readJson(req, res, ({ model: query }) => {
+        heal("target");
         const q = String(query ?? "").trim().toLowerCase();
         const entry = [...registered.values()].find(
           (e) => e.model.toLowerCase() === q || e.name.toLowerCase() === q,
@@ -218,7 +279,7 @@ function serve() {
   });
 }
 
-function selfCheck() {
+async function selfCheck() {
   const idfonHome = mkdtempSync(join(tmpdir(), "dir-prov-"));
   const home = join(idfonHome, "unit");
   mkdirSync(home);
@@ -249,12 +310,35 @@ function selfCheck() {
     throw new Error("registrations did not survive a reload (or kept a model the roster dropped)");
   }
 
-  // Available only while the run's holder is up.
-  if (isServing(entry, idfonHome)) throw new Error("serving without a holder.pid");
+  // Available only while the run's own holder is up and serves the
+  // registered endpoint.
+  const registration = loaded.get("unit/model");
+  if (isServing(entry, idfonHome, registration)) throw new Error("serving without a holder.pid");
+  // A live pid that is not this home's holder (a stale file, a reused pid).
   writeFileSync(join(home, "holder.pid"), `${process.pid}\n`);
-  if (!isServing(entry, idfonHome)) throw new Error("not serving with a live holder.pid");
-  console.log("PASS: reply ticket from the agency key, registrations kept, availability follows the holder");
+  if (isServing(entry, idfonHome, registration)) throw new Error("serving with a stranger's pid");
+  const holder = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)", "serve", "--home", home, "--port", "0"], {
+    stdio: "ignore",
+  });
+  try {
+    writeFileSync(join(home, "holder.pid"), `${holder.pid}\n`);
+    for (let i = 0; i < 100 && !holderRuns(entry, idfonHome); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    if (!holderRuns(entry, idfonHome)) throw new Error("the home's holder is not seen running");
+    if (isServing(entry, idfonHome, registration)) throw new Error("serving before the holder wrote its ticket");
+    writeFileSync(join(home, "holder.ticket"), `${JSON.stringify({ id: "holder-ep", addrs: [] })}\n`);
+    if (!isServing(entry, idfonHome, registration)) throw new Error("not serving with the home's holder up");
+    // Rekeyed, and the re-registration failed: the old card names a dead endpoint.
+    writeFileSync(join(home, "holder.ticket"), `${JSON.stringify({ id: "rekeyed-ep", addrs: [] })}\n`);
+    if (isServing(entry, idfonHome, registration)) throw new Error("serving a registration for another endpoint");
+    const dropped = dropStaleRegistrations(loaded, [entry], idfonHome);
+    if (dropped.join() !== "unit/model" || loaded.size !== 0) throw new Error("stale registration not dropped");
+  } finally {
+    holder.kill();
+  }
+  console.log("PASS: reply ticket from the agency key, registrations kept, availability follows the home's own holder and endpoint");
 }
 
-if (process.argv.includes("--self-check")) selfCheck();
+if (process.argv.includes("--self-check")) await selfCheck();
 else serve();

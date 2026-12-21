@@ -466,6 +466,9 @@ pub struct ReplyTarget {
     /// Correlation id read from the inbound message; echoed onto replies and
     /// status so the whole exchange joins under one trace.
     pub trace: Option<String>,
+    /// The live call a call turn belongs to (the caller's call id): its
+    /// deltas reach that call's TTS only (`deltas::route`).
+    pub call_id: Option<String>,
 }
 
 pub type Targets = Arc<Mutex<HashMap<String, ReplyTarget>>>;
@@ -1100,6 +1103,9 @@ async fn serve(options: ServeOptions) -> Result<()> {
     // feed each agent's idle timeout (stats.rs). Both live in the instance's
     // home.
     let journal: SharedJournal = Arc::new(std::sync::Mutex::new(journal::Journal::open(&home)?));
+    // Opened now, not at the first call, so its sweep heals what earlier runs
+    // left at start (records.rs).
+    let _ = records::store();
     let stats: SharedStats = Arc::new(std::sync::Mutex::new(stats::Stats::new(home.join("stats.jsonl"))));
     let targets: Targets = Arc::new(Mutex::new(
         locked(&journal)
@@ -1132,6 +1138,27 @@ async fn serve(options: ServeOptions) -> Result<()> {
                         return;
                     }
                 }
+            }
+        })
+    };
+    // A journaled reply target ends MAX_TARGET_AGE after its turn (journal.rs).
+    // (A live call's are dropped when the map is full, in handle_message.)
+    let target_sweep = {
+        let journal = Arc::clone(&journal);
+        let targets = Arc::clone(&targets);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let expired = locked(&journal).expire_targets(now_ms());
+                if expired.is_empty() {
+                    continue;
+                }
+                let mut targets = targets.lock().await;
+                for key in &expired {
+                    targets.remove(key);
+                }
+                tracing::info!(target: "idfon.holder", expired = expired.len(), "aged reply targets dropped");
             }
         })
     };
@@ -1320,9 +1347,11 @@ async fn serve(options: ServeOptions) -> Result<()> {
                 let accepted = !text.is_empty();
                 if accepted {
                     let routed = match delta_route_for(&targets, reply_to.as_deref(), peer_id.as_deref()).await {
-                        DeltaRoute::Call(peer) => {
-                            deltas::route(&peer, (turn_id.clone(), step_index, sequence, text.clone()))
-                        }
+                        DeltaRoute::Call { peer, call_id } => deltas::route(
+                            &peer,
+                            call_id.as_deref(),
+                            (turn_id.clone(), step_index, sequence, text.clone()),
+                        ),
                         // Client cascade: the calling app owns the mouth —
                         // forward the delta as a throttled IDFON-CALL/1
                         // transcript snapshot (the unit stream) so it can
@@ -1520,6 +1549,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
     }
 
     resend.abort();
+    target_sweep.abort();
     transport_task.abort();
     let _ = transport_task.await;
     live_cleanup.abort();
@@ -2007,13 +2037,13 @@ async fn handle_reply_inner(
     else {
         return Err(anyhow!("expected reply.out frame"));
     };
-    let target_key = in_reply_to.split_once('|').map_or(in_reply_to.as_str(), |(key, _)| key);
-    let target = targets
-        .lock()
-        .await
-        .get(target_key)
-        .cloned()
-        .ok_or_else(|| anyhow!("unknown in_reply_to {}", in_reply_to))?;
+    let Some(target) = reply_target(targets, &in_reply_to).await else {
+        tracing::warn!(target: "idfon.holder", in_reply_to = %in_reply_to, "reply dropped: its target expired or is unknown");
+        return out_tx
+            .send(unknown_target_ack(in_reply_to))
+            .await
+            .map_err(|_| anyhow!("turn backend disconnected"));
+    };
     // A live-call delegation also wants the spoken text (envelopes stripped)
     // fed back to the live session; capture it before `text` moves.
     let commentary = target.live_commentary.clone();
@@ -2089,6 +2119,24 @@ async fn handle_reply_inner(
         }
     }
     Ok(())
+}
+
+/// The reply target `in_reply_to` names (its part before the first `|`).
+async fn reply_target(targets: &Targets, in_reply_to: &str) -> Option<ReplyTarget> {
+    let key = in_reply_to.split_once('|').map_or(in_reply_to, |(key, _)| key);
+    targets.lock().await.get(key).cloned()
+}
+
+/// The ack for a reply whose target is gone: aged out (a room member who has
+/// not written for `journal::MAX_TARGET_AGE`) or evicted. That reply is
+/// answered alone; an error frame would fail every bridge request in flight,
+/// and Eve would retry it.
+fn unknown_target_ack(in_reply_to: String) -> IpcFrame {
+    IpcFrame::ReplyAck {
+        in_reply_to,
+        message_id: String::new(),
+        status: "unknown_target".into(),
+    }
 }
 
 // The spoken text of a reply: one reader shared with the voice agent.
@@ -2844,8 +2892,10 @@ fn prune_ended_call_targets(targets: &mut HashMap<String, ReplyTarget>) -> usize
 /// Where an agent-output delta goes.
 #[derive(Debug, PartialEq)]
 enum DeltaRoute {
-    /// A live call's turn: the caller's call TTS, when a call runs.
-    Call(String),
+    /// A live call's turn: that call's TTS, while it is the caller's current
+    /// call. No call id: whichever call the peer has (an extension that
+    /// sends no reply key).
+    Call { peer: String, call_id: Option<String> },
     /// A text turn: a transcript snapshot to the turn's own reply target.
     Snapshot { peer: String, route: cascade::PeerRoute },
     /// Nowhere: the reply key names no target this holder knows (unknown
@@ -2871,7 +2921,15 @@ async fn delta_route_for(targets: &Targets, reply_to: Option<&str>, peer_id: Opt
 fn delta_route(reply_to: Option<&str>, target: Option<&ReplyTarget>, peer_id: Option<&str>) -> DeltaRoute {
     match (reply_to, target) {
         (Some(_), Some(target)) if target.live_commentary.is_some() || target.live_only => {
-            DeltaRoute::Call(target.peer_id.clone())
+            // A call turn names its call; one that does not is unknown, not
+            // the peer's current call.
+            target
+                .call_id
+                .as_ref()
+                .map_or(DeltaRoute::Drop, |call_id| DeltaRoute::Call {
+                    peer: target.peer_id.clone(),
+                    call_id: Some(call_id.clone()),
+                })
         }
         (Some(_), Some(target)) => DeltaRoute::Snapshot {
             peer: target.peer_id.clone(),
@@ -2881,7 +2939,10 @@ fn delta_route(reply_to: Option<&str>, target: Option<&ReplyTarget>, peer_id: Op
             },
         },
         (Some(_), None) => DeltaRoute::Drop,
-        (None, _) => peer_id.map_or(DeltaRoute::Drop, |peer| DeltaRoute::Call(peer.to_owned())),
+        (None, _) => peer_id.map_or(DeltaRoute::Drop, |peer| DeltaRoute::Call {
+            peer: peer.to_owned(),
+            call_id: None,
+        }),
     }
 }
 
@@ -2929,6 +2990,7 @@ mod tests {
             live_commentary: commentary.map(|tx| ("turn".to_string(), tx)),
             live_only: true,
             trace: None,
+            call_id: Some("call".into()),
         };
         let (live_tx, _live_rx) = mpsc::unbounded_channel();
         let (ended_tx, ended_rx) = mpsc::unbounded_channel();
@@ -2945,6 +3007,35 @@ mod tests {
         assert_eq!(kept, ["live", "text"]);
     }
 
+    #[tokio::test]
+    async fn a_reply_to_an_aged_out_target_is_answered_alone_not_failed() {
+        let kept = ReplyTarget {
+            peer_id: "peer".into(),
+            endpoint_id: "peer-endpoint".into(),
+            conversation: None,
+            a2a_depth: None,
+            live_commentary: None,
+            live_only: false,
+            trace: None,
+            call_id: None,
+        };
+        let targets: Targets = Arc::new(Mutex::new(HashMap::from([("peer:m1".to_string(), kept)])));
+        let found = reply_target(&targets, "peer:m1|turn|peer")
+            .await
+            .expect("a known target");
+        assert_eq!(found.endpoint_id, "peer-endpoint");
+        assert!(reply_target(&targets, "peer:gone|turn|peer").await.is_none());
+        match unknown_target_ack("peer:gone|turn|peer".into()) {
+            IpcFrame::ReplyAck {
+                in_reply_to, status, ..
+            } => assert_eq!(
+                (in_reply_to.as_str(), status.as_str()),
+                ("peer:gone|turn|peer", "unknown_target")
+            ),
+            other => panic!("expected a reply ack, got {other:?}"),
+        }
+    }
+
     #[test]
     fn a_delta_streams_to_its_own_turn_never_the_peers_latest_route() {
         let target = |conversation: Option<&str>| ReplyTarget {
@@ -2955,6 +3046,7 @@ mod tests {
             live_commentary: None,
             live_only: false,
             trace: None,
+            call_id: None,
         };
         // The peer wrote 1:1, then in a group: the 1:1 reply streams 1:1.
         let one_to_one = target(None);
@@ -2971,17 +3063,32 @@ mod tests {
                 }
             );
         }
-        // A live call's turn goes to the call.
+        // A live call's turn goes to its own call; one without a call id
+        // goes nowhere.
         let mut live = target(None);
         live.live_only = true;
         assert_eq!(
             delta_route(Some("voice_1"), Some(&live), Some("peer")),
-            DeltaRoute::Call("peer".into())
+            DeltaRoute::Drop
+        );
+        live.call_id = Some("call-1".into());
+        assert_eq!(
+            delta_route(Some("voice_1"), Some(&live), Some("peer")),
+            DeltaRoute::Call {
+                peer: "peer".into(),
+                call_id: Some("call-1".into())
+            }
         );
         // A reply key this holder does not know: nowhere.
         assert_eq!(delta_route(Some("gone"), None, Some("peer")), DeltaRoute::Drop);
         // No reply key at all: only a live call may take it.
-        assert_eq!(delta_route(None, None, Some("peer")), DeltaRoute::Call("peer".into()));
+        assert_eq!(
+            delta_route(None, None, Some("peer")),
+            DeltaRoute::Call {
+                peer: "peer".into(),
+                call_id: None
+            }
+        );
         assert_eq!(delta_route(None, None, None), DeltaRoute::Drop);
     }
 
@@ -2995,6 +3102,7 @@ mod tests {
             live_commentary: None,
             live_only,
             trace: None,
+            call_id: live_only.then(|| "call-v".to_string()),
         };
         // Keyed as handle_message keys them: `<peer>:<message id>`.
         let targets: Targets = Arc::new(Mutex::new(HashMap::from([
@@ -3020,7 +3128,10 @@ mod tests {
         );
         assert_eq!(
             delta_route_for(&targets, Some("peer:voice"), Some("peer")).await,
-            DeltaRoute::Call("peer".into())
+            DeltaRoute::Call {
+                peer: "peer".into(),
+                call_id: Some("call-v".into())
+            }
         );
         assert_eq!(
             delta_route_for(&targets, Some("peer:m9"), Some("peer")).await,
