@@ -63,7 +63,7 @@ if (!opusPath) {
   execFileSync("ffmpeg", ["-y", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", pcmRaw, "-c:a", "libopus", "-f", "ogg", opusOgg], { stdio: "pipe" });
   opusBytes = readFileSync(opusOgg);
 } else {
-  opusBytes = readFileSync(opusBytes);
+  opusBytes = readFileSync(opusPath);
 }
 
 try {
