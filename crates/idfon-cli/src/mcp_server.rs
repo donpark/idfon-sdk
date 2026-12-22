@@ -8,7 +8,8 @@
 //! denied call comes back as a tool error with the daemon's message and hint.
 //! Calls get no stdin, so a command that reads it fails ("no data on stdin;
 //! pass FILE") rather than sending nothing. The daemon trusts every local
-//! caller, so the commands that reconfigure it are not tools (see [`EXCLUDED`]).
+//! caller, so the commands that reconfigure it are not tools (see [`EXCLUDED`]),
+//! and the files a call names are checked first ([`crate::mcp_files`]).
 //!
 //! Speaks MCP `2026-07-28` (`server/discover`, `_meta` on every request) and
 //! the older `initialize` handshake, for clients that still use it.
@@ -21,6 +22,8 @@ use std::{
 
 use clap::{ArgAction, CommandFactory};
 use serde_json::{json, Map, Value};
+
+use crate::mcp_files::{Files, People};
 
 const MCP_PROTOCOL: &str = "2026-07-28";
 /// `initialize` versions answered as asked; anything else gets the first.
@@ -58,6 +61,9 @@ const EXCLUDED: &[&[&str]] = &[
 const REFUSED_CAPABILITIES: &[&str] = &["mcp.transport"];
 /// Flags that would block forever under a tool call.
 const EXCLUDED_ARGS: &[&str] = &["follow"];
+/// (tool, argument) pairs no call may choose: `publish` sends the stored
+/// upload token to its `url`.
+const EXCLUDED_TOOL_ARGS: &[(&str, &str)] = &[("publish", "url"), ("publish", "token")];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
@@ -119,10 +125,17 @@ fn collect(command: &clap::Command, path: &mut Vec<String>, out: &mut Vec<Tool>)
 }
 
 fn tool(command: &clap::Command, path: &[String]) -> Tool {
+    let tool_name = path.join("_").replace('-', "_");
     let mut params: Vec<Param> = Vec::new();
     for arg in command.get_arguments() {
         let id = arg.get_id().as_str();
-        if arg.is_hide_set() || arg.is_global_set() || id == "help" || id == "version" || EXCLUDED_ARGS.contains(&id) {
+        if arg.is_hide_set()
+            || arg.is_global_set()
+            || id == "help"
+            || id == "version"
+            || EXCLUDED_ARGS.contains(&id)
+            || EXCLUDED_TOOL_ARGS.contains(&(tool_name.as_str(), id))
+        {
             continue;
         }
         let kind = match arg.get_action() {
@@ -167,7 +180,7 @@ fn tool(command: &clap::Command, path: &[String]) -> Tool {
         });
     }
     Tool {
-        name: path.join("_").replace('-', "_"),
+        name: tool_name,
         path: path.to_vec(),
         about: command.get_about().map(|about| about.to_string()).unwrap_or_default(),
         params,
@@ -309,21 +322,24 @@ fn scalar(value: &Value) -> Result<String, String> {
 }
 
 /// The server's instructions: how tools map to commands, then the skill.
-fn instructions() -> String {
+fn instructions(files: &str) -> String {
     format!(
         "Each tool is an idfon CLI command: `idfon peer add carol.vcf` is the tool `peer_add` with \
          `{{\"input\": \"carol.vcf\"}}`; flags are arguments of the same name. The guide below uses \
          CLI syntax. `rpc`, `config set`/`unset`, `provider` and `gateway` are not tools, and no \
          tool grants `mcp.transport`: they reconfigure the daemon, so ask the user to run them in \
-         a terminal.\n\n{}",
+         a terminal.\n\n{files}\n\n{}",
         crate::SKILL
     )
 }
 
 /// Runs the server until stdin closes. `globals` are the server's own
-/// `--profile`/`--socket`/`--identity` flags, passed to every call.
-pub fn serve(globals: Vec<String>) -> io::Result<()> {
+/// `--profile`/`--socket`/`--identity` flags, passed to every call; `files`
+/// limits what the calls do with local files.
+pub fn serve<P: People + 'static>(globals: Vec<String>, files: Files<P>) -> io::Result<()> {
     let tools = Arc::new(tools());
+    let about_files = files.describe();
+    let files = Arc::new(files);
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let globals = Arc::new(globals);
     let mut legacy = false;
@@ -360,7 +376,7 @@ pub fn serve(globals: Vec<String>) -> io::Result<()> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": server_info(),
-                    "instructions": instructions(),
+                    "instructions": instructions(&about_files),
                 }}),
             );
             continue;
@@ -378,7 +394,7 @@ pub fn serve(globals: Vec<String>) -> io::Result<()> {
                     "resultType": "complete",
                     "supportedVersions": [MCP_PROTOCOL],
                     "capabilities": {"tools": {}},
-                    "instructions": instructions(),
+                    "instructions": instructions(&about_files),
                     "_meta": server_meta(),
                 }}),
             ),
@@ -395,8 +411,9 @@ pub fn serve(globals: Vec<String>) -> io::Result<()> {
                 // Each call on its own thread: `card wait` may block for
                 // minutes while other calls go on.
                 let (tools, stdout, globals) = (Arc::clone(&tools), Arc::clone(&stdout), Arc::clone(&globals));
+                let files = Arc::clone(&files);
                 std::thread::spawn(move || {
-                    let response = call(&tools, &globals, &id, &request["params"]);
+                    let response = call(&tools, &globals, &files, &id, &request["params"]);
                     write(&stdout, &response);
                 });
             }
@@ -409,21 +426,38 @@ pub fn serve(globals: Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
-fn call(tools: &[Tool], globals: &[String], id: &Value, params: &Value) -> Value {
+fn call<P: People>(tools: &[Tool], globals: &[String], files: &Files<P>, id: &Value, params: &Value) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
         return json!({"jsonrpc": "2.0", "id": id, "error": {"code": ERR_INVALID_PARAMS, "message": format!("Unknown tool: {name}")}});
     };
-    let (text, is_error) = match tool.argv(&params["arguments"]) {
-        Err(message) => (message, true),
-        Ok(argv) => run(globals, &argv),
-    };
+    let (text, is_error) =
+        execute(tool, files, &params["arguments"], |argv| run(globals, argv)).unwrap_or_else(|message| (message, true));
     json!({"jsonrpc": "2.0", "id": id, "result": {
         "resultType": "complete",
         "content": [{"type": "text", "text": text}],
         "isError": is_error,
         "_meta": server_meta(),
     }})
+}
+
+/// Checks a call, then runs it with the paths (and the contact) the check
+/// settled on. A malformed call fails before anyone is asked to approve it.
+fn execute<P: People>(
+    tool: &Tool,
+    files: &Files<P>,
+    arguments: &Value,
+    run: impl FnOnce(&[String]) -> (String, bool),
+) -> Result<(String, bool), String> {
+    tool.argv(arguments)?;
+    let mut arguments = arguments.as_object().cloned().unwrap_or_default();
+    let saves = files.check(&tool.name, &mut arguments)?;
+    let (text, failed) = match tool.argv(&Value::Object(arguments)) {
+        Ok(argv) => run(&argv),
+        Err(message) => (message, true),
+    };
+    saves.settle(failed);
+    Ok((text, failed))
 }
 
 /// Runs `idfon GLOBALS ARGV` with no stdin; returns stdout plus stderr (hints
@@ -515,6 +549,7 @@ fn validate_meta(request: &Value, id: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp_files::FILE_ARGS;
 
     fn find(name: &str) -> Tool {
         tools()
@@ -581,6 +616,64 @@ mod tests {
         assert!(ticket
             .argv(&json!({"peer": "bob", "capability": "message.receive"}))
             .is_ok());
+    }
+
+    /// A new file argument must get a rule in `mcp_files::FILE_ARGS`: without
+    /// one, a tricked model could send or overwrite any file through it.
+    #[test]
+    fn every_file_argument_has_a_rule() {
+        // Named like files, but not local ones.
+        const NOT_FILES: &[(&str, &str)] = &[
+            ("recv", "from"),
+            ("recv", "since"),
+            ("put", "mime"),
+            ("access_ticket", "path_scope"),
+            ("ask", "question"),
+            ("contact_export", "peer"),
+            ("fetch", "url"),
+            ("web_open", "target"),
+        ];
+        let looks_like_a_file = |param: &Param| {
+            let words = format!("{} {}", param.name, param.help).to_lowercase();
+            // One of a fixed few values is never a path.
+            param.choices.is_empty()
+                && (["out", "input"].contains(&param.name.as_str())
+                    || ["file", "path", "folder", "director", "save", "write", "photo", "vcf"]
+                        .iter()
+                        .any(|word| words.contains(word)))
+        };
+        let mut seen = Vec::new();
+        for tool in tools() {
+            for param in tool.params.iter().filter(|param| param.kind != Kind::Flag) {
+                let pair = (tool.name.as_str(), param.name.as_str());
+                let has_rule = FILE_ARGS.iter().any(|(tool, arg, _)| (*tool, *arg) == pair);
+                assert!(
+                    has_rule || NOT_FILES.contains(&pair) || !looks_like_a_file(param),
+                    "{} {}: give it a rule in mcp_files::FILE_ARGS, or list it here",
+                    tool.name,
+                    param.name
+                );
+                if has_rule {
+                    seen.push((tool.name.clone(), param.name.clone()));
+                }
+            }
+        }
+        // A renamed command or flag would leave its rule behind.
+        for (tool, arg, _) in FILE_ARGS {
+            assert!(
+                seen.contains(&(tool.to_string(), arg.to_string())),
+                "{tool} {arg} is no tool argument"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_cannot_choose_the_server_or_token() {
+        let publish = find("publish");
+        for name in ["url", "token"] {
+            assert!(publish.schema()["properties"].get(name).is_none(), "{name}");
+            assert!(publish.argv(&json!({"file": "a", name: "x"})).is_err(), "{name}");
+        }
     }
 
     #[test]

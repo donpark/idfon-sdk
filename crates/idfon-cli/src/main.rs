@@ -31,6 +31,7 @@ use std::{
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 mod card;
+mod mcp_files;
 mod mcp_server;
 mod ux;
 use idfon_client::{Client, ClientError};
@@ -1974,7 +1975,11 @@ fn run(cli: Cli) -> io::Result<()> {
             if let Some(identity) = identity {
                 globals.extend(["--identity".to_owned(), identity.to_owned()]);
             }
-            mcp_server::serve(globals)
+            let files = mcp_files::Files::from_settings(mcp_files::Daemon {
+                socket: socket.to_owned(),
+                identity: identity.map(str::to_owned),
+            });
+            mcp_server::serve(globals, files)
         }
         Command::Skill => {
             if json {
@@ -2036,6 +2041,16 @@ fn run(cli: Cli) -> io::Result<()> {
             Ok(())
         }
         Command::Config(ConfigCmd::Set { key, value }) => {
+            // The approver is kept by id: a name can be given to another
+            // contact later, by `idfon mcp server`'s tools among others.
+            let is_approver = idfon_config::find(&key).is_some_and(|setting| setting.env == "IDFON_ASK_PEER");
+            let value = if is_approver && !mcp_files::is_id(&value) {
+                let peer = ux::resolve_peer(socket, identity, &value)?;
+                eprintln!("{} is {}", peer.name, peer.id);
+                peer.id
+            } else {
+                value
+            };
             let path = idfon_config::set(&key, &value).map_err(io::Error::other)?;
             let setting = idfon_config::find(&key).expect("set validated the key");
             note_config_overrides(setting);
@@ -3486,19 +3501,38 @@ fn cmd_card_send(socket: &str, args: &CardSendArgs, json: bool, identity: Option
     print_answer(socket, identity, Some(&target), Some(&id), baseline, args.timeout, json)
 }
 
-/// Waits for an `IDFON-UI-ACTION/1` from `target` (anyone if `None`) to
-/// `card_id` (any card if `None`); returns the sender id and the answer.
+/// Whose answer to a card counts.
+enum Answerer<'a> {
+    Anyone,
+    /// The contact: its id, or any endpoint it is known by.
+    Peer(&'a idfon_protocol::Peer),
+    /// The holder of this id's key: a message's `peer_id` is its signer.
+    Id(&'a str),
+}
+
+impl Answerer<'_> {
+    fn is(&self, sender: &str) -> bool {
+        match self {
+            Self::Anyone => true,
+            Self::Peer(peer) => ux::peer_matches(peer, sender),
+            Self::Id(id) => *id == sender,
+        }
+    }
+}
+
+/// Waits for an `IDFON-UI-ACTION/1` from `from` to `card_id` (any card if
+/// `None`); returns the sender id and the answer.
 fn wait_answer(
     socket: &str,
     identity: Option<&str>,
-    target: Option<&idfon_protocol::Peer>,
+    from: Answerer,
     card_id: Option<&str>,
     baseline: Option<String>,
     timeout: Duration,
 ) -> io::Result<Option<(String, card::Answer)>> {
     let event = ux::wait_message(socket, identity, baseline, timeout, |event| {
         let data = &event["data"];
-        let from_target = target.is_none_or(|peer| ux::peer_matches(peer, data["peer_id"].as_str().unwrap_or("")));
+        let from_target = from.is(data["peer_id"].as_str().unwrap_or(""));
         let answer = card::parse_answer(data["text"].as_str().unwrap_or(""));
         from_target && answer.is_some_and(|answer| card_id.is_none_or(|id| answer.card == id))
     })?;
@@ -3520,7 +3554,8 @@ fn print_answer(
     timeout: Duration,
     json: bool,
 ) -> io::Result<()> {
-    let Some((peer, answer)) = wait_answer(socket, identity, target, card_id, baseline, timeout)? else {
+    let from = target.map_or(Answerer::Anyone, Answerer::Peer);
+    let Some((peer, answer)) = wait_answer(socket, identity, from, card_id, baseline, timeout)? else {
         let keep_waiting = match (target, card_id) {
             (Some(peer), Some(card)) => format!("; keep waiting with `idfon card wait {} --card {card}`", peer.name),
             _ => String::new(),
@@ -3543,6 +3578,27 @@ fn print_answer(
     Ok(())
 }
 
+/// A yes/no question for one contact.
+struct Ask<'a> {
+    question: &'a str,
+    detail: Option<&'a str>,
+    allow: &'a str,
+    deny: &'a str,
+    timeout: Duration,
+    /// Count only an answer signed by the contact's own id, not by any
+    /// endpoint it is known by.
+    exact: bool,
+    /// Print no progress.
+    quiet: bool,
+}
+
+/// How an [`Ask`] ended; `rang`: their phone was asleep and was rung.
+enum AskAnswer {
+    Allowed { card: String, rang: bool },
+    Denied,
+    None { rang: bool },
+}
+
 /// `idfon ask`: a yes/no card to the decider, then their answer. Allowed is
 /// exit 0; denied, no answer (the card is then marked expired, so a late tap
 /// does nothing) or any error is non-zero. Only the decider's own answer to
@@ -3559,6 +3615,67 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
             )
         })?;
     let target = ux::resolve_peer(socket, identity, &decider)?;
+    let ask = Ask {
+        question: &args.question,
+        detail: args.detail.as_deref(),
+        allow: &args.allow,
+        deny: &args.deny,
+        timeout: args.timeout,
+        exact: false,
+        quiet: json,
+    };
+    // Only Allow succeeds. With --json a deny is a `capability_denied` failure
+    // and no answer a `timeout` one; the message says whether it rang.
+    match ask_peer(socket, identity, &target, &ask)? {
+        AskAnswer::Allowed { card, rang } => {
+            if json {
+                return print_result(json!({"allowed": true, "peer": target.name, "card": card, "rang": rang}));
+            }
+            println!("allowed by {}", target.name);
+            Ok(())
+        }
+        answer => Err(not_allowed(&answer, &target.name, args.timeout)),
+    }
+}
+
+/// The approval an `idfon mcp server` tool call waits for (`mcp_files`).
+/// Prints nothing: stdout is the MCP channel. Ok only for an Allow.
+fn ask_for_tool(
+    socket: &str,
+    identity: Option<&str>,
+    target: &idfon_protocol::Peer,
+    question: &str,
+    detail: &str,
+    timeout: Duration,
+) -> io::Result<()> {
+    let ask = Ask {
+        question,
+        detail: Some(detail),
+        allow: "Allow",
+        deny: "Deny",
+        timeout,
+        exact: true,
+        quiet: true,
+    };
+    match ask_peer(socket, identity, target, &ask)? {
+        AskAnswer::Allowed { .. } => Ok(()),
+        answer => Err(not_allowed(&answer, &target.name, timeout)),
+    }
+}
+
+fn not_allowed(answer: &AskAnswer, name: &str, timeout: Duration) -> io::Error {
+    let rang = match answer {
+        AskAnswer::None { rang } => *rang,
+        _ => return io::Error::new(io::ErrorKind::PermissionDenied, format!("denied by {name}")),
+    };
+    let rang_note = if rang { " (their phone was asleep; it rang)" } else { "" };
+    timed_out(format!(
+        "no answer from {name} within {}{rang_note}; treat it as no",
+        ux::human_duration(timeout)
+    ))
+}
+
+fn ask_peer(socket: &str, identity: Option<&str>, target: &idfon_protocol::Peer, ask: &Ask) -> io::Result<AskAnswer> {
     let id = format!(
         "ask-{}",
         std::time::SystemTime::now()
@@ -3571,11 +3688,11 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
     let mut body = json!({
         "kind": "ask",
         "id": id,
-        "title": args.question,
+        "title": ask.question,
         "glyph": "checkmark.shield",
-        "actions": [{"id": "allow", "title": args.allow}, {"id": "deny", "title": args.deny}],
+        "actions": [{"id": "allow", "title": ask.allow}, {"id": "deny", "title": ask.deny}],
     });
-    if let Some(detail) = &args.detail {
+    if let Some(detail) = ask.detail {
         body["subtitle"] = json!(detail);
     }
     let send = |body: &Value, attempt: &str| {
@@ -3603,16 +3720,20 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
         return Err(request_error(&response));
     }
     let operation_id = result_str(&response, "operation_id");
-    let rang = ring_if_waiting(socket, identity, &target, &operation_id, json);
-    if !json {
+    let rang = ring_if_waiting(socket, identity, target, &operation_id, ask.quiet);
+    if !ask.quiet {
         eprintln!(
             "asked {}; waiting up to {}...",
             target.name,
-            ux::human_duration(args.timeout)
+            ux::human_duration(ask.timeout)
         );
     }
-    let answer = wait_answer(socket, identity, Some(&target), Some(&id), baseline, args.timeout)?;
-    let allowed = answer.as_ref().is_some_and(|(_, answer)| answer.action == "allow");
+    let from = if ask.exact {
+        Answerer::Id(&target.id)
+    } else {
+        Answerer::Peer(target)
+    };
+    let answer = wait_answer(socket, identity, from, Some(&id), baseline, ask.timeout)?;
     if answer.is_none() {
         // A card their phone never got is called off, so it can't turn up
         // later asking for an answer nobody waits for; one it got is marked
@@ -3640,34 +3761,15 @@ fn cmd_ask(socket: &str, args: &AskArgs, json: bool, identity: Option<&str>) -> 
         if !called_off {
             let mut expired = body.clone();
             expired.as_object_mut().expect("card is an object").remove("actions");
-            expired["subtitle"] = json!(format!(
-                "Expired: no answer within {}",
-                ux::human_duration(args.timeout)
-            ));
+            expired["subtitle"] = json!(format!("Expired: no answer within {}", ux::human_duration(ask.timeout)));
             let _ = send(&expired, "expired");
         }
     }
-    // Only Allow succeeds. With --json a deny is a `capability_denied` failure
-    // and no answer a `timeout` one; the message says whether it rang.
-    let rang_note = if rang { " (their phone was asleep; it rang)" } else { "" };
-    match answer {
-        Some(_) if allowed => {
-            if json {
-                return print_result(json!({"allowed": true, "peer": target.name, "card": id, "rang": rang}));
-            }
-            println!("allowed by {}", target.name);
-            Ok(())
-        }
-        Some(_) => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("denied by {}", target.name),
-        )),
-        None => Err(timed_out(format!(
-            "no answer from {} within {}{rang_note}; treat it as no",
-            target.name,
-            ux::human_duration(args.timeout)
-        ))),
-    }
+    Ok(match answer {
+        Some((_, answer)) if answer.action == "allow" => AskAnswer::Allowed { card: id, rang },
+        Some(_) => AskAnswer::Denied,
+        None => AskAnswer::None { rang },
+    })
 }
 
 /// Gives a send a few seconds to be delivered; if it is still waiting (their
@@ -4245,6 +4347,20 @@ mod tests {
             .map(|add| add.render_help().to_string())
             .unwrap();
         assert!(help.contains("https://idfon.net/c/"), "{help}");
+    }
+
+    /// A tool's approval counts only the approver's own key, not whatever
+    /// else its contact record lists.
+    #[test]
+    fn an_exact_answer_is_the_contacts_own() {
+        let peer: idfon_protocol::Peer = serde_json::from_value(json!({
+            "id": "aa", "identity": "default", "name": "phone", "endpoint_id": "bb", "aliases": [], "created_at": "0", "updated_at": "0"
+        }))
+        .unwrap();
+        assert!(Answerer::Peer(&peer).is("aa") && Answerer::Peer(&peer).is("bb"));
+        assert!(Answerer::Id(&peer.id).is("aa"));
+        assert!(!Answerer::Id(&peer.id).is("bb"));
+        assert!(Answerer::Anyone.is("cc") && !Answerer::Peer(&peer).is("cc"));
     }
 
     #[test]

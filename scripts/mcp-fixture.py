@@ -12,8 +12,9 @@ Modes:
                     local socket) and speak MCP over its stdio, asserting the
                     wire checks
 
-  drive-server IDFON DAEMON_SOCKET FILE  drive `idfon mcp server` as an MCP
-                    client
+  drive-server IDFON DAEMON_SOCKET PHONE_SOCKET FILES_DIR OUTSIDE_FILE
+                    drive `idfon mcp server` as an MCP client, the daemon at
+                    PHONE_SOCKET answering its approvals
 
 idfon-core's `scripts/mcp-fixture.py` keeps the `server`/`drive` pair for its
 bridge-only test (`scripts/mcp-e2e.sh`).
@@ -24,11 +25,13 @@ The server is a fixture, not a full spec implementation, but it follows the
 tests exercise a conformant counterpart rather than a home-grown shape.
 """
 
+import base64
 import json
 import os
 import select
 import subprocess
 import sys
+import threading
 import time
 
 PROTOCOL = "2026-07-28"
@@ -327,7 +330,76 @@ def run_drive(connect_args):
             proc.wait()
 
 
-def run_server_drive(binary, socket, blob_file):
+def answer_next_ask(binary, phone_socket, asker, action, seen):
+    """Play the user's phone: answer the next ask card it gets, once."""
+
+    def cli(*args):
+        out = subprocess.run([binary, "--socket", phone_socket, *args], capture_output=True, text=True, timeout=30)
+        assert out.returncode == 0, out
+        return out.stdout
+
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        for message in json.loads(cli("inbox", "--json"))["result"]["messages"]:
+            text = message["data"]["text"]
+            if not text.startswith("IDFON-UI/1\npayload="):
+                continue
+            card = json.loads(base64.b64decode(text.split("payload=", 1)[1]))
+            if card["kind"] == "ask" and card["id"] not in seen:
+                seen[card["id"]] = card
+                cli("send", asker, "--text", f"IDFON-UI-ACTION/1\ncard={card['id']}\naction={action}")
+                return
+        time.sleep(0.1)
+
+
+def check_files(call, binary, phone_socket, files_dir, outside):
+    """The file limits (crates/idfon-cli/src/mcp_files.rs). `ask.peer` is the
+    daemon at `phone_socket`, which knows this one as `mac`."""
+    seen = {}
+
+    def with_answer(action, name, arguments):
+        phone = threading.Thread(target=answer_next_ask, args=(binary, phone_socket, "mac", action, seen))
+        phone.start()
+        result = call(name, arguments)
+        phone.join()
+        return result
+
+    # In the folder: no question.
+    is_error, text = call("send", {"peer": "bob", "file": "blob.txt"})
+    assert not is_error, text
+    # Anywhere else: only after an Allow, and the phone sees the real path.
+    is_error, text = with_answer("deny", "send", {"peer": "bob", "file": outside})
+    assert is_error and "denied by" in text, text
+    is_error, text = with_answer("allow", "send", {"peer": "bob", "file": outside})
+    assert not is_error, text
+    assert len(seen) == 2 and all(outside in card["subtitle"] for card in seen.values()), seen
+    # Another contact given the phone's name can't answer for it.
+    for name, arguments in (
+        ("peer_update", {"ref": "phone", "name": "old-phone"}),
+        ("peer_update", {"ref": "bob", "name": "phone"}),
+    ):
+        is_error, text = call(name, arguments)
+        assert not is_error, text
+    is_error, text = with_answer("deny", "put", {"file": outside})
+    assert is_error and "denied by old-phone" in text, text
+    call("peer_update", {"ref": "phone", "name": "bob"})
+
+    # Saves: in the folder, on a new name.
+    is_error, ticket = call("put", {"file": "blob.txt"})
+    assert not is_error, ticket
+    is_error, text = call("get", {"ticket": ticket, "out": "copy.txt"})
+    assert not is_error, text
+    with open(os.path.join(files_dir, "copy.txt")) as copy:
+        assert copy.read() == "hello blob\n"
+    is_error, text = call("get", {"ticket": ticket, "out": "copy.txt"})
+    assert is_error and "already exists" in text, text
+    before = open(outside).read()
+    is_error, text = call("get", {"ticket": ticket, "out": outside})
+    assert is_error and "saved only in" in text, text
+    assert open(outside).read() == before, "a refused save left the file alone"
+
+
+def run_server_drive(binary, socket, phone_socket, files_dir, outside):
     """Drive `idfon mcp server` (every CLI command a tool) as an MCP client."""
     command = [binary, "--socket", socket, "mcp", "server"]
     proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
@@ -384,8 +456,10 @@ def run_server_drive(binary, socket, blob_file):
         is_error, text = call("peer_list", {})
         assert not is_error and "bob" in text, text
 
-        is_error, text = call("put", {"file": blob_file})
+        assert files_dir in discover["result"]["instructions"], "the instructions name the files folder"
+        is_error, text = call("put", {"file": "blob.txt"})
         assert not is_error and text.startswith("blob"), text
+        check_files(call, binary, phone_socket, files_dir, outside)
 
         is_error, text = call("send", {"peer": "bob", "bogus": True})
         assert is_error and "unknown argument" in text, text
@@ -448,11 +522,11 @@ def main():
         run_server()
     elif len(sys.argv) == 4 and sys.argv[1] == "drive-uds":
         run_drive([sys.argv[2], "connect", "--uds", sys.argv[3]])
-    elif len(sys.argv) == 5 and sys.argv[1] == "drive-server":
-        run_server_drive(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif len(sys.argv) == 7 and sys.argv[1] == "drive-server":
+        run_server_drive(*sys.argv[2:])
     else:
         print(
-            "usage: mcp-fixture.py server | drive-uds BIN SOCKET | drive-server IDFON DAEMON_SOCKET FILE",
+            "usage: mcp-fixture.py server | drive-uds BIN SOCKET | drive-server IDFON DAEMON_SOCKET PHONE_SOCKET FILES_DIR OUTSIDE_FILE",
             file=sys.stderr,
         )
         sys.exit(2)
