@@ -132,6 +132,9 @@ ok "peer update name back" Q "$A" peer update robert --name bob --json
 ok "tag add" Q "$A" tag add bob Work --json
 Q "$A" peer show bob --json | jq -e '.result.peer.tags == ["Work"]' >/dev/null
 echo "PASS: tag on contact"
+ok "visibility presence on" Q "$A" visibility --presence on --json # off by default
+Q "$A" rpc visibility.audience '{"aspect":"presence"}' --json | jq -e '.result.peers | length == 1' >/dev/null
+echo "PASS: bob sees presence once it is on"
 ok "tag set hides presence" Q "$A" tag set Work --hide-presence --json
 Q "$A" tag list --json | jq -e '.result.tags | map(select(.name == "Work" and .count == 1 and .hide_presence == true)) | length == 1' >/dev/null
 echo "PASS: tag list"

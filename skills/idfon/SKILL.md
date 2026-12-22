@@ -70,6 +70,7 @@ idfon identity rename "Ann Lee"     # your name (there is one identity)
 idfon tag add bob Work              # tag a contact; filters and what they see
 idfon tag set Work --hide-presence  # Work contacts can't see when you're online
 idfon visibility --photo off        # hide your photo from everyone by default
+idfon visibility --presence on      # show contacts when you're online (off by default)
 ```
 
 ## Be careful

@@ -396,10 +396,10 @@ struct AskArgs {
 
 #[derive(clap::Args)]
 struct VisibilityArgs {
-    /// Show when you're online: on | off (omit to just print)
+    /// Show when you're online: on | off (off until you turn it on; omit to just print)
     #[arg(long, value_parser = ["on", "off"])]
     presence: Option<String>,
-    /// Show your photo: on | off
+    /// Show your photo: on | off (on until you turn it off)
     #[arg(long, value_parser = ["on", "off"])]
     photo: Option<String>,
 }
