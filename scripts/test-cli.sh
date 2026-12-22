@@ -143,7 +143,7 @@ Q "$A" rpc visibility.audience '{"aspect":"photo"}' --json | jq -e '.result.peer
 echo "PASS: Work hides presence from bob, not the photo"
 ok "visibility off" Q "$A" visibility --photo off --json
 Q "$A" visibility --json | jq -e '.result.visibility.photo == false and .result.visibility.presence == true' >/dev/null
-echo "PASS: visibility defaults"
+echo "PASS: visibility reads back"
 ok "visibility on" Q "$A" visibility --photo on --json
 ok "tag rename" Q "$A" tag rename Work Office --json
 Q "$A" peer show bob --json | jq -e '.result.peer.tags == ["Office"]' >/dev/null
