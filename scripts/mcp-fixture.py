@@ -330,29 +330,30 @@ def run_drive(connect_args):
             proc.wait()
 
 
+def cli(binary, socket, *args):
+    out = subprocess.run([binary, "--socket", socket, *args], capture_output=True, text=True, timeout=30)
+    assert out.returncode == 0, out
+    return out.stdout
+
+
 def answer_next_ask(binary, phone_socket, asker, action, seen):
     """Play the user's phone: answer the next ask card it gets, once."""
-
-    def cli(*args):
-        out = subprocess.run([binary, "--socket", phone_socket, *args], capture_output=True, text=True, timeout=30)
-        assert out.returncode == 0, out
-        return out.stdout
-
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        for message in json.loads(cli("inbox", "--json"))["result"]["messages"]:
+        for message in json.loads(cli(binary, phone_socket, "inbox", "--json"))["result"]["messages"]:
             text = message["data"]["text"]
             if not text.startswith("IDFON-UI/1\npayload="):
                 continue
             card = json.loads(base64.b64decode(text.split("payload=", 1)[1]))
             if card["kind"] == "ask" and card["id"] not in seen:
                 seen[card["id"]] = card
-                cli("send", asker, "--text", f"IDFON-UI-ACTION/1\ncard={card['id']}\naction={action}")
+                answer = f"IDFON-UI-ACTION/1\ncard={card['id']}\naction={action}"
+                cli(binary, phone_socket, "send", asker, "--text", answer)
                 return
         time.sleep(0.1)
 
 
-def check_files(call, binary, phone_socket, files_dir, outside):
+def check_files(call, binary, socket, phone_socket, files_dir, outside):
     """The file limits (crates/idfon-cli/src/mcp_files.rs). `ask.peer` is the
     daemon at `phone_socket`, which knows this one as `mac`."""
     seen = {}
@@ -367,6 +368,14 @@ def check_files(call, binary, phone_socket, files_dir, outside):
     # In the folder: no question.
     is_error, text = call("send", {"peer": "bob", "file": "blob.txt"})
     assert not is_error, text
+    # A phone that can't get the question, or send its answer: how to fix it.
+    for capability in ("message.send", "message.receive"):
+        shown = json.loads(cli(binary, socket, "peer", "show", "phone", "--json"))
+        params = {"subject": shown["result"]["peer"]["id"], "capability": capability}
+        cli(binary, socket, "rpc", "access.revoke", json.dumps(params))
+        is_error, text = call("send", {"peer": "bob", "file": outside})
+        assert is_error and "nobody was asked" in text and "idfon access grant" in text, text
+        cli(binary, socket, "access", "grant", "phone")
     # Anywhere else: only after an Allow, and the phone sees the real path.
     is_error, text = with_answer("deny", "send", {"peer": "bob", "file": outside})
     assert is_error and "denied by" in text, text
@@ -459,7 +468,7 @@ def run_server_drive(binary, socket, phone_socket, files_dir, outside):
         assert files_dir in discover["result"]["instructions"], "the instructions name the files folder"
         is_error, text = call("put", {"file": "blob.txt"})
         assert not is_error and text.startswith("blob"), text
-        check_files(call, binary, phone_socket, files_dir, outside)
+        check_files(call, binary, socket, phone_socket, files_dir, outside)
 
         is_error, text = call("send", {"peer": "bob", "bogus": True})
         assert is_error and "unknown argument" in text, text

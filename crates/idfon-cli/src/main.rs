@@ -2047,6 +2047,9 @@ fn run(cli: Cli) -> io::Result<()> {
             let value = if is_approver && !mcp_files::is_id(&value) {
                 let peer = ux::resolve_peer(socket, identity, &value)?;
                 eprintln!("{} is {}", peer.name, peer.id);
+                if !can_ask(socket, identity, &peer.id)? {
+                    eprintln!("note: {}", cannot_ask(&peer.id));
+                }
                 peer.id
             } else {
                 value
@@ -3657,10 +3660,41 @@ fn ask_for_tool(
         exact: true,
         quiet: true,
     };
+    // Not `report`'s hint: that is for the CLI's own stderr.
+    if !can_ask(socket, identity, &target.id)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("nobody was asked: {}", cannot_ask(&target.id)),
+        ));
+    }
     match ask_peer(socket, identity, target, &ask)? {
         AskAnswer::Allowed { .. } => Ok(()),
         answer => Err(not_allowed(&answer, &target.name, timeout)),
     }
+}
+
+/// Whether a question can reach the contact with this id and its answer can
+/// come back.
+fn can_ask(socket: &str, identity: Option<&str>, peer: &str) -> io::Result<bool> {
+    for capability in ["message.send", "message.receive"] {
+        let check = rpc::AccessCheck {
+            peer: Some(peer.to_owned()),
+            capability: Some(capability.to_owned()),
+        };
+        if ux::ok_result(call_plain(socket, &check, identity)?)?["allowed"] != true {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Names the contact by id: its name is the contact's own words, and this is
+/// a command to copy.
+fn cannot_ask(peer: &str) -> String {
+    format!(
+        "this computer and the approving contact may not message each other yet; \
+         `idfon access grant {peer}` in a terminal allows it"
+    )
 }
 
 fn not_allowed(answer: &AskAnswer, name: &str, timeout: Duration) -> io::Error {
@@ -3938,7 +3972,7 @@ fn send_payload(
 }
 
 /// `idfon send PEER --file FILE`: stores stdin/FILE as a blob, then signals
-/// the ticket to the peer through the message path (IDFON-DATA/1 envelope)
+/// the ticket to the peer through the message path (IDFON-FILE/1 envelope)
 /// and waits until the peer acknowledges delivery.
 fn cmd_send_data(
     socket: &str,
@@ -3951,20 +3985,20 @@ fn cmd_send_data(
     let response = put_data(socket, file, None, None, identity)?;
     let ticket = result_str(&response, "blob_ticket");
     let size = result_usize(&response, "size_bytes");
-    let text = format!("IDFON-DATA/1\nticket={ticket}\nsize={size}");
-    // Keyed by the content: stable across retries, unique across contents.
-    // Not by the ticket, which carries every address of this endpoint and
-    // can pass the 512 bytes a receiver takes in a key (idfon-core
+    let name = file.and_then(|file| Path::new(file).file_name()?.to_str());
+    let text = ux::file_envelope(&ticket, name, size);
+    // Keyed by the content and name: stable across retries, unique across
+    // files. Not by the ticket, which carries every address of this endpoint
+    // and can pass the 512 bytes a receiver takes in a key (idfon-core
     // `MAX_MESSAGE_FIELD_BYTES`): the message was then refused.
     let content_hash = result_str(&response, "content_hash");
-    let idempotency_key = format!(
-        "idfon-data-{}",
-        if content_hash.is_empty() {
-            &ticket
-        } else {
-            &content_hash
-        }
-    );
+    let content = if content_hash.is_empty() {
+        &ticket
+    } else {
+        &content_hash
+    };
+    // Apps name a message by its key up to the first `:`.
+    let idempotency_key = format!("idfon-file-{content}-{}", name.unwrap_or_default()).replace(':', "_");
     let params = rpc::MessageSend {
         peer: peer.to_owned(),
         text: Some(text),
@@ -4016,7 +4050,7 @@ fn cmd_send_data(
     Ok(())
 }
 
-/// `idfon recv`: saves a file a peer sent (an `IDFON-DATA/1` message). Takes
+/// `idfon recv`: saves a file a peer sent (an `IDFON-FILE/1` message). Takes
 /// the newest one that arrived within `since`, else waits for the next.
 fn cmd_recv(
     socket: &str,

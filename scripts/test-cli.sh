@@ -386,6 +386,15 @@ else
   exit 1
 fi
 fails "recv timeout" Q "$A" recv --timeout 300ms --json
+# The apps show an IDFON-FILE/1 message as a file to open, by its name. The
+# same bytes under another name are another file.
+cp "$work/payload.bin" "$work/plan: v2.bin"
+for file in "$work/payload.bin" "$work/plan: v2.bin"; do
+  Q "$A" send bob --file "$file" >/dev/null
+  Q "$B" inbox --json | jq -r '.result.messages[].data.text' | grep -qx "name=${file##*/}" \
+    || { echo "FAIL: ${file##*/} did not arrive as a named file" >&2; exit 1; }
+done
+echo "PASS: send --file arrives as a named file"
 
 # --- stream --list (publish/dial covered by stream-e2e.sh) -------------------
 ok "send --stream --list" Q "$A" send --stream --list --json

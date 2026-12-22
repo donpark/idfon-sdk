@@ -118,16 +118,17 @@ idfon recv -o data.bin                      # takes a recent file, else waits
 ```
 
 - `send PEER --file FILE` (or stdin with bare `--file`) stores the data as a
-  blob, sends a versioned `IDFON-DATA/1` envelope (`ticket=`, `size=`) via
-  `message.send`, and waits for the delivery operation to reach a terminal
+  blob, sends an `IDFON-FILE/1` envelope (`name=`, `size=`, `ticket=`) via
+  `message.send`, which the apps show as a file to open, and waits for the delivery operation to reach a terminal
   state before printing the ticket. `--retries N` covers transient
   connection handshakes.
-- `recv` takes a data message that arrived within the last 2 minutes
+- `recv` takes a file message (`IDFON-FILE/1`, or `IDFON-DATA/1` from an agent
+  or an older CLI) that arrived within the last 2 minutes
   (`--since`), else waits (default 60 s, `--timeout`) for the next one,
   fetches the blob, and streams it to stdout or `-o FILE`. `--from PEER`
   filters by sender. The declared size is verified against the fetched byte
   count.
-- Received text messages that are not data envelopes are ignored, so `recv`
+- Received text messages that are not file envelopes are ignored, so `recv`
   coexists with normal chat traffic.
 
 ### Pairing two endpoints (CLI)
