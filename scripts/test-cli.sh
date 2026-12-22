@@ -132,6 +132,9 @@ ok "peer update name back" Q "$A" peer update robert --name bob --json
 ok "tag add" Q "$A" tag add bob Work --json
 Q "$A" peer show bob --json | jq -e '.result.peer.tags == ["Work"]' >/dev/null
 echo "PASS: tag on contact"
+ok "visibility presence on" Q "$A" visibility --presence on --json # off by default
+Q "$A" rpc visibility.audience '{"aspect":"presence"}' --json | jq -e '.result.peers | length == 1' >/dev/null
+echo "PASS: bob sees presence once it is on"
 ok "tag set hides presence" Q "$A" tag set Work --hide-presence --json
 Q "$A" tag list --json | jq -e '.result.tags | map(select(.name == "Work" and .count == 1 and .hide_presence == true)) | length == 1' >/dev/null
 echo "PASS: tag list"
@@ -140,7 +143,7 @@ Q "$A" rpc visibility.audience '{"aspect":"photo"}' --json | jq -e '.result.peer
 echo "PASS: Work hides presence from bob, not the photo"
 ok "visibility off" Q "$A" visibility --photo off --json
 Q "$A" visibility --json | jq -e '.result.visibility.photo == false and .result.visibility.presence == true' >/dev/null
-echo "PASS: visibility defaults"
+echo "PASS: visibility reads back"
 ok "visibility on" Q "$A" visibility --photo on --json
 ok "tag rename" Q "$A" tag rename Work Office --json
 Q "$A" peer show bob --json | jq -e '.result.peer.tags == ["Office"]' >/dev/null
