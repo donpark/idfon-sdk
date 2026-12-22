@@ -166,11 +166,29 @@ pub fn wait_message(
     }
 }
 
-/// `IDFON-DATA/1` envelope → (blob ticket, declared size).
+/// The message that hands a contact a file: `IDFON-FILE/1`, which the apps
+/// show as a file to open. `name` is the last part of its path, if it has one.
+pub fn file_envelope(ticket: &str, name: Option<&str>, size: usize) -> String {
+    let mut text = String::from("IDFON-FILE/1\n");
+    if let Some(name) = name {
+        // One line per field: a line break in a name would start another.
+        let name: String = name.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        text.push_str(&format!("name={name}\n"));
+    }
+    text.push_str(&format!("size={size}\nticket={ticket}"));
+    text
+}
+
+/// A message that hands over a file → (blob ticket, declared size). The apps
+/// and `idfon send` write `IDFON-FILE/1`, agents and an older `idfon send`
+/// `IDFON-DATA/1`.
 pub fn data_envelope(text: &str) -> Option<(String, Option<usize>)> {
     let mut ticket = None;
     let mut size = None;
-    for line in text.strip_prefix("IDFON-DATA/1\n")?.lines() {
+    let fields = text
+        .strip_prefix("IDFON-FILE/1\n")
+        .or_else(|| text.strip_prefix("IDFON-DATA/1\n"))?;
+    for line in fields.lines() {
         let (key, value) = line.split_once('=')?;
         match key {
             "ticket" => ticket = Some(value.to_string()),
@@ -614,6 +632,23 @@ mod tests {
             describe_text("IDFON-DATA/1\nticket=blobx\nsize=22"),
             "[file, 22 bytes — save it with `idfon recv`]"
         );
+        assert_eq!(
+            describe_text("IDFON-FILE/1\nid=1\nname=a=b.txt\nsize=22\nsender_id=x\nticket=blobx"),
+            "[file, 22 bytes — save it with `idfon recv`]"
+        );
         assert_eq!(describe_text("hello"), "hello");
+    }
+
+    #[test]
+    fn a_sent_file_carries_its_name_and_reads_back() {
+        let text = file_envelope("blobx", Some("notes.txt"), 22);
+        assert_eq!(text, "IDFON-FILE/1\nname=notes.txt\nsize=22\nticket=blobx");
+        assert_eq!(data_envelope(&text), Some(("blobx".into(), Some(22))));
+        // From stdin there is no name.
+        assert_eq!(file_envelope("blobx", None, 22), "IDFON-FILE/1\nsize=22\nticket=blobx");
+        // A name can't add fields of its own.
+        let text = file_envelope("blobx", Some("a\nticket=other\r\nscreen=1"), 22);
+        assert_eq!(text.lines().count(), 4);
+        assert_eq!(data_envelope(&text), Some(("blobx".into(), Some(22))));
     }
 }

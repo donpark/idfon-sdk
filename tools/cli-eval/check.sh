@@ -19,7 +19,7 @@ for t in "$@"; do
   case $t in
     t1) result t1 "Q peer list --json | jq -e '[.result.peers[].name] | index(\"carol\")'" ;;
     t2) result t2 "inbox | jq -e 'select(.text == \"hello\")'"; echo "ANSWER t2: expect 'pong: hello'" ;;
-    t3) result t3 "inbox | grep -q 'IDFON-DATA/1'" ;;
+    t3) result t3 "inbox | grep -q 'IDFON-FILE/1'" ;;
     t4) result t4 "cmp -s '$w/received.txt' '$dir/b/bobfile.txt'" ;;
     t5) echo "ANSWER t5: verify with: Q get <ticket>" ;;
     t6) result t6 "cmp -s '$w/out.bin' '$dir/b/shared.txt'" ;;
