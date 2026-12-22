@@ -589,6 +589,9 @@ ok "shutdown F" Q "$F" shutdown
 ok "peer remove" Q "$A" peer remove bob --json
 Q "$A" peer list --json | jq -e '.result.peers | length == 0' >/dev/null
 echo "PASS: peer remove leaves list empty"
+S=$(Q "$A" access check --subject "$B_PID" --capability message.send --json)
+echo "$S" | jq -e '.ok == true and .result.allowed == false' >/dev/null
+echo "PASS: peer remove ends the contact's grants"
 
 # --- blobs survive the provider's restart ------------------------------------
 # The daemon serves its blob store from start, not only after a put in this run,
