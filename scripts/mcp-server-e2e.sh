@@ -77,9 +77,12 @@ Q "$B" peer add "$A_PID" --name alice --endpoint-id "$A_EP" --device-set "$A_SET
 # saved as the id behind it.
 Q "$A" peer add "$P_PID" --name phone --endpoint-id "$P_EP" --device-set "$P_SET" --endpoint-addr "$P_ADDR" --json >/dev/null
 Q "$P" peer add "$A_PID" --name mac --endpoint-id "$A_EP" --device-set "$A_SET" --endpoint-addr "$A_ADDR" --json >/dev/null
+Q "$A" config set ask.peer phone 2>&1 | grep -q "idfon access grant $P_PID" \
+  || { echo "FAIL: config set ask.peer says nothing of a phone it can't message" >&2; exit 1; }
 Q "$A" access grant phone --json >/dev/null
 Q "$P" access grant mac --json >/dev/null
-Q "$A" config set ask.peer phone >/dev/null 2>&1
+Q "$A" config set ask.peer phone 2>&1 | grep -q "access grant" \
+  && { echo "FAIL: config set ask.peer still asks for a grant" >&2; exit 1; }
 grep -q "$P_PID" "$IDFON_HOME/config.toml" || { echo "FAIL: ask.peer is not kept by id" >&2; exit 1; }
 # carol is known but never granted, so the adapter must surface a denial.
 CAROL="1111111111111111111111111111111111111111111111111111111111111111"

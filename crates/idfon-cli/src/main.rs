@@ -2047,6 +2047,9 @@ fn run(cli: Cli) -> io::Result<()> {
             let value = if is_approver && !mcp_files::is_id(&value) {
                 let peer = ux::resolve_peer(socket, identity, &value)?;
                 eprintln!("{} is {}", peer.name, peer.id);
+                if !can_ask(socket, identity, &peer.id)? {
+                    eprintln!("note: {}", cannot_ask(&peer.id));
+                }
                 peer.id
             } else {
                 value
@@ -3657,10 +3660,41 @@ fn ask_for_tool(
         exact: true,
         quiet: true,
     };
+    // Not `report`'s hint: that is for the CLI's own stderr.
+    if !can_ask(socket, identity, &target.id)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("nobody was asked: {}", cannot_ask(&target.id)),
+        ));
+    }
     match ask_peer(socket, identity, target, &ask)? {
         AskAnswer::Allowed { .. } => Ok(()),
         answer => Err(not_allowed(&answer, &target.name, timeout)),
     }
+}
+
+/// Whether a question can reach the contact with this id and its answer can
+/// come back.
+fn can_ask(socket: &str, identity: Option<&str>, peer: &str) -> io::Result<bool> {
+    for capability in ["message.send", "message.receive"] {
+        let check = rpc::AccessCheck {
+            peer: Some(peer.to_owned()),
+            capability: Some(capability.to_owned()),
+        };
+        if ux::ok_result(call_plain(socket, &check, identity)?)?["allowed"] != true {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Names the contact by id: its name is the contact's own words, and this is
+/// a command to copy.
+fn cannot_ask(peer: &str) -> String {
+    format!(
+        "this computer and the approving contact may not message each other yet; \
+         `idfon access grant {peer}` in a terminal allows it"
+    )
 }
 
 fn not_allowed(answer: &AskAnswer, name: &str, timeout: Duration) -> io::Error {
