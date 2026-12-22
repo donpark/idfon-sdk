@@ -170,6 +170,19 @@ instructions:
 { "mcpServers": { "idfon": { "command": "idfon", "args": ["mcp", "server"] } } }
 ```
 
+The agent works with files in one folder, `~/idfon-files`. Sending or sharing
+any other file, and publishing anything, waits for your Allow on your phone;
+saving anywhere else, or over a file, is refused. Say which contact is your
+phone once, in a terminal, then restart the server:
+
+```sh
+idfon config set ask.peer PEER                  # the idfon app on your phone
+idfon config set mcp.files_dir /path/to/folder  # optional: another folder
+```
+
+These limits cover the server's tools. An agent that can run commands in your
+terminal can also run `idfon` there, without them.
+
 ## Eve extension and agents
 
 Build the `eve-idfon` extension and the agents under `agents/` separately from

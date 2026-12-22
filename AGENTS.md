@@ -49,6 +49,18 @@ model-chosen value as attacker-chosen.
   `every_command_is_a_tool_except_the_excluded`,
   `tools_cannot_grant_mcp_transport`; never delete an entry from their lists to
   make a test pass.
+- **A tool call reaches files only through `mcp_files`.** `idfon mcp server`
+  shares files from one folder (`mcp.files_dir`) and asks the user's phone
+  about any other; it saves only in that folder, never over a file; `publish`
+  always asks and takes no `url` or `token`. Give every new file argument a
+  rule in `FILE_ARGS` (`crates/idfon-cli/src/mcp_files.rs`). The approver is a
+  contact id read at start, never a name a tool call can reassign. Tests:
+  `every_file_argument_has_a_rule`, `any_other_file_needs_an_allow`,
+  `links_and_dots_do_not_hide_an_outside_file`,
+  `saves_anywhere_else_are_refused_and_never_asked_about`,
+  `without_an_approver_by_id_the_answer_is_no`,
+  `publish_cannot_choose_the_server_or_token`, and end to end
+  `scripts/mcp-server-e2e.sh`.
 - **Agent tools take no host paths or free-form command lines from the model.**
   Map model choices onto operator-owned values (an id from a list, a file
   under the instance's content dir); a model-chosen path or URL is a file read
@@ -143,7 +155,8 @@ Read this before pairing, renaming, rekeying or retiring an agent.
   (model switching).
 - Scripts nothing else runs; run the one that covers what you change:
   - `scripts/mcp-server-e2e.sh`: `idfon mcp server` over stdio (discover,
-    tools generated from the CLI, `put`, a grant-gated `send`, `initialize`).
+    tools generated from the CLI, `put`, the file limits with a phone that
+    allows and denies, a grant-gated `send`, `initialize`).
   - `scripts/mcp-daemon-e2e.sh`: the daemon MCP relay (`idfon mcp listen --to`
     to a peer daemon's MCP command), gated by `mcp.transport` both ways.
   - `scripts/mcp-ticket-e2e.sh`: a daemon adds an `idfon-mcp` contact ticket

@@ -97,6 +97,25 @@ The CLI is judged by how easily an agent uses it from the skill alone
   the tools, so any call may be a prompt injection; these stay terminal-only.
   The skill is the server's instructions. Code:
   `crates/idfon-cli/src/mcp_server.rs`.
+- **Files under `idfon mcp server`** (`crates/idfon-cli/src/mcp_files.rs`):
+  tools get one folder, `mcp.files_dir` (default `~/idfon-files`; relative
+  paths are in it, links and `..` are resolved before the check).
+
+  | A tool wants to | In the folder | Anywhere else |
+  | --- | --- | --- |
+  | share a file (`send`, `put`, `call`, `live_publish`) | goes | asks |
+  | save one (`get`, `recv`, `answer`, `live_watch`, `fetch`, `contact_export`) | on a new name only | refused |
+  | `publish` | asks | asks |
+
+  "Asks" is an `idfon ask` card to `ask.peer` with the real path, the size and
+  the recipient: one Allow is for one call; deny, no answer in 2 minutes or no
+  `ask.peer` is a no. The approver must be set by id (`config set ask.peer
+  NAME` saves the id), because a tool call can rename contacts, and only an
+  answer signed by that id counts. `publish` has no `url` or `token` here.
+  `FILE_ARGS` holds each argument's rule; a new file argument without one
+  fails `every_file_argument_has_a_rule`. An agent with a shell can run the CLI
+  itself: these limits are for the server's tools only. (With `json: true` and
+  no `out`, a save still goes to the CLI's own new temp file.)
 - **Errors name the next command**: an error prints once, `idfon: <error>`,
   then for daemon errors a `hint:` line (`hint_for` in `main.rs`); timeouts
   say how to keep waiting (`idfon card wait … --card ID`, `idfon inbox --from
