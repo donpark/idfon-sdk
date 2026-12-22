@@ -139,6 +139,9 @@ pair() {
     if [ -n "$mac" ]; then
       "$cli" --socket "$socket" peer remove "$name" >/dev/null 2>&1 || true
       "$cli" --socket "$socket" peer add "$pid" --name "$name" --endpoint-id "$pid" --endpoint-addr "$contact" >/dev/null
+      # peer remove ended the grants live-voice-serve.sh made at start.
+      "$cli" --socket "$socket" access allow --subject "$pid" --capability message.send >/dev/null
+      "$cli" --socket "$socket" access allow --subject "$pid" --capability message.receive >/dev/null
       [ -s "$h/capability-ticket.json" ] \
         && defaults write com.idfon.mac idfon.capabilityTickets -dict-add "$pid" "$(<"$h/capability-ticket.json")"
       note "mac: $name -> ${pid:0:12}…"
