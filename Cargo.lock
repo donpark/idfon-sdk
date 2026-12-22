@@ -2649,7 +2649,7 @@ dependencies = [
 [[package]]
 name = "iroh-live"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "derive_more",
  "iroh",
@@ -2672,7 +2672,7 @@ dependencies = [
 [[package]]
 name = "iroh-live-node"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "data-encoding",
  "derive_more",
@@ -3488,7 +3488,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-access"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "async-channel",
  "moq-net",
@@ -3501,7 +3501,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-adaptive"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "tracing",
 ]
@@ -3509,7 +3509,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-json"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "moq-json",
  "moq-net",
@@ -3520,7 +3520,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-player"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "derive_more",
  "hang",
@@ -3540,7 +3540,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-publisher"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3564,7 +3564,7 @@ dependencies = [
 [[package]]
 name = "moq-ext-sources"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3665,7 +3665,7 @@ dependencies = [
 [[package]]
 name = "moq-transport-iroh"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "bytes",
  "iroh",
@@ -3681,7 +3681,7 @@ dependencies = [
 [[package]]
 name = "moq-transport-noq"
 version = "0.1.0"
-source = "git+https://github.com/donpark/iroh-live?rev=d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d#d21fc849dcc26707c8e2e45ed6ca6ab4f1a2d40d"
+source = "git+https://github.com/donpark/iroh-live?rev=7a07ebdb4b3213e55a27c1fc31a0780f12b65e42#7a07ebdb4b3213e55a27c1fc31a0780f12b65e42"
 dependencies = [
  "bytes",
  "kio",
