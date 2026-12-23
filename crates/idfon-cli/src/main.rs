@@ -3315,12 +3315,14 @@ fn put_data(
     };
     let resource_id = resource_id.unwrap_or_else(generated_resource_id);
     let mime = mime.cloned().or_else(|| file.and_then(|path| guess_mime(path)));
-    let put = |chunk: &[u8], append: bool, finish: bool| {
+    let put = |chunk: &[u8], append: bool, finish: bool, more: bool| {
         let params = rpc::BlobPut {
             resource_id: resource_id.clone(),
             bytes: chunk.to_vec(),
             append,
             finish,
+            // Without it the first chunk is also kept as a file of its own.
+            more,
             mime: mime.clone(),
         };
         call_plain(socket, &params, identity)
@@ -3329,14 +3331,14 @@ fn put_data(
     let mut offset = 0;
     while offset < data.len() || response.is_none() {
         let end = (offset + CHUNK).min(data.len());
-        response = Some(put(&data[offset..end], offset > 0, false)?);
+        response = Some(put(&data[offset..end], offset > 0, false, end < data.len())?);
         offset = end;
         if offset >= data.len() {
             break;
         }
     }
     if offset > CHUNK {
-        response = Some(put(&[], false, true)?);
+        response = Some(put(&[], false, true, false)?);
     }
     let response = response.expect("at least one request");
     if !response.ok {
