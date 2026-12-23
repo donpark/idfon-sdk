@@ -19,5 +19,7 @@ export default idfon({
     api_key_env: "AI_GATEWAY_API_KEY",
     broadcast: "idfon-live-agent",
     source: "gpt-live-delegation",
+    // A call left on overnight must not bill until morning.
+    call_max_seconds: 3600,
   },
 });
