@@ -3712,7 +3712,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_attachment_is_refused_before_it_is_downloaded() {
-        idfon_core::relay::test_on_loopback();
+        idfon_core::relay::test_without_relay();
         let bind = |lookup: Option<EndpointAddr>| async move {
             let mut builder = idfon_core::relay::endpoint_builder().unwrap();
             if let Some(addr) = lookup {
@@ -4009,7 +4009,7 @@ mod tests {
 
     impl Door {
         async fn open(name: &str) -> Self {
-            idfon_core::relay::test_on_loopback();
+            idfon_core::relay::test_without_relay();
             let home = std::env::temp_dir().join(format!("eve-idfon-door-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&home);
             std::fs::create_dir_all(&home).unwrap();

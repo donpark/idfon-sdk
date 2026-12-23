@@ -1215,7 +1215,7 @@ pub(crate) mod tests {
             SETUP.call_once(|| {
                 let records = std::env::temp_dir().join("idfon-voice-agent-tests");
                 std::env::set_var("IDFON_VOICE_RECORDS_DIR", records);
-                idfon_core::relay::test_on_loopback();
+                idfon_core::relay::test_without_relay();
             });
             let (key, caller) = (IdentityKey::generate(), IdentityKey::generate());
             let agent = IrohTransport::builder().identity(&key).bind().await.expect("agent");
