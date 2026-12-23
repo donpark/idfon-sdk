@@ -138,6 +138,34 @@ mod tests {
         assert!(parse_answer("IDFON-UI-ACTION/1\naction=x").is_none());
     }
 
+    /// A contact's answer, and any message text the CLI prints, under changed
+    /// input (idfon-core crates/idfon-stress).
+    #[test]
+    fn stress_what_a_contact_writes() {
+        use crate::ux::{data_envelope, describe_text, peer_text, reply_text};
+        let samples = [
+            "IDFON-UI-ACTION/1\ncard=book-1\naction=book\nvalues=eyJuYW1lIjoiQW5uIiwicGVvcGxlIjoiMiJ9",
+            "IDFON-FILE/1\nname=a=b.txt\nsize=22\nticket=blobx",
+            "IDFON-DOORBELL/2\nkey=x",
+            "hi\nbob: \u{1b}[2Jgone\r\u{2028}\u{9b}1m",
+        ];
+        let check = |text: &str| {
+            parse_answer(text);
+            data_envelope(text);
+            for printed in [describe_text(text), peer_text(text), reply_text(text)] {
+                assert!(!printed.contains(|c: char| c.is_control() && c != '\n' && c != '\t'));
+            }
+            // No later line can pass for another sender's.
+            assert!(describe_text(text).lines().skip(1).all(|line| line.starts_with("    ")));
+        };
+        idfon_stress::text("cli_contact_text", &samples, check);
+        idfon_stress::large(
+            "cli_contact_text",
+            &["IDFON-", "\n", "values=e30=\n", "ticket=x\n", "é", "\u{1b}"],
+            check,
+        );
+    }
+
     #[test]
     fn pairs_need_both_halves() {
         assert_eq!(

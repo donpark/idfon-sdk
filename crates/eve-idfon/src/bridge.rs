@@ -53,6 +53,18 @@ const MAX_TURN_IDS: usize = 5000;
 /// within it; a reply after it loses only its correlation id.
 const TURN_ID_TTL: Duration = Duration::from_secs(60 * 60);
 const SECRET_HEADER: &str = "x-idfon-channel-secret";
+/// When a person's answer to a prompt goes to Eve again after Eve was down (a
+/// restart, a rebuild) or failed. The journal resends turns; an answer has no
+/// other copy, its sender's app has been told it arrived, and without it the
+/// turn that asked waits for good.
+const ANSWER_PAUSES: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(40),
+];
 const DEFAULT_SSE_HEARTBEAT_MS: f64 = 25_000.0;
 const DEFAULT_REPLY_TIMEOUT_MS: f64 = 60_000.0;
 /// Caller-audio frames buffered per SSE subscriber (about 20 s of 20 ms
@@ -403,14 +415,22 @@ impl Bridge {
         }
         let bridge = Arc::clone(self);
         tokio::spawn(async move {
-            let sent = bridge
-                .http
-                .post(format!("{}{path}", bridge.eve_url))
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(SECRET_HEADER, &bridge.secret)
-                .body(frame_json(&frame))
-                .send()
-                .await;
+            let mut pauses = if kind == "input.in" { &ANSWER_PAUSES[..] } else { &[] }.iter();
+            let sent = loop {
+                let sent = bridge
+                    .http
+                    .post(format!("{}{path}", bridge.eve_url))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(SECRET_HEADER, &bridge.secret)
+                    .body(frame_json(&frame))
+                    .send()
+                    .await;
+                let taken = sent.as_ref().is_ok_and(|response| !response.status().is_server_error());
+                match pauses.next() {
+                    Some(pause) if !taken => tokio::time::sleep(*pause).await,
+                    _ => break sent,
+                }
+            };
             let trace = trace.as_deref().unwrap_or("");
             match sent {
                 Ok(response) => {
@@ -1523,6 +1543,29 @@ mod tests {
                 .expect("a post to Eve")
                 .unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_given_while_eve_restarts_still_reaches_it() {
+        let mut h = harness().await;
+        h.eve.status.store(503, Ordering::Relaxed);
+        let answer = IpcFrame::InputIn {
+            message_id: "m1".into(),
+            peer_id: "peer-a".into(),
+            endpoint_id: "peer-a".into(),
+            conversation: None,
+            room: false,
+            responses: serde_json::json!([{"requestId": "r1", "optionId": "approve"}]),
+            capabilities: None,
+            trace: None,
+        };
+        h.holder_out.send(answer).await.unwrap();
+        let first = h.next_post().await;
+        h.eve.status.store(202, Ordering::Relaxed);
+        assert_eq!(h.next_post().await, first);
+        // Taken: not sent again.
+        tokio::time::sleep(ANSWER_PAUSES[1] + Duration::from_millis(500)).await;
+        assert!(h.eve.posts.try_recv().is_err());
     }
 
     fn turn(message_id: &str, text: &str, context: Option<&str>) -> IpcFrame {

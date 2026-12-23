@@ -16,3 +16,6 @@ idfon-client = { path = "../../../idfon-core/crates/idfon-client" }
 idfon-protocol = { path = "../../../idfon-core/crates/idfon-protocol" }
 idfon-telemetry = { path = "../../../idfon-core/crates/idfon-telemetry", features = ["otlp"] }
 serde_json = "1"
+
+[dev-dependencies]
+idfon-stress = { path = "../../../idfon-core/crates/idfon-stress" }

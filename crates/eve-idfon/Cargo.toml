@@ -9,6 +9,10 @@ description = "Generic idfon ingress-channel endpoint holder for Eve agents; liv
 name = "eve-idfon"
 path = "src/main.rs"
 
+[dev-dependencies]
+idfon-stress = { path = "../../../idfon-core/crates/idfon-stress" }
+tokio = { version = "1", features = ["test-util"] }
+
 [dependencies]
 idfon-config = { path = "../../../idfon-core/crates/idfon-config" }
 anyhow = "1"

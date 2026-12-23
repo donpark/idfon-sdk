@@ -536,6 +536,7 @@ async fn search_station(root: &Path, skip: &str) -> Option<(String, Source)> {
             .args(["--json", "--limit", "3", "--order", "random", "--tag", "talk"])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
             .output(),
     )
     .await
@@ -747,6 +748,11 @@ async fn run_stream(
     Outcome::Ended
 }
 
+/// A soak record this big is set aside as `<log>.1` (the one before it goes)
+/// when a call starts: a line a second per listener adds up on a station that
+/// runs for weeks.
+const LOG_MAX: u64 = 32 * 1024 * 1024;
+
 /// JSONL soak record: one object per line, `t_ms` monotonic from the call.
 struct Recorder {
     file: Option<std::fs::File>,
@@ -757,6 +763,11 @@ struct Recorder {
 impl Recorder {
     fn new(log: Option<PathBuf>, topic: Option<String>) -> Self {
         let file = log.and_then(|path| {
+            if std::fs::metadata(&path).is_ok_and(|log| log.is_file() && log.len() > LOG_MAX) {
+                let mut aside = path.clone().into_os_string();
+                aside.push(".1");
+                let _ = std::fs::rename(&path, aside);
+            }
             OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -859,6 +870,19 @@ mod tests {
             topic: None,
         })
         .expect("programme")
+    }
+
+    #[test]
+    fn a_full_soak_record_starts_over() {
+        let path = std::env::temp_dir().join(format!("idfon-soak-{}.jsonl", std::process::id()));
+        let aside = path.with_extension("jsonl.1");
+        std::fs::File::create(&path).unwrap().set_len(LOG_MAX + 1).unwrap();
+        for event in ["start", "stop"] {
+            Recorder::new(Some(path.clone()), None).event(event, []);
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 2);
+        assert_eq!(std::fs::metadata(&aside).unwrap().len(), LOG_MAX + 1);
+        let _ = (std::fs::remove_file(path), std::fs::remove_file(aside));
     }
 
     #[test]

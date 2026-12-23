@@ -24,14 +24,13 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use eve_idfon::{records, IpcFrame, ReplyTarget};
 use futures_util::{SinkExt, StreamExt};
-use idfon_core::transport::MessageTransport;
 use idfon_live_media::rand_suffix;
-use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent};
+use idfon_protocol::{CallSpeaker, CallTranscript};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_websockets::{ClientBuilder, Message};
 
-use crate::{BackendFuture, CallPlatform, VoiceBackend, VoiceBackendFactory, VoiceMedia};
+use crate::{BackendFuture, CallPlatform, Transcripts, VoiceBackend, VoiceBackendFactory, VoiceMedia};
 
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 /// The connection to the provider, then its answer to `session.start`: each.
@@ -182,14 +181,13 @@ impl GptLiveBackend {
         } = media;
         // The caller's call id: a delegated turn's deltas reach this call only.
         let caller_call_id = bridge.call_id().to_owned();
+        let transcripts = Transcripts::new(&platform);
         let CallPlatform {
-            transport,
-            key,
-            holder_endpoint_id,
             caller_addr,
             caller_peer_id,
             targets,
             out_tx,
+            ..
         } = platform;
 
         // Delegated deep work from the live session runs as a normal Eve turn:
@@ -259,25 +257,20 @@ impl GptLiveBackend {
         // Delegated replies arrive as `(delegation_id, spoken_text)` and are fed
         // to GPT-Live as commentary by the task that owns `ws_tx`.
         let (commentary_tx, commentary_rx) = mpsc::unbounded_channel::<(String, String)>();
-        // Transcript snapshots are signed and sent off the reader loop so a slow
-        // send cannot stall audio; one task preserves snapshot order. Finals are
-        // also written to the durable voice-record buffer keyed by the caller
-        // (P0: recording never triggers an Eve turn).
+        // Transcript snapshots are sent off the reader loop so a slow send
+        // cannot stall audio. Finals are also written to the durable
+        // voice-record buffer keyed by the caller (P0: recording never
+        // triggers an Eve turn).
         let (transcript_tx, mut transcript_rx) = mpsc::unbounded_channel::<CallTranscript>();
         // Spoken copies of delegated replies: GPT-Live reads them back as output
         // transcripts, which must not be recorded as a second copy of a reply
         // the Eve agent already wrote into its own history.
         let delegated_spoken: Arc<Mutex<VecDeque<String>>> = Arc::new(Mutex::new(VecDeque::new()));
         let transcript_task = {
-            let transport = Arc::clone(&transport);
-            let key = key.clone();
-            let holder_endpoint_id = holder_endpoint_id.clone();
-            let caller_addr = caller_addr.clone();
             let caller_peer_id = caller_peer_id.clone();
             let delegated_spoken = Arc::clone(&delegated_spoken);
             let turn_count = Arc::clone(&turn_count);
             tokio::spawn(async move {
-                let mut seq = 0u64;
                 while let Some(transcript) = transcript_rx.recv().await {
                     if transcript.r#final {
                         turn_count.fetch_add(1, Ordering::Relaxed);
@@ -293,28 +286,7 @@ impl GptLiveBackend {
                             records::VoiceRecord::transcript(&transcript.call_id, speaker, &transcript.text),
                         );
                     }
-                    seq += 1;
-                    let Ok(text) = idfon_protocol::encode_call_transcript(&transcript) else {
-                        continue;
-                    };
-                    let message_id = format!("eve_call_transcript_{}_{}", transcript.turn_id, seq);
-                    let envelope = match idfon_core::sign_message(
-                        &key,
-                        holder_endpoint_id.clone(),
-                        message_id.clone(),
-                        MessageContent::Text { text },
-                        format!("{message_id}-{}", u8::from(transcript.r#final)),
-                        None,
-                    ) {
-                        Ok(envelope) => envelope,
-                        Err(error) => {
-                            tracing::warn!(target: "idfon.voice", error = %error, "call transcript sign failed");
-                            continue;
-                        }
-                    };
-                    if let Err(error) = transport.send(&caller_addr, &envelope).await {
-                        tracing::warn!(target: "idfon.voice", error = %error, "call transcript send failed");
-                    }
+                    transcripts.send(transcript);
                 }
             })
         };

@@ -31,7 +31,7 @@ use idfon_live_media::{
     AudioProfile, AudioQueue, CallSession,
 };
 use idfon_protocol::live_control::{LiveAction, LiveControl};
-use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent, VoiceHalf};
+use idfon_protocol::{CallTranscript, MessageContent, VoiceHalf};
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -110,46 +110,56 @@ pub struct CallPlatform {
     pub out_tx: mpsc::Sender<IpcFrame>,
 }
 
-/// Sign and send one `IDFON-CALL/1` transcript envelope to the caller so the
-/// chat view renders the spoken bubble (parity with `gpt_live`). Best-effort:
-/// a send failure must not disturb audio.
-pub async fn send_call_transcript(
-    platform: &CallPlatform,
-    call_id: &str,
-    role: CallSpeaker,
-    turn_id: &str,
-    text: &str,
-    r#final: bool,
-) {
-    let transcript = CallTranscript {
-        call_id: call_id.to_string(),
-        turn_id: turn_id.to_string(),
-        role,
-        text: text.to_string(),
-        r#final,
-        played_s: None,
-        kind: None,
-    };
-    let Ok(text) = idfon_protocol::encode_call_transcript(&transcript) else {
-        return;
-    };
-    let message_id = format!("eve_call_transcript_{}_{}", turn_id, rand_suffix());
-    let envelope = match idfon_core::sign_message(
-        &platform.key,
-        platform.holder_endpoint_id.clone(),
-        message_id.clone(),
-        MessageContent::Text { text },
-        format!("{message_id}-{}", u8::from(r#final)),
-        None,
-    ) {
-        Ok(envelope) => envelope,
-        Err(error) => {
-            tracing::warn!(target: "idfon.voice", error = %error, "call transcript sign failed");
-            return;
-        }
-    };
-    if let Err(error) = platform.transport.send(&platform.caller_addr, &envelope).await {
-        tracing::warn!(target: "idfon.voice", error = %error, "call transcript send failed");
+/// A call's `IDFON-CALL/1` transcripts on their way to the caller, whose chat
+/// renders them as spoken bubbles. Sent one by one in the background: a phone
+/// that is slow to answer, or gone, must not hold up the loop that listens and
+/// speaks. Best-effort: a send failure must not disturb audio.
+pub struct Transcripts {
+    queue: mpsc::UnboundedSender<CallTranscript>,
+}
+
+impl Transcripts {
+    pub fn new(platform: &CallPlatform) -> Self {
+        let (queue, mut waiting) = mpsc::unbounded_channel::<CallTranscript>();
+        let transport = Arc::clone(&platform.transport);
+        let key = platform.key.clone();
+        let holder_endpoint_id = platform.holder_endpoint_id.clone();
+        let caller_addr = platform.caller_addr.clone();
+        tokio::spawn(async move {
+            while let Some(transcript) = waiting.recv().await {
+                // A snapshot with anything behind it is old news: the turn's
+                // next one, or its final, says all it did.
+                if !transcript.r#final && !waiting.is_empty() {
+                    continue;
+                }
+                let Ok(text) = idfon_protocol::encode_call_transcript(&transcript) else {
+                    continue;
+                };
+                let message_id = format!("eve_call_transcript_{}_{}", transcript.turn_id, rand_suffix());
+                let envelope = match idfon_core::sign_message(
+                    &key,
+                    holder_endpoint_id.clone(),
+                    message_id.clone(),
+                    MessageContent::Text { text },
+                    format!("{message_id}-{}", u8::from(transcript.r#final)),
+                    None,
+                ) {
+                    Ok(envelope) => envelope,
+                    Err(error) => {
+                        tracing::warn!(target: "idfon.voice", error = %error, "call transcript sign failed");
+                        continue;
+                    }
+                };
+                if let Err(error) = transport.send(&caller_addr, &envelope).await {
+                    tracing::warn!(target: "idfon.voice", error = %error, "call transcript send failed");
+                }
+            }
+        });
+        Self { queue }
+    }
+
+    pub fn send(&self, transcript: CallTranscript) {
+        let _ = self.queue.send(transcript);
     }
 }
 
@@ -1205,7 +1215,7 @@ pub(crate) mod tests {
             SETUP.call_once(|| {
                 let records = std::env::temp_dir().join("idfon-voice-agent-tests");
                 std::env::set_var("IDFON_VOICE_RECORDS_DIR", records);
-                idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+                idfon_core::relay::test_on_loopback();
             });
             let (key, caller) = (IdentityKey::generate(), IdentityKey::generate());
             let agent = IrohTransport::builder().identity(&key).bind().await.expect("agent");
@@ -1295,6 +1305,27 @@ pub(crate) mod tests {
         fn on_the_table(&self) -> bool {
             calls().lock().unwrap().contains_key(&self.caller.peer_id())
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_caller_who_lags_gets_the_newest_transcript_not_every_snapshot() {
+        let got = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&got);
+        let call = OneCall::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                AckStatus::Accepted
+            }
+        })
+        .await;
+        let transcripts = Transcripts::new(&call.media(mpsc::channel(1).1).platform);
+        for words in 1..=50 {
+            transcripts.send(CallTranscript::agent("c1", "t1", &"word ".repeat(words), words == 50));
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let got = got.load(Ordering::Relaxed);
+        assert!((1..=2).contains(&got), "sent {got} of 50");
     }
 
     #[tokio::test(flavor = "multi_thread")]

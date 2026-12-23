@@ -1,12 +1,14 @@
 // node --test agents/radio-world/test/
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import stations from "../agent/tools/radio-stations.ts";
 import tool, { programArguments } from "../agent/tools/radio-program.ts";
 import { isPublicAddress, openPublic } from "../../../scripts/lib/public-fetch.mjs";
 
@@ -86,6 +88,29 @@ test("a fetched URL cannot reach this machine or its network", async () => {
     assert.equal(asked, 0);
   } finally {
     server.close();
+  }
+});
+
+test("one caller's search or compile does not hold up the others", async () => {
+  const station = mkdtempSync(join(tmpdir(), "radio-world-"));
+  mkdirSync(join(station, "scripts"));
+  for (const script of ["radio-program.mjs", "radio-stations-opml.mjs"]) {
+    writeFileSync(join(station, "scripts", script), "setTimeout(() => console.log(process.argv[2]), 600)");
+  }
+  process.env.IDFON_RADIO_ROOT = station;
+  let ticks = 0;
+  const others = setInterval(() => (ticks += 1), 20);
+  type Run = (input: object) => Promise<{ ok: boolean; output: string }>;
+  try {
+    const compiled = await (tool.execute as unknown as Run)({ command: "compile" });
+    assert.deepEqual(compiled, { ok: true, output: "compile" });
+    const found = await (stations.execute as unknown as Run)({ limit: 1 });
+    assert.deepEqual(found, { ok: true, output: "--json" });
+    assert.ok(ticks > 20, `${ticks} ticks in 1.2 s`);
+  } finally {
+    clearInterval(others);
+    delete process.env.IDFON_RADIO_ROOT;
+    rmSync(station, { recursive: true, force: true });
   }
 });
 

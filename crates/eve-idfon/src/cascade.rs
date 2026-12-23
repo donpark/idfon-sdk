@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use idfon_core::transport::{IrohTransport, MessageTransport};
+use idfon_core::transport::MessageTransport;
 use idfon_core::IdentityKey;
 use idfon_core::{sign_message_with_ticket, CapabilityTicket};
 use idfon_protocol::{encode_call_transcript, CallTranscript, MessageContent};
@@ -40,6 +40,9 @@ pub struct PeerRoute {
 
 /// Minimum spacing between snapshots for one peer.
 const MIN_INTERVAL: Duration = Duration::from_millis(250);
+/// A peer's emitter is dropped this long after its last delta, once another
+/// peer needs one: a public agent hears from people who never come back.
+const IDLE: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Default)]
 struct Emitter {
@@ -49,9 +52,15 @@ struct Emitter {
     emitted_len: usize,
     turn: String,
     last_emit: Option<Instant>,
+    /// When its last delta came.
+    fed: Option<Instant>,
+    /// The turn's last snapshot did not arrive: no more of them. Each takes
+    /// half a minute to give up on, and the agent waits for each, so a long
+    /// answer to a phone that fell asleep held its turn for an hour.
+    unreachable: bool,
 }
 
-// carried-state: scope=session, ends=the next turn id for the peer resets its emitter
+// carried-state: scope=session, ends=the next turn id for the peer resets its emitter; another peer's first drops it after IDLE
 static EMITTERS: OnceLock<Mutex<HashMap<String, Emitter>>> = OnceLock::new();
 
 /// Feed one delta; returns the cumulative snapshot to send with the delta
@@ -68,7 +77,11 @@ fn push_at(
 ) -> Option<(String, (String, u64, u64))> {
     let emitters = EMITTERS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = emitters.lock().ok()?;
+    if !guard.contains_key(peer_id) {
+        guard.retain(|_, emitter| emitter.fed.is_some_and(|at| now.saturating_duration_since(at) < IDLE));
+    }
     let emitter = guard.entry(peer_id.to_string()).or_default();
+    emitter.fed = Some(now);
     if emitter.turn != turn_id {
         emitter.turn = turn_id.to_string();
         emitter.seen.clear();
@@ -76,6 +89,7 @@ fn push_at(
         emitter.text.clear();
         emitter.emitted_len = 0;
         emitter.last_emit = None;
+        emitter.unreachable = false;
     }
     if !emitter.seen.insert((turn_id.to_string(), step_index, sequence)) {
         return None;
@@ -84,7 +98,7 @@ fn push_at(
     let due = emitter
         .last_emit
         .is_none_or(|at| now.duration_since(at) >= MIN_INTERVAL);
-    if !due || emitter.text.len() == emitter.emitted_len {
+    if !due || emitter.unreachable || emitter.text.len() == emitter.emitted_len {
         return None;
     }
     emitter.last_emit = Some(now);
@@ -92,16 +106,24 @@ fn push_at(
     Some((emitter.text.clone(), (turn_id.to_string(), step_index, sequence)))
 }
 
+/// No more snapshots of `turn_id` to `peer_id` (see [`Emitter::unreachable`]).
+fn stop(peer_id: &str, turn_id: &str) {
+    let mut emitters = EMITTERS.get().and_then(|emitters| emitters.lock().ok());
+    if let Some(emitter) = emitters.as_mut().and_then(|emitters| emitters.get_mut(peer_id)) {
+        emitter.unreachable |= emitter.turn == turn_id;
+    }
+}
+
 /// Feed one delta and send the snapshot, when due, to `route` (the turn's own
-/// reply target). Fail-open: a send failure or poisoned registry costs one
-/// missing snapshot, never the turn (the final reply message still arrives).
+/// reply target). Fail-open: a send failure costs the turn's later snapshots,
+/// never the turn (the final reply message is still sent).
 #[allow(
     clippy::too_many_arguments,
     reason = "the IpcFrame::StreamAppend fields plus the holder context"
 )]
 pub async fn push_and_send(
     key: &IdentityKey,
-    transport: &IrohTransport,
+    transport: &dyn MessageTransport,
     reply_ticket: Option<&CapabilityTicket>,
     peer: &str,
     route: &PeerRoute,
@@ -121,13 +143,14 @@ pub async fn push_and_send(
             error = %error,
             "cascade unit send failed"
         );
+        stop(peer, &turn);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn send_snapshot(
     key: &IdentityKey,
-    transport: &IrohTransport,
+    transport: &dyn MessageTransport,
     reply_ticket: Option<&CapabilityTicket>,
     peer: &str,
     route: &PeerRoute,
@@ -193,6 +216,45 @@ mod tests {
         let late = t + MIN_INTERVAL;
         assert_eq!(push("p-envelope", "t", 0, 1, "IDFON-ART", late), None);
         assert_eq!(push("p-envelope", "t", 0, 2, "IFACT/1\nid=x", late), None);
+    }
+
+    #[tokio::test]
+    async fn a_phone_that_fell_asleep_is_tried_once_a_turn() {
+        use idfon_core::transport::{FakeMode, FakeTransport};
+        let (key, phone) = (IdentityKey::generate(), IdentityKey::generate().peer_id());
+        let transport = FakeTransport::default();
+        let route = PeerRoute {
+            endpoint_id: phone.clone(),
+            conversation: None,
+        };
+        let say = |turn: &'static str, sequence: u64| {
+            let (key, transport, phone, route) = (&key, &transport, &phone, &route);
+            async move {
+                push_and_send(key, transport, None, phone, route, turn, 0, sequence, "More. ").await;
+                tokio::time::sleep(MIN_INTERVAL).await;
+            }
+        };
+        transport.set_mode(FakeMode::Fail);
+        for sequence in 0..3 {
+            say("t1", sequence).await;
+        }
+        assert_eq!(transport.attempts(), 1);
+        // Back for the next turn.
+        transport.set_mode(FakeMode::Deliver);
+        say("t2", 0).await;
+        assert_eq!(transport.messages().len(), 1);
+    }
+
+    #[test]
+    fn a_peer_gone_quiet_is_forgotten() {
+        // In the past: the other tests' peers are in the same map.
+        let Some(long_ago) = Instant::now().checked_sub(IDLE) else {
+            return;
+        };
+        push("p-gone", "t", 0, 0, "Hello", long_ago);
+        push("p-new", "t", 0, 0, "Hello", Instant::now());
+        let emitters = EMITTERS.get().unwrap().lock().unwrap();
+        assert!(!emitters.contains_key("p-gone") && emitters.contains_key("p-new"));
     }
 
     #[test]

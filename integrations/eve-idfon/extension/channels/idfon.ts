@@ -3,35 +3,16 @@ import { createHash } from "node:crypto";
 import { defineChannel, POST } from "eve/channels";
 import { parseAnswers } from "eve/client";
 
+import { attachmentName, mediaTypeForName } from "../attachment";
 import extension from "../extension";
 import { logger } from "../log";
-import { escapeEnvelopes } from "../envelopes";
 import { drainEnvelopes } from "../outbox";
+import { deliverReply, type RouteState, type SessionMember } from "../replies";
 import { sessionAddress } from "../session-address";
 import { bridge as client } from "../bridge";
 import { lateTurnNote } from "../late";
 
 const log = logger("idfon.agent");
-
-const MIME_BY_EXTENSION: Record<string, string> = {
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
-  webp: "image/webp", pdf: "application/pdf", txt: "text/plain",
-  md: "text/markdown", json: "application/json", csv: "text/csv",
-  html: "text/html", svg: "image/svg+xml", wav: "audio/wav",
-  mp3: "audio/mpeg", ogg: "audio/ogg", mp4: "video/mp4",
-};
-
-/// The attachment's file name, from its envelope's `name=` line.
-function attachmentName(text: string): string {
-  return /(?:^|\n)name=([^\n]+)/.exec(text)?.[1]?.trim() ?? "";
-}
-
-/// Media type from a file name, so an image (e.g. a screenshot) reaches the
-/// model as an image, a text file as text, and neither as an opaque blob.
-function mediaTypeForName(name: string): string {
-  const ext = name.toLowerCase().split(".").pop() ?? "";
-  return MIME_BY_EXTENSION[ext] ?? "application/octet-stream";
-}
 
 type TurnIn = {
   message_id: string;
@@ -62,27 +43,6 @@ type TurnIn = {
 
 const MAX_CONTEXT_CHARS = 4096;
 
-type SessionMember = {
-  messageId: string;
-  peerId: string;
-  endpointId: string;
-};
-
-/**
- * Where a session's replies go, saved with the session: a run Eve resumes
- * after a restart still answers its caller. `messageId` is the holder's reply
- * key for the member's latest turn; the holder journals the peer behind it.
- */
-type RouteState = {
-  conversation: string | null;
-  lastPeerId: string | null;
-  turnMessageId: string | null;
-  members: Record<string, SessionMember>;
-  // Approval interactions opened in the session, so their settlement reports
-  // as an authorization status rather than an input answer.
-  approvals: string[];
-};
-
 const INITIAL_STATE: RouteState = {
   conversation: null,
   lastPeerId: null,
@@ -92,9 +52,6 @@ const INITIAL_STATE: RouteState = {
 };
 
 type Ctx = { state: RouteState };
-
-// carried-state: scope=process, ends=each reply settles (it only orders deliveries; a failure is caught)
-let replyTail: Promise<void> = Promise.resolve();
 
 /**
  * Eve's delivery idempotency key for a turn: a turn the holder sends again
@@ -130,41 +87,6 @@ function authFor(
 }
 
 const bridge = client.post;
-const bridgeRetry = client.retry;
-
-// Send one reply to the session's caller(s): the model's text plus every
-// envelope tools emitted this turn (the outbox), in tool-call order. Tools
-// deliver; the model never writes envelope syntax (docs/reply-blocks.md).
-async function deliverReply(sessionId: string, target: RouteState, message: string) {
-  // Client-facing envelopes emitted by tools (speak/point/show) ride the
-  // reply in tool-call order, so delivery never depends on the model
-  // echoing them (docs/voice-multimodal.md).
-  const emitted = drainEnvelopes(sessionId);
-  const text = [escapeEnvelopes(message), ...emitted].filter(Boolean).join("\n");
-  if (!text) return;
-  const members = Object.values(target.members);
-  if (members.length === 0) {
-    log.warn("reply dropped: no members", {
-      session: sessionId, conversation: target.conversation, turn: target.turnMessageId,
-    });
-  }
-  const delivery = replyTail.then(async () => {
-    for (const member of members) {
-      await bridgeRetry("/reply", {
-        // The holder uses this as the IPC correlation key. Add the recipient
-        // so fan-out replies from one Eve turn cannot collide.
-        // It sends another member's copy only to a current room member.
-        in_reply_to: `${member.messageId}|${target.turnMessageId ?? member.messageId}|${member.peerId}`,
-        peer_id: member.peerId,
-        endpoint_id: member.endpointId,
-        conversation: target.conversation ?? undefined,
-        text,
-      });
-    }
-  });
-  replyTail = delivery.catch(() => {});
-  await delivery;
-}
 
 /** The bridge's secret header matches this instance's. No secret, no access. */
 function authorized(request: Request): boolean {

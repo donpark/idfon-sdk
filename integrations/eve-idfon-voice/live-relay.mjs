@@ -68,6 +68,34 @@ function wavWrap(pcm) {
   return Buffer.concat([header, pcm]);
 }
 
+/// The longest wait for a provider's answer, and then for more of it. One that
+/// takes a request and goes quiet would otherwise hold up every later turn of
+/// the call (fetch alone waits five minutes).
+const PROVIDER_QUIET_MS = Number(process.env.IDFON_RELAY_PROVIDER_QUIET_MS) || 20_000;
+
+async function providerFetch(url, { signal, ...init }) {
+  const quiet = new AbortController();
+  let timer;
+  const heard = () => {
+    clearTimeout(timer);
+    const error = new Error(`no answer from ${new URL(url).host} in ${PROVIDER_QUIET_MS} ms`);
+    timer = setTimeout(() => quiet.abort(error), PROVIDER_QUIET_MS);
+  };
+  heard();
+  try {
+    const response = await fetch(url, { ...init, signal: signal ? AbortSignal.any([signal, quiet.signal]) : quiet.signal });
+    const body = response.body?.pipeThrough(new TransformStream({
+      transform(chunk, out) { heard(); out.enqueue(chunk); },
+      flush() { clearTimeout(timer); },
+    }));
+    if (!body) clearTimeout(timer);
+    return new Response(body ?? null, { status: response.status, headers: response.headers });
+  } catch (error) {
+    clearTimeout(timer);
+    throw error;
+  }
+}
+
 async function transcribe(pcm, signal) {
   const cfg = engine.stt || {};
   const base = (cfg.base_url || "https://ai-gateway.vercel.sh/v1").replace(/\/$/, "");
@@ -79,7 +107,7 @@ async function transcribe(pcm, signal) {
     const host = (cfg.base_url || "https://api.deepgram.com").replace(/\/$/, "");
     const params = new URLSearchParams({ model: cfg.stt_model || "nova-3", smart_format: "true" });
     if (lang) params.set("language", lang.split("-")[0]);
-    const response = await fetch(`${host}/v1/listen?${params}`, {
+    const response = await providerFetch(`${host}/v1/listen?${params}`, {
       method: "POST",
       headers: {
         authorization: `Token ${apiKey({ ...cfg, api_key_env: cfg.api_key_env || "DEEPGRAM_API_KEY" })}`,
@@ -97,7 +125,7 @@ async function transcribe(pcm, signal) {
   form.append("model", cfg.stt_model || "openai/whisper-1");
   if (lang) form.append("language", lang.split("-")[0]);
   const key = apiKey(cfg);
-  const response = await fetch(`${base}/audio/transcriptions`, {
+  const response = await providerFetch(`${base}/audio/transcriptions`, {
     method: "POST", headers: key ? { authorization: `Bearer ${key}` } : {}, body: form, signal,
   });
   if (!response.ok) throw new Error(`stt HTTP ${response.status}: ${await response.text()}`);
@@ -108,7 +136,7 @@ async function synthesize(text, signal) {
   const cfg = engine.tts || {};
   const base = (cfg.base_url || "https://ai-gateway.vercel.sh/v1").replace(/\/$/, "");
   const key = apiKey(cfg);
-  const response = await fetch(`${base}/audio/speech`, {
+  const response = await providerFetch(`${base}/audio/speech`, {
     method: "POST",
     headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
     body: JSON.stringify({
@@ -206,7 +234,7 @@ function normalizePcm(pcm) {
 async function elevenLabsStream(cfg, text, signal) {
   const base = (cfg.base_url || "https://api.elevenlabs.io/v1").replace(/\/$/, "");
   const url = `${base}/text-to-speech/${cfg.voice}?output_format=pcm_${RATE}`;
-  const response = await fetch(url, {
+  const response = await providerFetch(url, {
     method: "POST",
     headers: { "xi-api-key": apiKey(cfg), "content-type": "application/json" },
     body: JSON.stringify({
@@ -225,24 +253,55 @@ async function elevenLabsStream(cfg, text, signal) {
   return response.body.getReader();
 }
 
-/// Deepgram Aura TTS: raw linear16 at RATE, streamed as it synthesizes.
+/// Deepgram Aura TTS: raw linear16 at RATE, streamed as it synthesizes. Aura
+/// refuses more than 2000 characters, so a longer reply goes piece by piece.
+const DEEPGRAM_MAX_CHARS = 1_900;
+
 async function deepgramStream(cfg, text, signal) {
   const host = (cfg.base_url || "https://api.deepgram.com").replace(/\/$/, "");
   const params = new URLSearchParams({
     model: cfg.voice || "aura-2-thalia-en",
     encoding: "linear16", sample_rate: String(RATE), container: "none",
   });
-  const response = await fetch(`${host}/v1/speak?${params}`, {
-    method: "POST",
-    headers: {
-      authorization: `Token ${apiKey({ ...cfg, api_key_env: cfg.api_key_env || "DEEPGRAM_API_KEY" })}`,
-      "content-type": "application/json",
+  const speak = async (piece) => {
+    const response = await providerFetch(`${host}/v1/speak?${params}`, {
+      method: "POST",
+      headers: {
+        authorization: `Token ${apiKey({ ...cfg, api_key_env: cfg.api_key_env || "DEEPGRAM_API_KEY" })}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ text: piece }),
+      signal,
+    });
+    if (!response.ok || !response.body) throw new Error(`tts HTTP ${response.status}: ${await response.text()}`);
+    return response.body.getReader();
+  };
+  const pieces = speechPieces(text, DEEPGRAM_MAX_CHARS);
+  let reader = await speak(pieces.shift());
+  return {
+    async read() {
+      for (;;) {
+        const part = await reader.read();
+        if (!part.done || !pieces.length) return part;
+        reader = await speak(pieces.shift());
+      }
     },
-    body: JSON.stringify({ text }),
-    signal,
-  });
-  if (!response.ok || !response.body) throw new Error(`tts HTTP ${response.status}: ${await response.text()}`);
-  return response.body.getReader();
+  };
+}
+
+/// `text` in pieces of at most `max` characters, cut after a sentence, else
+/// between words, else anywhere.
+function speechPieces(text, max) {
+  const pieces = [];
+  let rest = text.trim();
+  while (rest.length > max) {
+    const head = rest.slice(0, max);
+    const sentence = Math.max(...[". ", "! ", "? ", "\n"].map((end) => head.lastIndexOf(end)));
+    const cut = (sentence > 0 ? sentence : head.lastIndexOf(" ")) + 1 || max;
+    pieces.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  return [...pieces, rest];
 }
 
 /// The providers whose PCM streams (cached cues + paced streamed replies);
@@ -352,6 +411,8 @@ async function speakStreamed(cfg, text, call, signal) {
 /// The spoken form of a reply: `IDFON-SPEAK/1` carries it in its `text` field
 /// (docs/voice-multimodal.md); every other IDFON-*/1 envelope block is markup
 /// that must never be read aloud (hearing it read is the 'countdown' gibberish).
+/// One is its header and a line of JSON, or `key=value` lines (a file's
+/// ticket, an invite), which go to the end: tools' envelopes come last.
 function spokenText(reply) {
   const speak = /IDFON-SPEAK\/1\s*\n(\{[^\n]*\})/.exec(reply);
   if (speak) {
@@ -360,12 +421,19 @@ function spokenText(reply) {
       if (t) return String(t).trim();
     } catch { /* fall through to stripping */ }
   }
-  return reply.replace(/IDFON-[A-Z-]+\/1\s*\n\{[^\n]*\}/g, "").trim();
+  // The name's length is bounded: "IDFON-IDFON-…" took time by its square.
+  return reply
+    .replace(/IDFON-[A-Z-]{1,32}\/\d+\s*\n\{[^\n]*\}/g, "")
+    .replace(/(?:^|\n)IDFON-[A-Z-]{1,32}\/\d+[ \t\r]*(?:\n[\s\S]*)?$/, "")
+    .trim();
 }
 
 // Energy endpointer (|s16| > 300, 800 ms quiet tail), mirroring idfon-voice.
 const THRESHOLD = 300;
 const QUIET_FRAMES = (RATE * 0.8);
+/// A line that is never quiet (music, a street) ends its turn here: it would
+/// otherwise never be answered, and its audio would pile up for the whole call.
+const MAX_UTTERANCE_MS = Number(process.env.IDFON_RELAY_MAX_UTTERANCE_MS) || 120_000;
 function isLoud(pcm) {
   for (let i = 0; i + 1 < pcm.length; i += 2) {
     const sample = pcm.readInt16LE(i);
@@ -741,7 +809,8 @@ async function onFrame(frame) {
   call.utterance = Buffer.concat([call.utterance, pcm]);
   const decisions = call.ownsModels && tyger ? await tyger.push(pcm) : [];
   if (call.ended) return;
-  const tygerEnd = decisions.includes("endpoint");
+  const turnEnd = decisions.includes("endpoint")
+    || (call.utterance.length / 2 / RATE) * 1000 >= MAX_UTTERANCE_MS;
   if (decisions.includes("backchannel") || decisions.includes("barge")) {
     log.info("tyger", { decisions: decisions.join(",") });
   }
@@ -759,11 +828,11 @@ async function onFrame(frame) {
       call.bargePending = false;
       stopSpeaking(call, "bcd floor_take");
     }
-    if (!tygerEnd) return;
+    if (!turnEnd) return;
   }
-  if (!call.speaking && !tygerEnd) { call.utterance = Buffer.alloc(0); return; }
+  if (!call.speaking && !turnEnd) { call.utterance = Buffer.alloc(0); return; }
   call.quiet += pcm.length / 2;
-  if (call.quiet < QUIET_FRAMES && !tygerEnd) return;
+  if (call.quiet < QUIET_FRAMES && !turnEnd) return;
   call.speaking = false;
   call.quiet = 0;
   const speech = call.utterance;

@@ -1350,6 +1350,7 @@ dependencies = [
  "idfon-h3",
  "idfon-media",
  "idfon-protocol",
+ "idfon-stress",
  "idfon-telemetry",
  "idfon-voice",
  "iroh",
@@ -2124,6 +2125,7 @@ dependencies = [
  "idfon-client",
  "idfon-config",
  "idfon-protocol",
+ "idfon-stress",
  "idfon-telemetry",
  "serde_json",
 ]
@@ -2267,6 +2269,10 @@ dependencies = [
  "quick-xml",
  "serde_json",
 ]
+
+[[package]]
+name = "idfon-stress"
+version = "0.20.0"
 
 [[package]]
 name = "idfon-telemetry"

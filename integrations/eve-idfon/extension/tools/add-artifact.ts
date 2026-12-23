@@ -2,6 +2,7 @@ import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 
+import { mediaTypeForName } from "../attachment";
 import { bridge } from "../bridge";
 import { envelopes } from "../envelopes";
 import { emitEnvelope } from "../outbox";
@@ -21,19 +22,6 @@ function inferKind(mime: string): Kind {
   if (mime.includes("html")) return "html";
   if (mime.includes("json") || mime.includes("csv")) return "data";
   return "document";
-}
-
-const MIME_BY_EXTENSION: Record<string, string> = {
-  md: "text/markdown", txt: "text/plain", json: "application/json",
-  csv: "text/csv", html: "text/html", svg: "image/svg+xml",
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp",
-  gif: "image/gif", pdf: "application/pdf", wav: "audio/wav",
-  mp3: "audio/mpeg", ogg: "audio/ogg", mp4: "video/mp4",
-};
-
-function inferMime(title: string): string {
-  const ext = title.toLowerCase().split(".").pop() ?? "";
-  return MIME_BY_EXTENSION[ext] ?? "text/plain";
 }
 
 export default defineTool({
@@ -62,7 +50,7 @@ export default defineTool({
       throw new Error("add_artifact needs content or path");
     }
 
-    const resolvedMime = mime ?? inferMime(title);
+    const resolvedMime = mime ?? mediaTypeForName(title, "text/plain");
     const blob = await bridge.putBlob(bytes.toString("base64"));
 
     const artifactId = randomUUID();

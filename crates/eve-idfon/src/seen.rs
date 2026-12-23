@@ -75,6 +75,11 @@ impl SeenMessages {
         Seen::New
     }
 
+    /// `key`'s message was not taken after all: its next copy is new.
+    pub fn forget(&mut self, key: &SeenKey) {
+        self.entries.remove(key);
+    }
+
     fn expire(&mut self, now: Instant) {
         while let Some((key, at)) = self.order.front() {
             if now.saturating_duration_since(*at) < SEEN_TTL {
@@ -113,6 +118,20 @@ mod tests {
         assert_eq!(seen.admit(key(1), "other", now), Seen::Conflict);
         // Keys are per sender.
         assert_eq!(seen.admit(("other-peer".into(), "key-1".into()), "x", now), Seen::New);
+    }
+
+    #[test]
+    fn a_message_that_was_not_taken_can_come_again() {
+        let mut seen = SeenMessages::default();
+        let now = Instant::now();
+        assert_eq!(seen.admit(key(1), "hello", now), Seen::New);
+        // The turn could not be saved (a full disk): its sender tries again.
+        seen.forget(&key(1));
+        let later = now + Duration::from_secs(1);
+        assert_eq!(seen.admit(key(1), "hello", later), Seen::New);
+        assert_eq!(seen.admit(key(1), "hello", later), Seen::Duplicate);
+        // The first copy's slot ends without taking the second one's with it.
+        assert_eq!(seen.admit(key(1), "hello", now + SEEN_TTL), Seen::Duplicate);
     }
 
     #[test]

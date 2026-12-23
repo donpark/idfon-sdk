@@ -77,7 +77,7 @@ idfon identity list            # one you; contacts get tags instead
 idfon tag add bob Work         # tags decide what contacts see (presence, photo)
 idfon card send bob "Lunch?" --action yes=Yes --action no=No --wait   # buttons; prints the answer
 idfon peer list
-idfon peer add <endpoint-id-or-address> --name bob
+idfon peer add bob.vcf --name bob   # a card (`idfon contact export`), an idfon://add link or a ticket
 
 # Store data and retrieve it by ticket
 idfon put recording.wav > ticket.txt
@@ -132,8 +132,8 @@ idfon mcp listen --to <peer>
 idfon shutdown
 ```
 
-Someone who adds you without being your contact reaches you as a **contact
-request**: their plain-text messages are held (capped) and nothing is accepted
+Someone who adds you without being your contact, or whom you know only from a
+group, reaches you as a **contact request**: their plain-text messages are held (capped) and nothing is accepted
 automatically. `idfon request list` shows them, `idfon request accept REQ
 [--name N] [--conversation ROOM]` adds the sender and delivers the held
 messages as ordinary `message.received` events, and `idfon request decline REQ
