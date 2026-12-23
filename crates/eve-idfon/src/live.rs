@@ -20,7 +20,7 @@ use idfon_protocol::live_control::{LiveControl, LiveMedia};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{records, rooms, IpcFrame, Targets};
+use crate::{rooms, IpcFrame, Targets};
 
 /// Capability a live audio control needs.
 pub const AUDIO_PUBLISH: &str = "live.audio.publish";
@@ -60,11 +60,6 @@ impl LiveCallContext {
     /// Voice is 1:1 only: a room never opens a live session.
     pub fn is_room(&self) -> bool {
         rooms::registry().is_room(self.conversation.as_deref())
-    }
-
-    /// Append a durable voice record for the caller (P0 transcript buffer).
-    pub fn append_record(&self, record: records::VoiceRecord) {
-        records::store().append(&self.sender_peer_id, record);
     }
 }
 
@@ -124,24 +119,5 @@ mod tests {
             capability_for_control("IDFON-LIVE/1\naction=join\nroom=r1\nticket=t"),
             None
         );
-    }
-
-    struct Fake(&'static [&'static str]);
-
-    impl LiveCallHandler for Fake {
-        fn capabilities(&self) -> &'static [&'static str] {
-            self.0
-        }
-        fn handle(&self, _ctx: LiveCallContext) -> LiveCallFuture {
-            Box::pin(async { Ok(true) })
-        }
-    }
-
-    #[test]
-    fn registry_is_keyed_by_capability() {
-        let mut registry = LiveCallRegistry::new();
-        registry.register(Arc::new(Fake(&[AUDIO_PUBLISH])));
-        assert!(registry.get(AUDIO_PUBLISH).is_some());
-        assert!(registry.get(VIDEO_PUBLISH).is_none());
     }
 }

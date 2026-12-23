@@ -101,26 +101,6 @@ impl Schedule {
         }
         best
     }
-
-    /// When the next slot starts, for the record. None when nothing is queued.
-    pub fn next_after(&self, now: NaiveDateTime) -> Option<NaiveDateTime> {
-        let mut next: Option<NaiveDateTime> = None;
-        for date in [Some(now.date()), now.date().checked_add_days(Days::new(1))]
-            .into_iter()
-            .flatten()
-        {
-            for slot in &self.slots {
-                if !slot.starts_on(date) {
-                    continue;
-                }
-                let start = date.and_time(slot.at);
-                if start > now && next.is_none_or(|next| start < next) {
-                    next = Some(start);
-                }
-            }
-        }
-        next
-    }
 }
 
 impl Slot {
@@ -245,17 +225,6 @@ mod tests {
         )
         .expect("schedule");
         assert!(weekdays_only.active(at(4, 8, 0)).is_none());
-    }
-
-    #[test]
-    fn reports_the_next_start() {
-        let schedule = schedule();
-        assert_eq!(schedule.next_after(at(2, 8, 0)), Some(at(2, 19, 30)));
-        assert_eq!(schedule.next_after(at(2, 20, 0)), Some(at(2, 23, 0)));
-        // Monday 23:30: Tuesday's every-day 19:30 comes first; the Monday-only
-        // 07:00 start is a week out.
-        assert_eq!(schedule.next_after(at(2, 23, 30)), Some(at(3, 19, 30)));
-        assert_eq!(schedule.next_after(at(3, 20, 0)), Some(at(4, 19, 30)));
     }
 
     #[test]

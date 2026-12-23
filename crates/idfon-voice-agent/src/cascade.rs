@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use idfon_voice::{
-    is_cancellable, normalize_for_speech, AudioFormat, AudioSink, BargeInController, EchoSuppressor, EndpointEvent,
-    Endpointer, MessageDelta, PcmChunk, StreamingSpeaker, SttSession, VoiceEngine,
+    is_cancellable, normalize_for_speech, AudioFormat, AudioSink, EchoSuppressor, EndpointEvent, Endpointer,
+    MessageDelta, PcmChunk, StreamingSpeaker, SttSession, VoiceEngine,
 };
 use serde_json::Value;
 use tokio::time::MissedTickBehavior;
@@ -90,7 +90,7 @@ impl CascadeBackend {
         // F6 barge-in state: the counter-based controller, the echo filter over
         // the text being spoken, the turn currently playing, and the turns a
         // barge-in cancelled (their remaining deltas are dropped).
-        let mut bargein = BargeInController::new();
+        let mut speaking = false;
         let mut echo = EchoSuppressor::new();
         let mut played_text = String::new();
         let mut current_turn: Option<String> = None;
@@ -106,7 +106,7 @@ impl CascadeBackend {
                     caller_frames += 1;
                     let ears = ears.as_mut().expect("the holder runs STT");
                     if ears.hear(&pcm)? {
-                        let playing = bargein.is_playing();
+                        let playing = speaking;
                         let started = Instant::now();
                         if let Some(text) = ears.utterance()? {
                             let text = text.trim().to_string();
@@ -135,9 +135,8 @@ impl CascadeBackend {
                                         // cancels: flush the return queue, drop the
                                         // rest of the turn, record what played, and
                                         // queue the caller's new turn.
-                                        bargein.barge_in();
+                                        speaking = false;
                                         if let Some(turn) = current_turn.take() {
-                                            bargein.record_truncation(turn.as_str(), played_text.as_str());
                                             media.bridge.record_playback_truncated(&turn, &played_text);
                                             cancelled.insert(turn);
                                         }
@@ -165,12 +164,11 @@ impl CascadeBackend {
                 Some(text) = media.caller_text.recv(), if !stt_server => {
                     let text = text.trim().to_string();
                     if !text.is_empty()
-                        && !matches!(caller_decision(&text, bargein.is_playing(), false), CallerDecision::Ignore)
+                        && !matches!(caller_decision(&text, speaking, false), CallerDecision::Ignore)
                     {
-                        if bargein.is_playing() {
-                            bargein.barge_in();
+                        if speaking {
+                            speaking = false;
                             if let Some(turn) = current_turn.take() {
-                                bargein.record_truncation(turn.as_str(), played_text.as_str());
                                 media.bridge.record_playback_truncated(&turn, &played_text);
                                 cancelled.insert(turn);
                             }
@@ -221,7 +219,7 @@ impl CascadeBackend {
                         // multi-clause answer is never truncated; the provider
                         // still streams the audio as it synthesizes.
                         if let Ok(mut started) = reply_started.lock() { *started = Instant::now(); }
-                        bargein.playback_started();
+                        speaking = true;
                         current_turn = Some(turn_id.clone());
                         let normalized = normalize_for_speech(&spoken);
                         played_text.clear();
@@ -266,7 +264,7 @@ impl CascadeBackend {
                     // queue has drained; keep the turn/text until then so a
                     // drain-window barge-in can still record truncation.
                     if media.audio.is_empty() {
-                        bargein.playback_ended();
+                        speaking = false;
                         current_turn = None;
                         played_text.clear();
                         echo.clear_spoken();
@@ -276,8 +274,8 @@ impl CascadeBackend {
                     if media.stop.load(Ordering::Relaxed) { break; }
                     // The reply ended but its audio is still draining; close the
                     // barge-in playback window when the queue empties.
-                    if bargein.is_playing() && media.audio.is_empty() {
-                        bargein.playback_ended();
+                    if speaking && media.audio.is_empty() {
+                        speaking = false;
                         current_turn = None;
                         played_text.clear();
                         echo.clear_spoken();
@@ -536,7 +534,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use anyhow::anyhow;
-    use idfon_voice::{StubVoiceEngine, TranscriptEvent, TtsSession};
+    use idfon_voice::{TranscriptEvent, TtsSession};
     use tokio::sync::mpsc;
 
     /// An engine whose first `bad` STT sessions, and first `bad` replies, fail.
@@ -572,15 +570,46 @@ mod tests {
             }))
         }
 
-        fn tts(&self, voice: &str, format: AudioFormat) -> Result<Box<dyn TtsSession>> {
+        fn tts(&self, _voice: &str, format: AudioFormat) -> Result<Box<dyn TtsSession>> {
             if self.replies.fetch_add(1, Ordering::Relaxed) < self.bad {
                 return Err(anyhow!("no speech today"));
             }
-            StubVoiceEngine.tts(voice, format)
+            Ok(Box::new(OneChunk(format)))
         }
 
         fn endpointer(&self, format: AudioFormat) -> Result<Box<dyn Endpointer>> {
-            StubVoiceEngine.endpointer(format)
+            Ok(Box::new(QuietEnds { format, quiet: 0 }))
+        }
+    }
+
+    /// One chunk of silence for each text it is given.
+    struct OneChunk(AudioFormat);
+
+    impl TtsSession for OneChunk {
+        fn push_text(&mut self, _delta: &str) -> Result<Vec<PcmChunk>> {
+            Ok(vec![PcmChunk::silence(self.0, 2_400)])
+        }
+
+        fn finish(&mut self) -> Result<Vec<PcmChunk>> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// 800 ms of silence end the turn.
+    struct QuietEnds {
+        format: AudioFormat,
+        quiet: usize,
+    }
+
+    impl Endpointer for QuietEnds {
+        fn push(&mut self, pcm: &[i16]) -> Result<Option<EndpointEvent>> {
+            let loud = pcm.iter().any(|sample| *sample != 0);
+            self.quiet = if loud { 0 } else { self.quiet + pcm.len() };
+            Ok((self.quiet >= self.format.sample_rate as usize * 8 / 10).then_some(EndpointEvent::SpeechEnded))
+        }
+
+        fn reset(&mut self) {
+            self.quiet = 0;
         }
     }
 

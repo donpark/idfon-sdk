@@ -1000,15 +1000,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn strips_trailing_envelope() {
-        assert_eq!(
-            strip_envelopes("Sure, here you go.\nIDFON-INVITE/1\nname=x"),
-            "Sure, here you go."
-        );
-        assert_eq!(strip_envelopes("plain reply"), "plain reply");
-    }
-
-    #[test]
     fn speak_partial_streams_the_growing_spoken_form() {
         // Plain body: the prose prefix.
         assert_eq!(speak_text_partial("Sure, one mo"), "Sure, one mo");

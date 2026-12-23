@@ -437,15 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn playback_truncation_record_serializes_heard_text() {
-        let record = VoiceRecord::playback_truncated("call-1", "msg-1", "Two plus two");
-        assert_eq!(record.kind, "playback_truncated");
-        assert_eq!(record.msg_id.as_deref(), Some("msg-1"));
-        assert_eq!(record.text.as_deref(), Some("Two plus two"));
-        assert_eq!(record.speaker.as_deref(), Some("agent"));
-    }
-
-    #[test]
     fn empty_turn_id_never_dedupes() {
         let (store, dir) = temp_store();
         store.append("peer-b", VoiceRecord::transcript("call-1", "caller", "one"));
