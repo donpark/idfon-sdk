@@ -406,6 +406,31 @@ def check_files(call, binary, socket, phone_socket, files_dir, outside):
     is_error, text = call("get", {"ticket": ticket, "out": outside})
     assert is_error and "saved only in" in text, text
     assert open(outside).read() == before, "a refused save left the file alone"
+    # A card saved in the folder is read back by the same name.
+    is_error, text = call("contact_export", {"peer": "carol", "out": "carol.vcf"})
+    assert not is_error, text
+    for name, arguments in (
+        ("contact_import", {"file": "carol.vcf"}),
+        ("peer_add", {"input": "carol.vcf", "name": "carol"}),
+    ):
+        is_error, text = call(name, arguments)
+        assert not is_error, (name, text)
+
+
+def children(pid):
+    """The processes `pid` started."""
+    found = subprocess.run(["pgrep", "-P", str(pid)], capture_output=True, text=True).stdout
+    return [int(line) for line in found.split()]
+
+
+def wait_for(what, condition):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        result = condition()
+        if result:
+            return result
+        time.sleep(0.05)
+    raise AssertionError(what)
 
 
 def run_server_drive(binary, socket, phone_socket, files_dir, outside):
@@ -488,7 +513,31 @@ def run_server_drive(binary, socket, phone_socket, files_dir, outside):
         assert is_error and "no data on stdin" in text, text
 
         is_error, text = call("send", {"peer": "bob", "message": "hi from mcp"})
-        assert not is_error and "sent to bob" in text, text
+        assert not is_error and "queued for bob" in text, text
+
+        # A cancelled call: its process ends and it gets no response, so the
+        # next line is the next request's.
+        def start(rid, name, arguments):
+            params = {"name": name, "arguments": arguments, "_meta": client_meta()}
+            line = json.dumps({"jsonrpc": "2.0", "id": rid, "method": "tools/call", "params": params})
+            proc.stdin.write((line + "\n").encode())
+            return wait_for(f"{name} never started", lambda: children(proc.pid))[0]
+
+        start("cancel-me", "card_wait", {"peer": "bob", "timeout": "5m"})
+        proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"cancel-me"}}\n')
+        wait_for("a cancelled call runs on", lambda: not children(proc.pid))
+        listing = request({"jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {}})
+        assert listing["id"] == 5, listing
+        # The client goes away while a call waits: its process goes too.
+        waiting = start(6, "answer", {"timeout": "5m", "out": "call.wav"})
+        proc.stdin.close()
+        proc.wait(timeout=10)
+        try:
+            os.kill(waiting, 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError("a call outlived its client")
     finally:
         if proc.stdin:
             proc.stdin.close()

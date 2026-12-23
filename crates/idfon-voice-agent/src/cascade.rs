@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use idfon_voice::{
     is_cancellable, normalize_for_speech, AudioFormat, AudioSink, BargeInController, EchoSuppressor, EndpointEvent,
-    MessageDelta, PcmChunk, StreamingSpeaker, VoiceEngine,
+    Endpointer, MessageDelta, PcmChunk, StreamingSpeaker, SttSession, VoiceEngine,
 };
 use serde_json::Value;
 use tokio::time::MissedTickBehavior;
@@ -55,16 +55,12 @@ impl CascadeBackend {
         let format = self.format;
         let stt_server = self.stt_server;
         let tts_server = self.tts_server;
-        let mut stt = if stt_server {
-            Some(self.engine.stt(format)?)
+        let mut ears = if stt_server {
+            Some(Ears::new(Arc::clone(&self.engine), format)?)
         } else {
             None
         };
-        let mut endpointer = if stt_server {
-            Some(self.engine.endpointer(format)?)
-        } else {
-            None
-        };
+        let mut unspoken = 0u32; // replies in a row that couldn't be said
         let mut tick = tokio::time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -107,13 +103,11 @@ impl CascadeBackend {
                 item = media.caller.recv(), if stt_server => {
                     let Some(pcm) = item else { break };
                     caller_frames += 1;
-                    let stt = stt.as_mut().expect("stt session");
-                    let endpointer = endpointer.as_mut().expect("endpointer");
-                    let _ = stt.push(&pcm);
-                    if let Some(EndpointEvent::SpeechEnded) = endpointer.push(&pcm)? {
+                    let ears = ears.as_mut().expect("the holder runs STT");
+                    if ears.hear(&pcm)? {
                         let playing = bargein.is_playing();
                         let started = Instant::now();
-                        if let Some(text) = stt.flush()? {
+                        if let Some(text) = ears.utterance()? {
                             let text = text.trim().to_string();
                             if !text.is_empty() && !echo.is_echo(&text) {
                                 match caller_decision(&text, playing, false) {
@@ -264,13 +258,18 @@ impl CascadeBackend {
                         played_text.clear();
                         played_text.push_str(&normalized);
                         echo.set_spoken(&played_text);
-                        let mut whole = StreamingSpeaker::new(
-                            self.engine.tts_with_sink("default", format, sink.clone())?,
-                        );
-                        let chunks = whole.push(MessageDelta::new("reply", 0, 0, &normalized))?;
-                        emit(chunks, &sink);
-                        let tail = whole.finish()?;
-                        emit(tail, &sink);
+                        // A reply that can't be said still shows as text
+                        // below, and the call goes on.
+                        match say(self.engine.as_ref(), format, &sink, &normalized) {
+                            Ok(()) => unspoken = 0,
+                            Err(error) => {
+                                unspoken += 1;
+                                tracing::warn!(target: "idfon.voice", error = %format!("{error:#}"), unspoken, "reply not spoken");
+                                if unspoken >= MAX_FAILURES {
+                                    return Err(error.context("speech synthesis keeps failing"));
+                                }
+                            }
+                        }
                     }
                     let (stt_ms, caller_audio_ms) = pending.take().unwrap_or((0, 0));
                     let mut metrics = TurnMetrics {
@@ -329,10 +328,107 @@ impl CascadeBackend {
     }
 }
 
-fn emit(chunks: Vec<PcmChunk>, sink: &AudioSink) {
-    for chunk in chunks {
-        sink(chunk);
+/// Failures in a row that end a call. A provider that drops one session, or
+/// one reply, doesn't.
+const MAX_FAILURES: u32 = 5;
+/// Two failures further apart than this are not in a row.
+const FAILURE_GAP: Duration = Duration::from_secs(30);
+/// Between attempts at a session after the first retry, which is at once.
+const REOPEN_AFTER: Duration = Duration::from_secs(1);
+
+/// The caller's speech recognition. Providers close a session on their own (a
+/// time limit, a restart, a lost connection), so one that fails is opened
+/// again. What was said into the old session is lost; the call is not.
+struct Ears {
+    engine: Arc<dyn VoiceEngine>,
+    format: AudioFormat,
+    /// `None` until the next frame opens one.
+    session: Option<Box<dyn SttSession>>,
+    endpointer: Box<dyn Endpointer>,
+    failures: u32,
+    last_failure: Option<Instant>,
+}
+
+impl Ears {
+    fn new(engine: Arc<dyn VoiceEngine>, format: AudioFormat) -> Result<Self> {
+        Ok(Self {
+            endpointer: engine.endpointer(format)?,
+            engine,
+            format,
+            session: None,
+            failures: 0,
+            last_failure: None,
+        })
     }
+
+    /// Takes a caller frame; true when it ended an utterance.
+    fn hear(&mut self, pcm: &[i16]) -> Result<bool> {
+        self.listen(pcm)?;
+        Ok(matches!(self.endpointer.push(pcm)?, Some(EndpointEvent::SpeechEnded)))
+    }
+
+    /// The utterance [`Ears::hear`] saw the end of.
+    fn utterance(&mut self) -> Result<Option<String>> {
+        match self.session.as_mut().map(|session| session.flush()) {
+            Some(Ok(text)) => {
+                self.failures = 0;
+                Ok(text)
+            }
+            Some(Err(error)) => self.failed(error).map(|()| None),
+            None => Ok(None),
+        }
+    }
+
+    fn listen(&mut self, pcm: &[i16]) -> Result<()> {
+        // A failed frame goes to the next session, unless that one is due later.
+        while self.session.is_some() || self.may_open() {
+            let session = match &mut self.session {
+                Some(session) => session,
+                None => match self.engine.stt(self.format) {
+                    Ok(session) => self.session.insert(session),
+                    Err(error) => {
+                        self.failed(error)?;
+                        continue;
+                    }
+                },
+            };
+            match session.push(pcm) {
+                Ok(_) => return Ok(()),
+                Err(error) => self.failed(error)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn may_open(&self) -> bool {
+        self.failures < 2 || self.last_failure.is_none_or(|at| at.elapsed() >= REOPEN_AFTER)
+    }
+
+    /// Drops the session; the error, once there were [`MAX_FAILURES`] in a row.
+    fn failed(&mut self, error: anyhow::Error) -> Result<()> {
+        self.session = None;
+        if self.last_failure.is_some_and(|at| at.elapsed() >= FAILURE_GAP) {
+            self.failures = 0;
+        }
+        self.failures += 1;
+        self.last_failure = Some(Instant::now());
+        tracing::warn!(target: "idfon.voice", error = %format!("{error:#}"), failures = self.failures, "speech recognition dropped");
+        if self.failures >= MAX_FAILURES {
+            return Err(error.context("speech recognition keeps failing"));
+        }
+        Ok(())
+    }
+}
+
+/// Speaks one reply into `sink`.
+fn say(engine: &dyn VoiceEngine, format: AudioFormat, sink: &AudioSink, text: &str) -> Result<()> {
+    let mut speaker = StreamingSpeaker::new(engine.tts_with_sink("default", format, sink.clone())?);
+    speaker
+        .push(MessageDelta::new("reply", 0, 0, text))?
+        .into_iter()
+        .for_each(|chunk| sink(chunk));
+    speaker.finish()?.into_iter().for_each(|chunk| sink(chunk));
+    Ok(())
 }
 
 fn samples_ms(chunk: &PcmChunk, format: AudioFormat) -> u64 {
@@ -476,6 +572,164 @@ fn sentence_closed(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use anyhow::anyhow;
+    use idfon_voice::{StubVoiceEngine, TranscriptEvent, TtsSession};
+    use tokio::sync::mpsc;
+
+    /// An engine whose first `bad` STT sessions, and first `bad` replies, fail.
+    struct Flaky {
+        bad: usize,
+        /// STT sessions opened, frames taken by good ones, replies asked for.
+        sessions: AtomicUsize,
+        heard: Arc<AtomicUsize>,
+        replies: AtomicUsize,
+    }
+
+    impl Flaky {
+        fn new(bad: usize) -> Arc<Self> {
+            Arc::new(Self {
+                bad,
+                sessions: AtomicUsize::new(0),
+                heard: Arc::default(),
+                replies: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl VoiceEngine for Flaky {
+        fn name(&self) -> &str {
+            "flaky"
+        }
+
+        fn stt(&self, _format: AudioFormat) -> Result<Box<dyn SttSession>> {
+            let session = self.sessions.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(Session {
+                closed: session < self.bad,
+                heard: Arc::clone(&self.heard),
+            }))
+        }
+
+        fn tts(&self, voice: &str, format: AudioFormat) -> Result<Box<dyn TtsSession>> {
+            if self.replies.fetch_add(1, Ordering::Relaxed) < self.bad {
+                return Err(anyhow!("no speech today"));
+            }
+            StubVoiceEngine.tts(voice, format)
+        }
+
+        fn endpointer(&self, format: AudioFormat) -> Result<Box<dyn Endpointer>> {
+            StubVoiceEngine.endpointer(format)
+        }
+    }
+
+    struct Session {
+        closed: bool,
+        heard: Arc<AtomicUsize>,
+    }
+
+    impl SttSession for Session {
+        fn push(&mut self, _pcm: &[i16]) -> Result<Vec<TranscriptEvent>> {
+            if self.closed {
+                return Err(anyhow!("the provider closed the session"));
+            }
+            self.heard.fetch_add(1, Ordering::Relaxed);
+            Ok(Vec::new())
+        }
+
+        fn finish(&mut self) -> Result<Option<String>> {
+            Ok((!self.closed).then(|| "hello".into()))
+        }
+    }
+
+    const FRAME: [i16; 480] = [1_000; 480];
+
+    #[test]
+    fn a_closed_recognition_session_is_opened_again() {
+        let engine = Flaky::new(1);
+        let mut ears = Ears::new(engine.clone(), AudioFormat::PCM_24K_MONO).unwrap();
+        for _ in 0..3 {
+            assert!(!ears.hear(&FRAME).unwrap());
+        }
+        assert_eq!(engine.sessions.load(Ordering::Relaxed), 2);
+        assert_eq!(engine.heard.load(Ordering::Relaxed), 3, "the frame it failed on too");
+        // 800 ms of quiet end the utterance; the new session has its text.
+        let ended = (0..41).any(|_| ears.hear(&[0; 480]).unwrap());
+        assert!(ended);
+        assert_eq!(ears.utterance().unwrap().as_deref(), Some("hello"));
+        assert_eq!(ears.failures, 0);
+    }
+
+    #[test]
+    fn recognition_that_keeps_failing_ends_the_call() {
+        let engine = Flaky::new(usize::MAX);
+        let mut ears = Ears::new(engine.clone(), AudioFormat::PCM_24K_MONO).unwrap();
+        // One retry at once, the next a while later.
+        for _ in 0..10 {
+            ears.hear(&FRAME).expect("not yet");
+        }
+        assert_eq!(engine.sessions.load(Ordering::Relaxed), 2);
+        let mut frames = 0;
+        let error = loop {
+            ears.last_failure = ears.last_failure.map(|at| at - REOPEN_AFTER);
+            frames += 1;
+            if let Err(error) = ears.hear(&FRAME) {
+                break error;
+            }
+        };
+        assert_eq!(frames + 2, MAX_FAILURES);
+        assert!(
+            format!("{error:#}").contains("the provider closed the session"),
+            "{error:#}"
+        );
+    }
+
+    async fn speaking(bad: usize, replies: u32) -> (Result<()>, bool) {
+        let call = crate::tests::OneCall::new(|_| std::future::ready(idfon_protocol::AckStatus::Accepted)).await;
+        let (_caller, frames) = mpsc::channel(1);
+        let media = call.media(frames);
+        let (audio, stop) = (media.audio.clone(), Arc::clone(&media.stop));
+        for turn in 0..replies {
+            media
+                .bridge
+                .reply_tx
+                .send((format!("t{turn}"), "Hello there.".into()))
+                .unwrap();
+        }
+        let mut backend = CascadeBackend {
+            engine: Flaky::new(bad),
+            provider: "flaky".into(),
+            format: AudioFormat::PCM_24K_MONO,
+            stt_server: false,
+            tts_server: true,
+        };
+        // The caller hangs up once they heard something.
+        let queue = audio.clone();
+        let caller = tokio::spawn(async move {
+            while queue.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+        let result = tokio::time::timeout(Duration::from_secs(20), backend.run_loop(media)).await;
+        caller.abort();
+        (result.expect("the loop ends"), !audio.is_empty())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reply_that_cannot_be_spoken_does_not_end_the_call() {
+        let (result, spoke) = speaking(1, 2).await;
+        result.expect("the call went on");
+        assert!(spoke, "the next reply is spoken");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speech_that_keeps_failing_ends_the_call() {
+        let (result, spoke) = speaking(usize::MAX, MAX_FAILURES).await;
+        let error = result.expect_err("ends the call");
+        assert!(format!("{error:#}").contains("no speech today"), "{error:#}");
+        assert!(!spoke);
+    }
 
     #[test]
     fn cancellable_speech_during_playback_cancels_and_queues() {

@@ -13,10 +13,11 @@ set -eu
 # answer --from (name, unknown, ambiguous; no call connects), request (list/accept/decline --block/unblock: a one-way
 # add held as a contact request), send --text (+ --idempotency-key), send --file,
 # recv (+ --out/--from), put (+ --resource-id/--json), get, events (+ --type),
-# wait, operation (get/wait/cancel), --json envelopes, and documented failure
-# paths (missing peers, bogus tickets/operations, recv timeout). Also: skill,
-# inbox --new, ask (allow / deny / no answer), error hints, and the restart of
-# a stale autostarted daemon.
+# wait, operation (get/wait/cancel), room send, --json envelopes, and documented
+# failure paths (missing peers, bogus tickets/operations, recv timeout, an
+# offline contact). Also: skill, inbox --new, ask (allow / deny / no answer),
+# error hints, a reader of stdout that goes away, and the autostarted daemon:
+# its restart when stale, and Ctrl-C on the command that started it.
 #
 # PASS requires every check to pass; exits non-zero on the first failure.
 
@@ -174,20 +175,27 @@ T=$(Q "$A" access ticket --subject "$B_PID" --capability message.send)
 [ -n "$T" ] && [ "$T" != null ]
 echo "PASS: access ticket prints the ticket"
 # M5: capability names are open namespaced strings, not a fixed enum.
-ok "access allow (open namespaced capability)" Q "$A" access allow --subject "$B_PID" --capability vendor.custom.thing --json
+ok "access allow (open namespaced capability)" Q "$A" access allow --subject "$B_PID" --capability vendor.custom.thing --custom --json
 S=$(Q "$A" access check --subject "$B_PID" --capability vendor.custom.thing --json)
 echo "$S" | jq -e '.result.allowed == true and .result.capability == "vendor.custom.thing"' >/dev/null
 echo "PASS: open namespaced capability round-trips"
+# Without --custom a name idfon doesn't know is a typo: nothing is granted,
+# not even the right names beside it.
+S=$(Q "$A" access grant bob message.receive message.recieve --json || true)
+echo "$S" | jq -e '.ok == false and (.error.message | contains("message.receive"))' >/dev/null
+S=$(Q "$A" access check --subject "$B_PID" --capability message.receive --json)
+echo "$S" | jq -e '.result.allowed == false' >/dev/null
+echo "PASS: access grant refuses a misspelt capability, naming the known ones"
 # Grants resolve PEER to a saved peer and key on its peer id, which is what the
 # daemon's checks look up.
-S=$(Q "$A" access grant bob vendor.by.name --json)
+S=$(Q "$A" access grant bob vendor.by.name --custom --json)
 echo "$S" | jq -e '.result.peer == "bob" and .result.grants[0].grant.subject == "'"$B_PID"'"' >/dev/null
 echo "PASS: access grant by name keys on the peer id"
 # Like an MCP contact, this peer's id (an account id) is not its endpoint id:
 # a grant by endpoint id must land on the peer id.
 M_EP=$(printf '%064d' 7)
 ok "peer add (id differs from endpoint id)" Q "$A" peer add mcp-like --name mcpish --endpoint-id "$M_EP" --json
-S=$(Q "$A" access grant "$M_EP" vendor.by.endpoint --json)
+S=$(Q "$A" access grant "$M_EP" vendor.by.endpoint --custom --json)
 echo "$S" | jq -e '.result.grants[0].grant.subject == "mcp-like"' >/dev/null
 Q "$A" rpc access.check '{"subject":"mcp-like","capability":"vendor.by.endpoint"}' --json | jq -e '.result.allowed == true' >/dev/null
 # The daemon reads a contact's endpoint as the contact (idfon-core
@@ -200,7 +208,7 @@ echo "$S" | jq -e '.ok == false and .error.code == "invalid_request" and .error.
 echo "PASS: access grant to an unknown name fails, naming the next step"
 # A key that is no saved peer yet is granted verbatim (agents grant a holder
 # before its contact is added).
-S=$(Q "$A" access grant "$A_PID" vendor.pre.added --json)
+S=$(Q "$A" access grant "$A_PID" vendor.pre.added --custom --json)
 echo "$S" | jq -e '.result.grants[0].grant.subject == "'"$A_PID"'"' >/dev/null
 echo "PASS: access grant to an unknown key keeps the key"
 # A reference two peers share is refused, never guessed.
@@ -249,6 +257,14 @@ echo "PASS: operation get delivered"
 S=$(Q "$A" operation wait "$OPID" --timeout 1m30s --json)
 echo "$S" | jq -e '.result.operation.status == "delivered"' >/dev/null
 echo "PASS: operation wait terminal"
+S=$(Q "$A" send bob "said in words")
+echo "$S" | grep -q '^queued for bob (op_.*); `idfon operation wait op_'
+echo "PASS: send says queued, and how to see it delivered"
+fails "events --follow after an unknown cursor" Q "$B" events --follow --after cursor-nope
+# A reader that goes away ends the command quietly (it panicked).
+{ Q "$B" events --json 2>"$work/pipe.err"; echo $? >"$work/pipe.status"; } | { exec 0<&-; sleep 1; }
+[ "$(cat "$work/pipe.status")" = 0 ] && [ ! -s "$work/pipe.err" ] || { echo "FAIL: a closed stdout: $(cat "$work/pipe.err")" >&2; exit 1; }
+echo "PASS: a closed stdout ends the command quietly"
 fails "operation get missing" Q "$A" operation get op_nope --json
 fails "operation cancel missing" Q "$A" operation cancel op_nope --json
 ok "send --text --idempotency-key" Q "$A" send bob --text dedupe --idempotency-key cli-test-k1 --json
@@ -288,6 +304,18 @@ OPID=$(Q "$A" send bob --text "fresh one" --json | jq -r .result.operation_id)
 Q "$A" operation wait "$OPID" --json | jq -e '.result.operation.status == "delivered"' >/dev/null
 [ "$(H "$B" inbox --new 2>/dev/null)" = "alice: fresh one" ]
 echo "PASS: inbox --new shows only the message since"
+for text in one two three; do
+  OPID=$(Q "$A" send bob --text "$text" --json | jq -r .result.operation_id)
+  Q "$A" operation wait "$OPID" >/dev/null
+done
+H "$B" inbox --new --from alice -n 1 2>"$work/new.err" >"$work/new.txt"
+grep -q '^alice: three$' "$work/new.txt"
+# What it names shows the ones it skipped: --new wouldn't, any more.
+MORE=$(sed -n 's/.*`idfon \(inbox --from alice -n [0-9]*\)`.*/\1/p' "$work/new.err")
+[ -n "$MORE" ]
+# shellcheck disable=SC2086
+H "$B" $MORE 2>/dev/null | grep -q 'alice: two$'
+echo "PASS: inbox --new says how to see what it left out"
 
 # --- card send --wait: bob answers like the phone does ------------------------
 Q "$A" card send bob "Lunch?" --id cli-card-1 --action yes=Yes --field note=Note --wait --timeout 30s --json > "$work/card.json" &
@@ -299,6 +327,15 @@ ok "card answer" Q "$B" send alice --text "$(printf 'IDFON-UI-ACTION/1\ncard=cli
 wait "$card_pid"
 jq -e '.ok and .operation == "card.send" and .result.card == "cli-card-1" and .result.action == "yes" and .result.values.note == "noon"' "$work/card.json" >/dev/null
 echo "PASS: card send --wait reads the answer and its values"
+# Answered before anyone waits: `card wait --card` still finds it, once.
+S=$(H "$A" card send bob "Dinner?" --id cli-card-2 --action yes=Yes --json)
+echo "$S" | jq -e '.result.status == "queued" and (.result.operation_id | startswith("op_"))' >/dev/null
+Q "$A" operation wait "$(echo "$S" | jq -r .result.operation_id)" >/dev/null
+OPID=$(Q "$B" send alice --text "$(printf 'IDFON-UI-ACTION/1\ncard=cli-card-2\naction=yes')" --json | jq -r .result.operation_id)
+Q "$B" operation wait "$OPID" >/dev/null
+H "$A" card wait bob --card cli-card-2 --timeout 5s --json | jq -e '.result.action == "yes"' >/dev/null
+echo "PASS: card wait --card finds an answer that came first"
+fails "card wait --card gives an answer once" H "$A" card wait bob --card cli-card-2 --timeout 1s
 
 # --- ask: an Allow/Deny card; exit 0 only on allow --------------------------
 newest_card() { # socket: id of the newest card in its inbox
@@ -359,6 +396,10 @@ echo "$S" | jq -e '.result.blob_ticket != "" and .result.size_bytes > 0' >/dev/n
 echo "PASS: put --json envelope"
 fails "get bogus ticket" Q "$A" get blob-does-not-exist
 fails "get garbage ticket" Q "$A" get not-a-ticket
+printf 'keep me' > "$work/kept.txt"
+fails "get -o with a ticket that doesn't download" Q "$A" get not-a-ticket -o "$work/kept.txt"
+[ "$(cat "$work/kept.txt")" = "keep me" ]
+echo "PASS: a failed get leaves the file as it was"
 S=$(Q "$A" get "$T" --json)
 echo "$S" | jq -e '.ok and .result.bytes == 16' >/dev/null
 cmp -s "$work/payload.bin" "$(echo "$S" | jq -r .result.out)"
@@ -372,9 +413,8 @@ Q "$A" contact import "$work/no-such.vcf" 2>&1 | grep -q "cannot read $work/no-s
 echo "PASS: contact import names the file it cannot read"
 
 # --- signaled transfer with recv --out/--from --------------------------------
-# recv baselines on the latest cursor when it starts, so it must be running
-# (with its baseline taken) before the send completes.
-Q "$B" recv --out "$work/signaled.received" --from "$A_PID" --timeout 30s 2>/dev/null < /dev/null &
+# recv keeps what it handed out in IDFON_HOME (see `inbox --new`).
+H "$B" recv --out "$work/signaled.received" --from "$A_PID" --timeout 30s 2>/dev/null < /dev/null &
 recv_pid=$!
 sleep 1
 Q "$A" send bob --file --retries 2 < "$work/payload.bin" > /dev/null
@@ -385,7 +425,31 @@ else
   echo "FAIL: recv --out --from" >&2
   exit 1
 fi
-fails "recv timeout" Q "$A" recv --timeout 300ms --json
+fails "recv timeout" H "$A" recv --timeout 300ms --json
+# Two files that arrive before anyone asks: each recv takes the next, once.
+for word in first second; do
+  printf '%s' "$word" > "$work/$word.txt"
+  Q "$A" send bob --file "$work/$word.txt" >/dev/null
+done
+[ "$(H "$B" recv --timeout 1s 2>/dev/null)" = first ]
+[ "$(H "$B" recv --timeout 1s 2>/dev/null)" = second ]
+fails "recv gives a file once" H "$B" recv --timeout 300ms
+echo "PASS: recv takes files in the order they came"
+# Every send is a message, the same file too; --idempotency-key makes it one.
+texts() { Q "$B" inbox -n 100 --json | jq -r '.result.messages[].data.text'; }
+BEFORE=$(texts | grep -cx 'name=first.txt')
+Q "$A" send bob --file "$work/first.txt" >/dev/null
+[ "$(texts | grep -cx 'name=first.txt')" = $((BEFORE + 1)) ]
+echo "PASS: the same file sent again arrives again"
+for _ in 1 2; do Q "$A" send bob --file "$work/first.txt" --idempotency-key cli-file-k1 >/dev/null; done
+[ "$(texts | grep -cx 'name=first.txt')" = $((BEFORE + 2)) ]
+echo "PASS: send --file --idempotency-key sends once"
+S=$(Q "$A" send bob "here is the plan" --file "$work/second.txt" --json)
+echo "$S" | jq -e '.result.status == "delivered" and .result.message_operation_id != .result.operation_id' >/dev/null
+[ "$(texts | tail -1)" = "here is the plan" ]
+Q "$B" inbox -n 2 --json | jq -e '.result.messages[0].data.text | startswith("IDFON-FILE/1")' >/dev/null
+echo "PASS: a file's message arrives after the file"
+fails "send --file --wait is refused" Q "$A" send bob --file "$work/second.txt" --wait
 # The apps show an IDFON-FILE/1 message as a file to open, by its name. The
 # same bytes under another name are another file.
 cp "$work/payload.bin" "$work/plan: v2.bin"
@@ -416,6 +480,7 @@ start_daemon d
 C_PID=$(Q "$C" status --json | jq -r .result.identity.public_key)
 D_PID=$(Q "$D" status --json | jq -r .result.identity.public_key)
 D_EP=$(Q "$D" status --json | jq -r .result.identity.endpoint_id)
+D_SET=$(Q "$D" status --json | jq -r .result.identity.device_set)
 D_ADDR=$(Q "$D" status --json | jq -r '.result.ticket | implode')
 ok "peer add (one way)" Q "$C" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --device-set "$B_SET" --endpoint-addr "$B_ADDR" --json
 ok "send without a grant names the next step" sh -c "\"$NUF\" --socket '$C' send bob 'too soon' 2>&1 | grep -q 'access grant'"
@@ -459,6 +524,18 @@ W=$(Q "$B" wait --type message.received --after "$CURSOR" --json)
 echo "$W" | jq -e '.result.events[0].data.text == "second message"' >/dev/null
 echo "PASS: later messages pass directly"
 fails "request accept missing" Q "$B" request accept req_nope --json
+
+# --- room send: who it is queued for -----------------------------------------
+# D is a contact of C without a grant: the room's message can't go to it.
+ok "peer add (no grant)" Q "$C" peer add "$D_PID" --name dan --endpoint-id "$D_EP" --device-set "$D_SET" --endpoint-addr "$D_ADDR" --json
+Q "$C" room create --id room_cli_test --name team --member "$B_PID" --member "$D_PID" --json >/dev/null
+S=$(Q "$C" room send room_cli_test "hello team")
+echo "$S" | grep -q '^queued for 1 member of .* (op_.*); not for dan (' || { echo "FAIL: room send said: $S" >&2; exit 1; }
+echo "PASS: room send names who it is queued for and who not"
+Q "$C" room create --id room_cli_dan --name dan-only --member "$D_PID" --json >/dev/null
+if Q "$C" room send room_cli_dan "hello dan" --json >"$work/room.json"; then echo "FAIL: a room send to nobody exited 0" >&2; exit 1; fi
+jq -e '.ok == false and (.error.message | contains("not sent to")) and (.result.failures | length == 1)' "$work/room.json" >/dev/null
+echo "PASS: room send that reaches nobody fails"
 
 # C moves to a new phone: the same identity, a new endpoint key (Transfer to
 # New iPhone leaves the old one behind). C's daemon tells B at start, and
@@ -514,6 +591,51 @@ echo "PASS: a blocked sender is refused"
 Q "$B" request list --json | jq -e '.result.requests | length == 0' >/dev/null
 echo "PASS: no request from a blocked sender"
 ok "request unblock" sh -c "\"$NUF\" --socket '$B' request unblock '$D_PID' | grep -qx unblocked"
+
+# --- a contact who is offline -------------------------------------------------
+# Z adds B from a card file under another name, then goes away.
+Z="$work/z/idfond.sock"
+start_daemon z
+Q "$B" contact export --direct --out "$work/bob.vcf" >/dev/null
+Q "$Z" peer add "$work/bob.vcf" --name bobby --json >/dev/null
+Q "$Z" peer show bobby --json | jq -e '.result.peer.id == "'"$B_PID"'"' >/dev/null
+echo "PASS: peer add CARD.vcf --name"
+Q "$Z" contact export --direct --out "$work/zoe.vcf" >/dev/null
+Q "$A" peer add "$work/zoe.vcf" --name zoe --json >/dev/null
+Q "$A" access grant zoe >/dev/null
+Q "$A" contact export --direct --out "$work/ann.vcf" >/dev/null
+Q "$Z" peer add "$work/ann.vcf" --name ann --json >/dev/null
+Q "$Z" access grant ann >/dev/null
+ok "zoe goes offline" Q "$Z" shutdown
+S=$(Q "$A" send zoe "are you there?")
+echo "$S" | grep -q '^queued for zoe ('
+OPID=$(echo "$S" | sed -n 's/^queued for zoe (\(op_[^)]*\)).*/\1/p')
+# The daemon gives a message 30 seconds: wait for these together.
+Q "$A" operation wait "$OPID" --timeout 90s --json >"$work/undelivered.json" &
+op_pid=$!
+Q "$A" send zoe "hello?" --wait --timeout 90s 2>"$work/offline-text.err" &
+text_pid=$!
+Q "$A" send zoe --file "$work/first.txt" 2>"$work/offline-file.err" &
+file_pid=$!
+if Q "$A" card send zoe "Tea?" --action yes=Yes --wait --timeout 3s 2>"$work/offline-card.err"; then exit 1; fi
+grep -q 'not delivered to zoe within 3s' "$work/offline-card.err"
+if wait "$op_pid"; then echo "FAIL: operation wait exited 0 for a message that never arrived" >&2; exit 1; fi
+jq -e --arg op "$OPID" '.ok == false and .error.code == "peer_offline" and .error.retryable and (.error.message | contains($op)) and (.result.operation.status | . == "expired" or . == "failed")' "$work/undelivered.json" >/dev/null
+echo "PASS: operation wait fails when the message didn't arrive"
+if wait "$text_pid"; then echo "FAIL: send --wait exited 0 with nobody there" >&2; exit 1; fi
+grep -q 'not delivered to zoe' "$work/offline-text.err"
+echo "PASS: a wait for an answer says the message didn't arrive"
+if wait "$file_pid"; then echo "FAIL: send --file exited 0 with nobody there" >&2; exit 1; fi
+grep -q 'not delivered to zoe' "$work/offline-file.err"
+start_daemon z
+sent=""
+for _ in 1 2 3; do
+  if Q "$A" send zoe --file "$work/first.txt" >/dev/null 2>&1; then sent=1; break; fi
+done
+[ -n "$sent" ] || { echo "FAIL: the file can't be sent again once zoe is back" >&2; exit 1; }
+echo "PASS: a file that didn't arrive can be sent again"
+ok "zoe leaves" Q "$Z" shutdown
+ok "peer remove (zoe)" Q "$A" peer remove zoe --json
 
 # --- doorbell: an ask to a sleeping phone rings it ---------------------------
 # G plays the phone: it gives F its doorbell key (IDFON-DOORBELL/1) and goes
@@ -640,6 +762,30 @@ grep -q 'restarted the daemon' "$work/e.idle"
 QA "$E" status --json | jq -e '.result.build.stale == false and .result.autostarted == true' >/dev/null
 echo "PASS: an idle stale daemon restarts on the next command"
 ok "shutdown (autostarted)" QA "$E" shutdown
+# Ctrl-C goes to the terminal's whole group: the command that started the
+# daemon ends, the daemon other commands use doesn't.
+for _ in $(seq 1 50); do [ -S "$E" ] || break; sleep 0.1; done
+IDFON_NO_AUTOSTART=0 python3 - "$NUF" "$E" <<'PY'
+import os, signal, subprocess, sys, time
+idfon, socket = sys.argv[1:]
+waiting = subprocess.Popen([idfon, "--socket", socket, "wait", "--timeout", "60s"], start_new_session=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def status():
+    env = {**os.environ, "IDFON_NO_AUTOSTART": "1"}
+    return subprocess.run([idfon, "--socket", socket, "status"], env=env, capture_output=True).returncode == 0
+for _ in range(100):
+    if status():
+        break
+    time.sleep(0.1)
+else:
+    sys.exit("the daemon never came up")
+os.killpg(waiting.pid, signal.SIGINT)
+waiting.wait(timeout=10)
+time.sleep(0.5)
+sys.exit(0 if status() else "Ctrl-C ended the daemon too")
+PY
+echo "PASS: Ctrl-C ends the command, not the daemon it started"
+ok "shutdown (after Ctrl-C)" QA "$E" shutdown
 
 # --- shutdown (last: A goes away here; do not touch A afterwards) ------------
 ok "shutdown" Q "$A" shutdown

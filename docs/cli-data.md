@@ -111,7 +111,8 @@ own message path, so no side channel is needed.
 
 ```sh
 # Sender endpoint (paired with the receiver; see pairing below):
-idfon send bob --file data.bin              # prints the BlobTicket on delivery
+idfon send bob --file data.bin              # returns once it is delivered
+idfon send bob "the data" --file data.bin   # ...then sends the message
 cat data.bin | idfon send bob --file        # bare --file reads stdin
 # Receiver endpoint:
 idfon recv -o data.bin                      # takes a recent file, else waits
@@ -119,13 +120,18 @@ idfon recv -o data.bin                      # takes a recent file, else waits
 
 - `send PEER --file FILE` (or stdin with bare `--file`) stores the data as a
   blob, sends an `IDFON-FILE/1` envelope (`name=`, `size=`, `ticket=`) via
-  `message.send`, which the apps show as a file to open, and waits for the delivery operation to reach a terminal
-  state before printing the ticket. `--retries N` covers transient
-  connection handshakes.
-- `recv` takes a file message (`IDFON-FILE/1`, or `IDFON-DATA/1` from an agent
-  or an older CLI) that arrived within the last 2 minutes
-  (`--since`), else waits (default 60 s, `--timeout`) for the next one,
-  fetches the blob, and streams it to stdout or `-o FILE`. `--from PEER`
+  `message.send`, which the apps show as a file to open, and waits until it is
+  delivered (non-zero if it isn't; `--json` has the ticket). `--retries N`
+  covers transient connection handshakes. A MESSAGE is sent after the file, as
+  a message of its own. `--retries`, `--delivery`, `--endpoint-id`,
+  `--device-class`, `--capability-ticket` and `--idempotency-key` hold for
+  both; `--wait` and `--timeout` are for a text's reply and are refused.
+  Running it again sends the file again; the same `--idempotency-key` doesn't.
+- `recv` takes the oldest file message (`IDFON-FILE/1`, or `IDFON-DATA/1` from
+  an agent or an older CLI) that arrived within the last 2 minutes
+  (`--since`) and that no `recv` saved yet, else waits (default 60 s,
+  `--timeout`) for the next one, fetches the blob, and streams it to stdout or
+  `-o FILE`. So one `recv` per file saves them all, in order. `--from PEER`
   filters by sender. The declared size is verified against the fetched byte
   count.
 - Received text messages that are not file envelopes are ignored, so `recv`
@@ -169,7 +175,9 @@ what the daemon's checks look up: an endpoint id of a peer whose id differs
 (an MCP contact, for example) resolves to that id. A 64-hex key that is no
 saved peer is used as is, so a key can be granted before its contact is
 added. A name that matches no saved peer, or a PEER that matches more than
-one (`ambiguous_peer`), is an error.
+one (`ambiguous_peer`), is an error. So is a capability idfon doesn't know,
+which is most likely a typo: the error lists the known names. The daemon keeps
+a grant for any name, so `--custom` grants another program's own.
 
 Alternatively, a sender can present a capability ticket issued by the
 receiver instead of a local grant: `idfon access ticket alice` (on B) prints
@@ -204,8 +212,8 @@ idfon get "$(cat ticket.txt)" -o copy.wav --seconds 30
 - `--name NAME` sets a stable broadcast name; default is
   `idfon-live-<nanos>`.
 - `live watch --duration` (or `get --seconds`) caps the capture window
-  (default 15 s, max 600 s); it returns when the window ends or the
-  broadcast ends.
+  (default 15 s; more than 600 s is refused); it returns when the window ends
+  or the broadcast ends.
 - `--no-relay` disables iroh relay transport entirely: subscribers connect
   straight to the publisher (loopback/LAN, found by mDNS), generating no
   relay traffic. Without it, the configured relay (ours; never n0's) is the
@@ -235,13 +243,15 @@ idfon call bob --file speech.wav        # blocks until the callee hangs up
 
 - The caller returns when the callee hangs up (its capture window ends) or
   `--duration` expires; the callee's capture ends when the caller's audio
-  ends or the window ends (default 60 s, max 600 s).
+  ends or the window ends (`answer --duration`, default 60 s; more than 600 s
+  is refused).
 - `call` without `--file` streams stdin (spooled by the CLI).
 - `answer` takes calls from the identity's contacts only; `--from PEER`
   narrows that to one contact (name, alias, id or endpoint id), on any of its
   devices. A name two contacts share is refused (`ambiguous_peer`). A
   `--from` that is no contact must be an endpoint id, and then only that
-  endpoint may call. `--timeout` bounds the wait for a caller (default 120 s).
+  endpoint may call. `--timeout` bounds the wait for a caller (default 120 s,
+  600 s at most).
 - Calls ride the daemon's transport endpoint through a side-channel ALPN, so
   they do not require a separate port. The caller dials from its identity's
   endpoint too: the answer accepts only endpoint ids it knows, so a call

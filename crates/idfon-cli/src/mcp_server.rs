@@ -15,9 +15,13 @@
 //! the older `initialize` handshake, for clients that still use it.
 
 use std::{
-    io::{self, BufRead, Write},
-    process::{Command as StdCommand, Stdio},
-    sync::{Arc, Mutex},
+    io::{self, BufRead, Read, Write},
+    process::{Child, ChildStderr, ChildStdout, Command as StdCommand, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
+    time::{Duration, Instant},
 };
 
 use clap::{ArgAction, CommandFactory};
@@ -333,6 +337,86 @@ fn instructions(files: &str) -> String {
     )
 }
 
+/// The tool calls under way, each with its `idfon` process while that runs. A
+/// call the client cancels takes its process with it, and so do all of them
+/// when the client is gone: a `card wait` or an `answer` would run on for
+/// nobody.
+#[derive(Default)]
+struct Calls {
+    // carried-state: scope=call, ends=finish or cancel removes it, and the end of input cancels them all
+    under_way: Mutex<Vec<Call>>,
+    started: AtomicU64,
+}
+
+struct Call {
+    /// Ours: a client may use a request id again.
+    number: u64,
+    id: Value,
+    child: Option<Child>,
+}
+
+impl Calls {
+    fn lock(&self) -> MutexGuard<'_, Vec<Call>> {
+        self.under_way.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn begin(&self, id: &Value) -> u64 {
+        let number = self.started.fetch_add(1, Ordering::Relaxed);
+        self.lock().push(Call {
+            number,
+            id: id.clone(),
+            child: None,
+        });
+        number
+    }
+
+    /// Starts the call's process; `None` if the call is over already.
+    fn start(&self, number: u64, command: &mut StdCommand) -> io::Result<Option<(ChildStdout, ChildStderr)>> {
+        let mut calls = self.lock();
+        let Some(call) = calls.iter_mut().find(|call| call.number == number) else {
+            return Ok(None);
+        };
+        let child = call.child.insert(command.spawn()?);
+        Ok(child.stdout.take().zip(child.stderr.take()))
+    }
+
+    /// The call's process, to wait for its exit; `None` if it was killed.
+    fn exited(&self, number: u64) -> Option<Child> {
+        self.lock().iter_mut().find(|call| call.number == number)?.child.take()
+    }
+
+    /// The call is over. False if it was cancelled: it gets no response.
+    fn finish(&self, number: u64) -> bool {
+        let mut calls = self.lock();
+        let before = calls.len();
+        calls.retain(|call| call.number != number);
+        calls.len() < before
+    }
+
+    fn cancel(&self, which: impl Fn(&Value) -> bool) {
+        for mut call in self.lock().extract_if(.., |call| which(&call.id)) {
+            if let Some(child) = &mut call.child {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+/// Ends the calls when the server's input does.
+struct EndCalls(Arc<Calls>);
+
+impl Drop for EndCalls {
+    fn drop(&mut self) {
+        self.0.cancel(|_| true);
+        // Their threads remove what a cut-off save left (`Saves::settle`).
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Arc::strong_count(&self.0) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 /// Runs the server until stdin closes. `globals` are the server's own
 /// `--profile`/`--socket`/`--identity` flags, passed to every call; `files`
 /// limits what the calls do with local files.
@@ -342,6 +426,8 @@ pub fn serve<P: People + 'static>(globals: Vec<String>, files: Files<P>) -> io::
     let files = Arc::new(files);
     let stdout = Arc::new(Mutex::new(io::stdout()));
     let globals = Arc::new(globals);
+    let calls = Arc::new(Calls::default());
+    let _end = EndCalls(Arc::clone(&calls));
     let mut legacy = false;
     for line in io::stdin().lock().lines() {
         let line = line?;
@@ -360,6 +446,9 @@ pub fn serve<P: People + 'static>(globals: Vec<String>, files: Files<P>) -> io::
         };
         // Notifications (no id) get no response.
         let Some(id) = request.get("id").cloned() else {
+            if request["method"] == "notifications/cancelled" {
+                calls.cancel(|id| *id == request["params"]["requestId"]);
+            }
             continue;
         };
         let method = request.get("method").and_then(Value::as_str).unwrap_or_default();
@@ -411,10 +500,14 @@ pub fn serve<P: People + 'static>(globals: Vec<String>, files: Files<P>) -> io::
                 // Each call on its own thread: `card wait` may block for
                 // minutes while other calls go on.
                 let (tools, stdout, globals) = (Arc::clone(&tools), Arc::clone(&stdout), Arc::clone(&globals));
-                let files = Arc::clone(&files);
+                let (files, calls) = (Arc::clone(&files), Arc::clone(&calls));
+                let number = calls.begin(&id);
                 std::thread::spawn(move || {
-                    let response = call(&tools, &globals, &files, &id, &request["params"]);
-                    write(&stdout, &response);
+                    let run = |argv: &[String]| run(&globals, argv, &calls, number);
+                    let response = call(&tools, &files, &id, &request["params"], run);
+                    if calls.finish(number) {
+                        write(&stdout, &response);
+                    }
                 });
             }
             other => write(
@@ -426,13 +519,18 @@ pub fn serve<P: People + 'static>(globals: Vec<String>, files: Files<P>) -> io::
     Ok(())
 }
 
-fn call<P: People>(tools: &[Tool], globals: &[String], files: &Files<P>, id: &Value, params: &Value) -> Value {
+fn call<P: People>(
+    tools: &[Tool],
+    files: &Files<P>,
+    id: &Value,
+    params: &Value,
+    run: impl FnOnce(&[String]) -> (String, bool),
+) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
         return json!({"jsonrpc": "2.0", "id": id, "error": {"code": ERR_INVALID_PARAMS, "message": format!("Unknown tool: {name}")}});
     };
-    let (text, is_error) =
-        execute(tool, files, &params["arguments"], |argv| run(globals, argv)).unwrap_or_else(|message| (message, true));
+    let (text, is_error) = execute(tool, files, &params["arguments"], run).unwrap_or_else(|message| (message, true));
     json!({"jsonrpc": "2.0", "id": id, "result": {
         "resultType": "complete",
         "content": [{"type": "text", "text": text}],
@@ -463,36 +561,54 @@ fn execute<P: People>(
 /// Runs `idfon GLOBALS ARGV` with no stdin; returns stdout plus stderr (hints
 /// and errors go there) and whether it failed. With `--json` stdout holds the
 /// whole answer (errors too), so stderr's notes are left out of it.
-fn run(globals: &[String], argv: &[String]) -> (String, bool) {
+fn run(globals: &[String], argv: &[String], calls: &Calls, number: u64) -> (String, bool) {
     let json = argv.first().is_some_and(|arg| arg == "--json");
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => return (format!("cannot find the idfon binary: {error}"), true),
     };
-    let output = match StdCommand::new(exe)
+    let cancelled = || ("cancelled".to_owned(), true);
+    let mut command = StdCommand::new(exe);
+    command
         .args(globals)
         .args(argv)
         .stdin(Stdio::null())
-        .output()
-    {
-        Ok(output) => output,
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let (mut stdout, mut stderr) = match calls.start(number, &mut command) {
+        Ok(Some(pipes)) => pipes,
+        Ok(None) => return cancelled(),
         Err(error) => return (format!("cannot run idfon: {error}"), true),
     };
-    let mut text = match String::from_utf8(output.stdout) {
+    let errors = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let mut printed = Vec::new();
+    let _ = stdout.read_to_end(&mut printed);
+    let stderr = errors.join().unwrap_or_default();
+    // Both pipes are closed: it has exited, or is about to.
+    let status = match calls.exited(number).map(|mut child| child.wait()) {
+        Some(Ok(status)) => status,
+        Some(Err(error)) => return (format!("cannot run idfon: {error}"), true),
+        None => return cancelled(),
+    };
+    let mut text = match String::from_utf8(printed) {
         Ok(text) => text,
         Err(error) => format!(
             "({} bytes of binary output; pass `out` to save it to a file)\n",
             error.as_bytes().len()
         ),
     };
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = String::from_utf8_lossy(&stderr);
     if !stderr.trim().is_empty() && !(json && !text.trim().is_empty()) {
         text.push_str(&stderr);
     }
-    let failed = !output.status.success();
+    let failed = !status.success();
     if text.trim().is_empty() {
         text = if failed {
-            format!("failed ({})", output.status)
+            format!("failed ({status})")
         } else {
             "done".into()
         };
@@ -597,6 +713,34 @@ mod tests {
         }
     }
 
+    /// A cancelled call's process ends with it, and it gets no response.
+    #[test]
+    fn a_cancelled_call_takes_its_process_with_it() {
+        let calls = Calls::default();
+        let sleep = || {
+            let mut command = StdCommand::new("sleep");
+            command.arg("30").stdout(Stdio::piped()).stderr(Stdio::piped());
+            command
+        };
+        let started = Instant::now();
+        let (one, two) = (calls.begin(&json!(1)), calls.begin(&json!("two")));
+        let (mut out, _err) = calls.start(one, &mut sleep()).unwrap().expect("runs");
+        let _pipes = calls.start(two, &mut sleep()).unwrap().expect("runs");
+        calls.cancel(|id| *id == json!(1));
+        // Its output ends: the process is gone.
+        out.read_to_end(&mut Vec::new()).unwrap();
+        assert!(calls.exited(one).is_none());
+        assert!(!calls.finish(one), "no response");
+        // Cancelled before it started: it never runs.
+        let three = calls.begin(&json!(3));
+        calls.cancel(|id| *id == json!(3));
+        assert!(calls.start(three, &mut sleep()).unwrap().is_none());
+        // The other goes on until the input ends.
+        assert!(calls.lock().iter().any(|call| call.number == two));
+        drop(EndCalls(Arc::new(calls)));
+        assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
     #[test]
     fn tools_cannot_grant_mcp_transport() {
         let grant = find("access_grant");
@@ -626,6 +770,7 @@ mod tests {
         const NOT_FILES: &[(&str, &str)] = &[
             ("recv", "from"),
             ("recv", "since"),
+            ("send", "message"),
             ("put", "mime"),
             ("access_ticket", "path_scope"),
             ("ask", "question"),

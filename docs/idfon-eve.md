@@ -507,7 +507,7 @@ runner that wants live calls links that backend (`eve-idfon-voice`, feature
 `eve-idfon` build registers none and lets invites fall through as text.
 
 Agent-specific values — provider endpoint, model, credential env name, voice,
-persona/instructions, broadcast id, delegation provenance, turn-taking cap —
+persona/instructions, broadcast id, delegation provenance, call time limit —
 are **channel metadata**, declared by the agent's Eve extension (`live`) and
 forwarded to the holder as opaque JSON (`serve --live-config FILE`). The
 channel never reads them; the handler deserializes what it needs.

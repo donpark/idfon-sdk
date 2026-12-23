@@ -121,7 +121,8 @@ run_case() { # label stream-args...
   p0_wall_ms=$(printf '%s' "$stream_json" | jq -r .result.wall_ms)
   # Publisher needs a moment before its first pkarr/discovery publish lands.
   sleep 2
-  "$NUF" --socket "$B" get "$ticket" --out "$work/rec.wav" --seconds 15 --json \
+  # --out is relative to this shell's folder, not the daemon's, which writes it.
+  (cd "$work" && "$NUF" --socket "$B" get "$ticket" --out rec.wav --seconds 15 --json) \
     | jq --argjson p0 "$p0_wall_ms" '.result + {p0_wall_ms: $p0} | del(.out)' > "$work/listen.json"
   cat "$work/listen.json" | jq -c 'del(.p0_wall_ms)'
   analyze "$work/rec.wav" "$work/listen.json" \
@@ -150,7 +151,7 @@ B_ADDR=$(ctx "$B" | jq -r '.result.ticket | implode')
 "$NUF" --socket "$A" peer add "$B_PID" --name bob --endpoint-id "$B_EP" --device-set "$B_SET" --endpoint-addr "$B_ADDR" > /dev/null
 "$NUF" --socket "$A" access allow --subject "$B_PID" --capability message.send > /dev/null
 
-"$NUF" --socket "$B" recv --stream --from "$A_EP" --out "$work/call.wav" --seconds 15 --wait 30 --json > "$work/answer.json" &
+(cd "$work" && exec "$NUF" --socket "$B" recv --stream --from "$A_EP" --out call.wav --seconds 15 --wait 30 --json) > "$work/answer.json" &
 answer_pid=$!
 sleep 1
 "$NUF" --socket "$A" send bob --stream --file "$work/pip.wav" --seconds 12 --json > "$work/dial.json"

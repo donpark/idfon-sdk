@@ -86,8 +86,11 @@ fn resolve_error(reference: &str, response: &Response) -> io::Error {
     }
 }
 
-pub fn peer_matches(peer: &Peer, id: &str) -> bool {
-    peer.id == id || peer.knows_endpoint(id)
+/// Whether a message from `id` is `peer`'s. An id that is a contact's own in
+/// `peers` is that contact's alone: an endpoint is only what a contact's
+/// device set says, and a set can name someone else's id.
+pub fn peer_matches(peers: &[Peer], peer: &Peer, id: &str) -> bool {
+    peer.id == id || (peer.knows_endpoint(id) && !peers.iter().any(|other| other.id == id))
 }
 
 pub fn all_peers(socket: &str, identity: Option<&str>) -> Vec<Peer> {
@@ -102,7 +105,7 @@ pub fn all_peers(socket: &str, identity: Option<&str>) -> Vec<Peer> {
 pub fn sender_name(peers: &[Peer], id: &str) -> String {
     peers
         .iter()
-        .find(|peer| peer_matches(peer, id))
+        .find(|peer| peer_matches(peers, peer, id))
         .map(|peer| peer.name.clone())
         .unwrap_or_else(|| id.chars().take(10).collect())
 }
@@ -249,7 +252,7 @@ pub fn cmd_inbox(
     let peers = all_peers(socket, identity);
     let keep = |event: &Value| {
         from.as_ref()
-            .is_none_or(|peer| peer_matches(peer, event["data"]["peer_id"].as_str().unwrap_or("")))
+            .is_none_or(|peer| peer_matches(&peers, peer, event["data"]["peer_id"].as_str().unwrap_or("")))
     };
     // --json: one envelope (`messages`), or with -f one event per line.
     let print = |event: &Value| {
@@ -278,7 +281,13 @@ pub fn cmd_inbox(
     let events: Vec<Value> = all.into_iter().filter(|event| keep(event)).collect();
     let skip = events.len().saturating_sub(limit);
     if new && skip > 0 && !json {
-        eprintln!("({skip} earlier new messages not shown; raise -n to see them)");
+        // Without --new: this run moves the mark past them.
+        let from = from.as_ref().map(|peer| format!(" --from {}", peer.name));
+        eprintln!(
+            "({skip} earlier new messages not shown; `idfon inbox{} -n {}` shows them)",
+            from.unwrap_or_default(),
+            events.len()
+        );
     }
     if json && !follow {
         crate::print_result(serde_json::json!({"messages": &events[skip..], "not_shown": skip}))?;
@@ -314,44 +323,119 @@ pub fn cmd_inbox(
     Ok(())
 }
 
-/// Where `inbox --new` keeps the cursor of the newest message it showed:
-/// `<idfon home>/cli/inbox-<hash>.cursor`, one per daemon socket, identity and
-/// `--from` contact. The file also names the daemon's identity key, so a mark
-/// from another daemon at the same socket is ignored.
-struct SeenMark {
+/// A file the CLI keeps about one daemon's events: `<idfon home>/cli/<name>`,
+/// one per daemon socket, identity and `scope`. It starts with the daemon's
+/// identity key, so what another daemon at the same socket left is ignored.
+struct Notes {
     path: std::path::PathBuf,
     owner: String,
 }
 
-impl SeenMark {
-    fn new(socket: &str, identity: Option<&str>, from: Option<&str>) -> Self {
+impl Notes {
+    fn new(kind: &str, extension: &str, socket: &str, identity: Option<&str>, scope: &str) -> Self {
         let owner = call_plain(socket, &rpc::DaemonStatus {}, identity)
             .ok()
             .and_then(|response| ok_result(response).ok())
             .and_then(|result| result["identity"]["public_key"].as_str().map(str::to_owned))
             .unwrap_or_default();
-        let key = format!("{socket}\n{}\n{}", identity.unwrap_or(""), from.unwrap_or(""));
+        let key = format!("{socket}\n{}\n{scope}", identity.unwrap_or(""));
         let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |acc, byte| {
             (acc ^ byte as u64).wrapping_mul(0x100_0000_01b3)
         });
         let path = idfon_config::paths::home()
             .join("cli")
-            .join(format!("inbox-{hash:016x}.cursor"));
+            .join(format!("{kind}-{hash:016x}.{extension}"));
         Self { path, owner }
     }
 
     fn load(&self) -> Option<String> {
         let text = std::fs::read_to_string(&self.path).ok()?;
-        let (owner, cursor) = text.trim().split_once('\n')?;
-        (owner == self.owner && !cursor.is_empty()).then(|| cursor.to_owned())
+        let (owner, body) = text.trim().split_once('\n')?;
+        (owner == self.owner && !body.is_empty()).then(|| body.to_owned())
     }
 
-    fn save(&self, cursor: &str) {
+    fn save(&self, body: &str) {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&self.path, format!("{}\n{cursor}\n", self.owner));
+        let _ = std::fs::write(&self.path, format!("{}\n{body}\n", self.owner));
     }
+}
+
+/// Where `inbox --new` keeps the cursor of the newest message it showed, one
+/// per `--from` contact.
+struct SeenMark(Notes);
+
+impl SeenMark {
+    fn new(socket: &str, identity: Option<&str>, from: Option<&str>) -> Self {
+        Self(Notes::new("inbox", "cursor", socket, identity, from.unwrap_or("")))
+    }
+
+    fn load(&self) -> Option<String> {
+        self.0.load()
+    }
+
+    fn save(&self, cursor: &str) {
+        self.0.save(cursor);
+    }
+}
+
+/// The messages a command handed out, so each is handed out once: files
+/// `recv` saved, card answers `card send --wait` and `card wait` printed.
+// carried-state: scope=an event the daemon keeps, ends=add drops all but the newest TAKEN_KEPT; another daemon's are ignored
+pub struct Taken {
+    notes: Notes,
+    /// Event ids, oldest first.
+    ids: Vec<String>,
+}
+
+/// More than the events a daemon keeps (idfon-core `EVENT_RETENTION`).
+const TAKEN_KEPT: usize = 2_000;
+
+impl Taken {
+    pub fn load(socket: &str, identity: Option<&str>) -> Self {
+        Self::read(Notes::new("taken", "events", socket, identity, ""))
+    }
+
+    fn read(notes: Notes) -> Self {
+        let ids = notes.load().unwrap_or_default().lines().map(str::to_owned).collect();
+        Self { notes, ids }
+    }
+
+    pub fn has(&self, event: &Value) -> bool {
+        event["event_id"]
+            .as_str()
+            .is_some_and(|id| self.ids.iter().any(|taken| taken == id))
+    }
+
+    pub fn add(self, event: &Value) {
+        let Some(id) = event["event_id"].as_str() else { return };
+        // Another command may have added its own since `load`.
+        let Self { notes, mut ids } = Self::read(self.notes);
+        ids.push(id.to_owned());
+        ids.drain(..ids.len().saturating_sub(TAKEN_KEPT));
+        notes.save(&ids.join("\n"));
+    }
+}
+
+/// How long the daemon records or waits for a call at most (idfon-core
+/// `media.live.answer` and `media.live.subscribe`): it cut a longer one short
+/// without a word, so the CLI refuses it.
+const RECORDING_LIMIT: Duration = Duration::from_secs(600);
+
+/// [`parse_duration`], [`RECORDING_LIMIT`] at most.
+pub fn parse_recording(value: &str) -> Result<Duration, String> {
+    let duration = parse_duration(value)?;
+    if duration > RECORDING_LIMIT {
+        return Err(format!("{} at most", human_duration(RECORDING_LIMIT)));
+    }
+    Ok(duration)
+}
+
+/// [`parse_recording`] for the flags in whole seconds.
+pub fn parse_recording_secs(value: &str) -> Result<u64, String> {
+    let secs: u64 = value.parse().map_err(|_| "not a number of seconds".to_owned())?;
+    parse_recording(&format!("{secs}s")).map(|duration| duration.as_secs())
 }
 
 /// `90s` → `1m30s`, `300s` → `5m`, `7200s` → `2h`, `0.3s` → `300ms`:
@@ -511,11 +595,33 @@ mod tests {
     /// The envelope `main` reports for an error: the daemon's (or one the
     /// CLI built), or `None` for a plain message.
     fn reported(error: &io::Error) -> Option<(ErrorCode, String)> {
-        let crate::Failure(response) = error.get_ref()?.downcast_ref::<crate::Failure>()?;
+        let crate::Failure(response, _) = error.get_ref()?.downcast_ref::<crate::Failure>()?;
         match &response.body {
             ResponseBody::Failure { error, .. } => Some((error.code.clone(), error.message.clone())),
             ResponseBody::Success { .. } => None,
         }
+    }
+
+    /// Security invariant: a contact whose device set names Bob's id is not
+    /// taken for him, whoever was added first.
+    #[test]
+    fn a_senders_id_is_its_own_contacts_whatever_others_claim() {
+        let peer = |id: &str, name: &str, device: &str| -> Peer {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "identity": "default", "name": name, "endpoint_id": format!("{id}-phone"),
+                "devices": [{"endpoint_id": device}], "aliases": [], "created_at": "0", "updated_at": "0"
+            }))
+            .unwrap()
+        };
+        let peers = [peer("mallory", "Mallory", "bob"), peer("bob", "Bob", "bob-mac")];
+        let [mallory, bob] = &peers;
+        assert_eq!(sender_name(&peers, "bob"), "Bob");
+        assert!(peer_matches(&peers, bob, "bob") && !peer_matches(&peers, mallory, "bob"));
+        // A device that is nobody's id still names its contact.
+        assert_eq!(sender_name(&peers, "bob-mac"), "Bob");
+        assert_eq!(sender_name(&peers, "mallory-phone"), "Mallory");
+        assert!(peer_matches(&peers, bob, "bob-mac") && !peer_matches(&peers, mallory, "bob-mac"));
+        assert_eq!(sender_name(&peers, "someone-unknown"), "someone-un");
     }
 
     #[test]
@@ -593,6 +699,34 @@ mod tests {
         assert_eq!(parse_expiry("2026-12-31T10:00:00Z").unwrap(), "2026-12-31T10:00:00Z");
         assert!(parse_expiry("30d").unwrap().ends_with('Z'));
         assert!(parse_expiry("soon").is_err());
+    }
+
+    #[test]
+    fn what_a_command_handed_out_is_kept_once_per_daemon() {
+        let path = std::env::temp_dir().join(format!("idfon-cli-taken-{}.events", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let taken = |owner: &str| {
+            Taken::read(Notes {
+                path: path.clone(),
+                owner: owner.into(),
+            })
+        };
+        let event = |id: &str| serde_json::json!({ "event_id": id });
+        assert!(!taken("daemon-a").has(&event("event-1")));
+        // Two commands that both loaded before either added.
+        let (first, second) = (taken("daemon-a"), taken("daemon-a"));
+        first.add(&event("event-1"));
+        second.add(&event("event-2"));
+        assert!(taken("daemon-a").has(&event("event-1")) && taken("daemon-a").has(&event("event-2")));
+        assert!(!taken("daemon-a").has(&event("event")));
+        assert!(!taken("daemon-b").has(&event("event-1")), "another daemon's");
+        let many: Vec<String> = (0..TAKEN_KEPT).map(|index| format!("old-{index}")).collect();
+        taken("daemon-a").notes.save(&many.join("\n"));
+        taken("daemon-a").add(&event("newest"));
+        let kept = taken("daemon-a");
+        assert_eq!(kept.ids.len(), TAKEN_KEPT);
+        assert!(!kept.has(&event("old-0")) && kept.has(&event("old-1")) && kept.has(&event("newest")));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

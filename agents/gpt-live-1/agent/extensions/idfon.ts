@@ -19,6 +19,5 @@ export default idfon({
     api_key_env: "AI_GATEWAY_API_KEY",
     broadcast: "idfon-live-agent",
     source: "gpt-live-delegation",
-    reply_max_seconds: 120,
   },
 });

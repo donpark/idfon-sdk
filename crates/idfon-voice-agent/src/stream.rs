@@ -356,8 +356,7 @@ async fn run_call(
         tick.tick().await;
         // One-way: read the caller's leg and drop it. Not reading it would
         // back-pressure the media consumer; mixing it in is not a broadcast.
-        while caller.try_recv().is_ok() {}
-        if stop.load(Ordering::Relaxed) {
+        if caller_gone(caller) || stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         let late = last.elapsed().saturating_sub(Duration::from_millis(FRAME_MS as u64));
@@ -386,6 +385,19 @@ async fn run_call(
                     ("queued_ms", Value::from(queued_ms)),
                 ],
             );
+        }
+    }
+}
+
+/// Reads and drops what the caller's leg brought; whether that leg is over (the
+/// caller lost their connection and will send no stop). Nobody is listening
+/// then, and a station has no end of its own.
+fn caller_gone(caller: &mut mpsc::Receiver<Vec<i16>>) -> bool {
+    loop {
+        match caller.try_recv() {
+            Ok(_) => {}
+            Err(mpsc::error::TryRecvError::Empty) => return false,
+            Err(mpsc::error::TryRecvError::Disconnected) => return true,
         }
     }
 }
@@ -447,7 +459,7 @@ async fn run_rotation(
                 Err(error) => Outcome::Failed(format!("{error:#}")),
             },
         };
-        if stop.load(Ordering::Relaxed) {
+        if caller_gone(caller) || stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         match outcome {
@@ -662,8 +674,7 @@ async fn run_stream(
     let mut last_beat = Instant::now();
     let mut failure: Option<String> = None;
     loop {
-        while caller.try_recv().is_ok() {}
-        if stop.load(Ordering::Relaxed) {
+        if caller_gone(caller) || stop.load(Ordering::Relaxed) {
             return Outcome::Ended;
         }
         // Pace off the queue (~100 ms ahead), like the programme pump.
@@ -1277,6 +1288,33 @@ mod tests {
             .await
             .expect("run");
         assert_eq!(audio.queued_samples(), TARGET_SAMPLES);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn a_station_ends_with_the_callers_leg() {
+        let path = temp("gone", &wav(&vec![1; 24_000], 24_000));
+        let mut programme = programme(path.clone(), true);
+        let audio = AudioQueue::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut record = Recorder::new(None, None);
+        let (caller_tx, mut caller) = mpsc::channel(4);
+        caller_tx.try_send(vec![0; 480]).unwrap();
+        drop(caller_tx);
+        let ended = Duration::from_secs(5);
+        tokio::time::timeout(ended, run_call(&mut programme, &audio, &stop, &mut caller, &mut record))
+            .await
+            .expect("a programme ends")
+            .expect("run");
+        // A menu too, rather than going on to its next entry for ever.
+        let stations = vec![("Loop".to_owned(), Source::Local(path.clone()))];
+        tokio::time::timeout(
+            ended,
+            run_rotation(stations, 0, 0.0, true, None, &audio, &stop, &mut caller, &mut record),
+        )
+        .await
+        .expect("a menu ends")
+        .expect("rotation");
         let _ = std::fs::remove_file(path);
     }
 

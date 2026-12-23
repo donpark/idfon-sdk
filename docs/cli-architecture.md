@@ -106,6 +106,7 @@ The CLI is judged by how easily an agent uses it from the skill alone
   | share a file (`send`, `put`, `call`, `live_publish`) | goes | asks |
   | save one (`get`, `recv`, `answer`, `live_watch`, `fetch`, `contact_export`) | on a new name only | refused |
   | `publish` | asks | asks |
+  | read a contact card (`contact_import`, `peer_add`) | by its name | as given |
 
   "Asks" is an `idfon ask` card to `ask.peer` with the real path, the size and
   the recipient: one Allow is for one call; deny, no answer in 2 minutes or no
@@ -116,6 +117,20 @@ The CLI is judged by how easily an agent uses it from the skill alone
   fails `every_file_argument_has_a_rule`. An agent with a shell can run the CLI
   itself: these limits are for the server's tools only. (With `json: true` and
   no `out`, a save still goes to the CLI's own new temp file.)
+- **A tool call ends with its client**: `notifications/cancelled`, or the end
+  of the server's input, kills the call's `idfon` process, so a `card_wait` or
+  an `answer` nobody waits for doesn't run on (and take the next answer or
+  call). A cancelled call gets no response. An approval already on the phone
+  stays there until it expires; its Allow then does nothing.
+- **A send says what is known**: `send` and `card send` print `queued for bob
+  (OP)`, since the daemon delivers from there, and `room send` names how many
+  members it is queued for and who not. `operation wait OP` exits non-zero
+  unless the message was delivered (`--json`: `error`, with the operation still
+  under `result`); `--wait` ends at once when the message can't arrive, and
+  tells `not delivered` from `delivered, but no reply`.
+- **One run, one message**: every `send`, a file too, gets its own idempotency
+  key; `--idempotency-key KEY` is the way to repeat a command without sending
+  twice.
 - **Errors name the next command**: an error prints once, `idfon: <error>`,
   then for daemon errors a `hint:` line (`hint_for` in `main.rs`); timeouts
   say how to keep waiting (`idfon card wait … --card ID`, `idfon inbox --from
@@ -134,12 +149,18 @@ The CLI is judged by how easily an agent uses it from the skill alone
   `30s`, `1m30s`, `500ms`, `2h`, `30d`, as `human_duration` prints them.
 - **`inbox --new`** shows messages since the last `inbox --new`; the mark is a
   cursor in `<idfon home>/cli/`, per daemon socket, identity and `--from`.
+- **`recv` and `card wait --card` give each file and answer once**: they look
+  at what already arrived before they wait, and keep the ids of the events they
+  handed out in `<idfon home>/cli/taken-*.events` (the newest 2,000).
+- **A reader that goes away ends the command**: `idfon inbox | head -1` exits 0
+  without a word.
 - **A stale daemon restarts itself**: when the daemon the CLI autostarted
   (`IDFON_AUTOSTARTED=1`) reports that its code changed on disk
   (`daemon.status` `build.stale`, after a rebuild or an upgrade), the next
   command shuts it down and starts a fresh one, unless another client is
   connected or a broadcast runs. The mac app's daemon and a daemon a script
-  started are never touched.
+  started are never touched. It runs in its own process group, so Ctrl-C on the
+  command that started it doesn't end it.
 - **`idfon ask`** puts an Allow/Deny card (`kind: "ask"`) on a contact's phone
   and exits 0 only on Allow; deny, error or no answer within `--timeout`
   (default 5m) is non-zero. Only that contact's answer to that card counts.
