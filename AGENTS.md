@@ -138,6 +138,19 @@ model-chosen value as attacker-chosen.
   and transcripts, offer X25519MLKEM768 first. Never install `ring` as the
   rustls provider (it has no ML-KEM). Test (idfon-core):
   `the_process_default_prefers_hybrid`.
+- **What one contact sends holds up or ends nobody else.** Sends to a peer run
+  in that peer's own queue, off the holder's frame loop
+  (`crates/eve-idfon/src/lanes.rs`); envelopes that say nothing to an agent
+  (rosters, keys, settings) are never a turn; every wait on a speech provider
+  ends; the MCP server's input and output are bounded. A new parser of what a
+  contact or the model writes joins the seeded stress tests. Tests:
+  `a_peer_out_of_reach_holds_up_only_their_own_sends`,
+  `the_agent_hears_it_joined_a_group_not_every_change_to_it`,
+  `a_phone_that_does_not_take_its_transcripts_is_still_heard`,
+  `a_huge_output_is_cut_between_characters`, `stress_what_a_contact_writes`.
+- **The CLI prints a contact's text without control characters.** Use
+  `ux::peer_text` for one line and `ux::reply_text` for a whole reply. Test:
+  `a_reply_keeps_its_lines_and_loses_its_escapes`.
 - **Keys and secrets.** Generate keys and secrets with `openssl rand` under
   `umask 077` and keep the files 0600; never `$RANDOM` (eleven holder keys
   made that way were brute-forceable). Pass secrets by environment or file,
