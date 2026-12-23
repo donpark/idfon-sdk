@@ -147,7 +147,6 @@ that helps (with `--json`: `error.message` and `error.next`). Common ones:
 - `idfon ask` asks `--to PEER`, else the `ask.peer` setting. It must be
   another identity, such as the idfon app on the user's phone. `idfon config
   set ask.peer PEER` saves the contact's id, so a rename doesn't change it.
-- `idfon rpc METHOD '{json}'` calls any daemon method directly.
 - `idfon config show | set KEY VALUE | unset KEY` manage settings (env var wins over `~/.idfon/config.toml`); `--profile NAME` runs a separate daemon.
 - `idfon skill` prints this guide for the installed version. `idfon mcp server`
   runs idfon as an MCP server: commands are tools (`card send` → `card_send`),

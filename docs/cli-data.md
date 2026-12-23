@@ -58,7 +58,8 @@ idfon publish bundle.json --name site/bundle.json
   An oversized
   file fails with `413`. Live broadcasts and calls are not affected.
 - Edge config: `IDFON_EDGE_URL`, and `IDFON_FILES_TOKEN` (falls back to
-  `IDFON_EDGE_TOKEN`) for the upload bearer. `--url` and `--token` override.
+  `IDFON_EDGE_TOKEN`) for the upload bearer. `--url` picks another edge, and
+  `--token-env NAME` the environment variable that holds its token.
 
 ## Chunking
 
