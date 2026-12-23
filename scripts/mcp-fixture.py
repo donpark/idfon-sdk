@@ -563,6 +563,11 @@ def run_server_drive(binary, socket, phone_socket, files_dir, outside):
         assert init["result"]["protocolVersion"] == "2025-06-18", init
         assert init["result"]["serverInfo"]["name"] == "idfon", init
         proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        # Lines it can't take are refused, and the server goes on.
+        for line, code in [(b'\xff\xfe', -32700), (b"[" * 5000, -32700), (b'[{"jsonrpc":"2.0","id":9,"method":"ping"}]', -32600)]:
+            proc.stdin.write(line + b"\n")
+            refused = json.loads(reader.readline(10))
+            assert refused["error"]["code"] == code, refused
         listing = request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, meta=False)
         assert any(tool["name"] == "send" for tool in listing["result"]["tools"]), listing
     finally:

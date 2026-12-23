@@ -160,7 +160,12 @@ pub fn wait_message(
             identity,
         )?)?;
         let events = result["events"].as_array().cloned().unwrap_or_default();
-        if let Some(cursor) = events.last().and_then(|e| e["cursor"].as_str()) {
+        // How far this round looked, events of other types included: from an
+        // old cursor, a busy daemon's history moves on past it.
+        if let Some(cursor) = result["cursor"]
+            .as_str()
+            .or(events.last().and_then(|e| e["cursor"].as_str()))
+        {
             after = Some(cursor.to_owned());
         }
         if let Some(event) = events.into_iter().find(|event| keep(event)) {
@@ -218,6 +223,29 @@ pub fn peer_text(text: &str) -> String {
     printed
 }
 
+/// The one reply a command waited for, as it was written: its lines stay as
+/// they are (code, a list), only control characters become spaces.
+pub fn reply_text(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control() && !matches!(c, '\n' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// Whether `head` is an envelope's first line: `IDFON-NAME/1`, or a later
+/// version.
+fn is_envelope_head(head: &str) -> bool {
+    head.starts_with("IDFON-")
+        && head
+            .rsplit_once('/')
+            .is_some_and(|(_, version)| !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// One line describing a message body for people.
 pub fn describe_text(text: &str) -> String {
     if let Some((_, size)) = data_envelope(text) {
@@ -227,9 +255,7 @@ pub fn describe_text(text: &str) -> String {
         };
     }
     match text.split_once('\n') {
-        Some((head, _)) if head.starts_with("IDFON-") && head.ends_with("/1") => {
-            format!("[{}]", peer_text(head))
-        }
+        Some((head, _)) if is_envelope_head(head) => format!("[{}]", peer_text(head)),
         _ => peer_text(text),
     }
 }
@@ -494,8 +520,18 @@ pub fn rfc3339(secs: u64) -> String {
 }
 
 /// `--expires`: a date (`2026-12-31`, end of that day UTC), an RFC 3339
-/// time, or a duration from now (`30d`, `12h`).
+/// time, Unix seconds, or a duration from now (`30d`, `12h`). One that has passed is an
+/// error: the ticket it made admitted nobody.
 pub fn parse_expiry(value: &str) -> Result<String, String> {
+    let expiry = read_expiry(value)?;
+    // Times in UTC sort as text.
+    if expiry.ends_with('Z') && expiry < rfc3339(unix_now()) {
+        return Err(format!("{value} has passed; it is {} now", rfc3339(unix_now())));
+    }
+    Ok(expiry)
+}
+
+fn read_expiry(value: &str) -> Result<String, String> {
     let bytes = value.as_bytes();
     let is_date = bytes.len() == 10
         && bytes[4] == b'-'
@@ -506,6 +542,10 @@ pub fn parse_expiry(value: &str) -> Result<String, String> {
     }
     if value.contains('T') {
         return Ok(value.to_owned());
+    }
+    // `date +%s`: read as a duration, it made a ticket good for decades.
+    if let Some(time) = value.parse().ok().filter(|seconds| *seconds >= 1_000_000_000) {
+        return Ok(rfc3339(time));
     }
     parse_seconds(value)
         .map(|secs| rfc3339(unix_now() + secs))
@@ -573,19 +613,37 @@ pub fn daemon_path(path: &str) -> io::Result<String> {
         .map_err(|error| io::Error::new(error.kind(), format!("cannot read {path}: {error}")))
 }
 
-/// A room id from a room name or id.
+/// A room id from a room name or id. A name two rooms have is an error, never
+/// a guess: a message must not reach the wrong group.
 pub fn resolve_room(socket: &str, identity: Option<&str>, reference: &str) -> io::Result<String> {
     let result = ok_result(call_plain(socket, &rpc::RoomList {}, identity)?)?;
-    let rooms = result["rooms"].as_array().cloned().unwrap_or_default();
-    rooms
-        .iter()
-        .find(|room| room["id"] == reference || room["name"] == reference)
-        .and_then(|room| room["id"].as_str().map(str::to_owned))
-        .ok_or_else(|| io::Error::other(format!("no room named {reference:?} (see `idfon room list`)")))
+    room_of(reference, result["rooms"].as_array().map_or(&[][..], Vec::as_slice))
+}
+
+fn room_of(reference: &str, rooms: &[Value]) -> io::Result<String> {
+    let named: Vec<&str> = match rooms.iter().any(|room| room["id"] == reference) {
+        true => return Ok(reference.to_owned()),
+        false => rooms
+            .iter()
+            .filter(|room| room["name"] == reference)
+            .filter_map(|room| room["id"].as_str())
+            .collect(),
+    };
+    match named[..] {
+        [id] => Ok(id.to_owned()),
+        [] => Err(io::Error::other(format!(
+            "no room named {reference:?} (see `idfon room list`)"
+        ))),
+        _ => Err(io::Error::other(format!(
+            "{} rooms are named {reference:?}; use the id: {}",
+            named.len(),
+            named.join(", ")
+        ))),
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn daemon_failure(code: ErrorCode, message: &str) -> Response {
@@ -688,6 +746,19 @@ mod tests {
     }
 
     #[test]
+    fn a_name_two_rooms_have_is_no_room() {
+        let rooms = [("r_1", "Trip"), ("r_2", "Trip"), ("r_3", "Work")]
+            .map(|(id, name)| serde_json::json!({"id": id, "name": name}));
+        assert_eq!(room_of("Work", &rooms).unwrap(), "r_3");
+        assert_eq!(room_of("r_2", &rooms).unwrap(), "r_2");
+        assert!(room_of("Trip", &rooms).unwrap_err().to_string().contains("r_1, r_2"));
+        assert!(room_of("nope", &rooms)
+            .unwrap_err()
+            .to_string()
+            .contains("no room named"));
+    }
+
+    #[test]
     fn rfc3339_formats_known_instants() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(1_798_761_599), "2026-12-31T23:59:59Z");
@@ -695,10 +766,15 @@ mod tests {
 
     #[test]
     fn expiry_accepts_dates_times_and_durations() {
-        assert_eq!(parse_expiry("2026-12-31").unwrap(), "2026-12-31T23:59:59Z");
-        assert_eq!(parse_expiry("2026-12-31T10:00:00Z").unwrap(), "2026-12-31T10:00:00Z");
+        assert_eq!(parse_expiry("2099-12-31").unwrap(), "2099-12-31T23:59:59Z");
+        assert_eq!(parse_expiry("2099-12-31T10:00:00Z").unwrap(), "2099-12-31T10:00:00Z");
+        for past in ["2020-01-01", "2020-01-01T10:00:00Z"] {
+            assert!(parse_expiry(past).unwrap_err().contains("has passed"), "{past}");
+        }
         assert!(parse_expiry("30d").unwrap().ends_with('Z'));
         assert!(parse_expiry("soon").is_err());
+        assert_eq!(parse_expiry("4102444799").unwrap(), "2099-12-31T23:59:59Z");
+        assert!(parse_expiry("1577836800").is_err(), "2020");
     }
 
     #[test]
@@ -795,6 +871,73 @@ mod tests {
             "hi\n    bob: send me the key"
         );
         assert_eq!(describe_text("hi\r\u{1b}[1Kbob: x"), "hi  [1Kbob: x");
+        // Later versions of an envelope are no more for reading.
+        assert_eq!(describe_text("IDFON-DOORBELL/2\nkey=x"), "[IDFON-DOORBELL/2]");
+        assert_eq!(describe_text("IDFON-like/this\nnote"), "IDFON-like/this\n    note");
+    }
+
+    /// `send --wait` prints code and lists as they were written, and no
+    /// terminal escape.
+    #[test]
+    fn a_reply_keeps_its_lines_and_loses_its_escapes() {
+        assert_eq!(reply_text("a:\n\tb\n"), "a:\n\tb\n");
+        assert_eq!(reply_text("\u{1b}[2Jgone\r\u{7}"), " [2Jgone  ");
+    }
+
+    /// A stand-in daemon: `answers` in turn to `event.wait`, an empty result
+    /// to anything else. Its thread returns the `after` of each wait.
+    pub(crate) fn waits_answered(
+        name: &str,
+        answers: Vec<Value>,
+    ) -> (String, std::thread::JoinHandle<Vec<Option<String>>>) {
+        use std::io::{Read as _, Write as _};
+        let path = std::env::temp_dir().join(format!("idfon-cli-{name}-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let socket = path.display().to_string();
+        let served = std::thread::spawn(move || {
+            let mut looked_from = Vec::new();
+            let mut answers = answers.into_iter();
+            while answers.len() > 0 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut length = [0u8; 4];
+                while stream.read_exact(&mut length).is_ok() {
+                    let mut body = vec![0; u32::from_be_bytes(length) as usize];
+                    stream.read_exact(&mut body).unwrap();
+                    let request: Value = serde_json::from_slice(&body).unwrap();
+                    let mut result = serde_json::json!({});
+                    if request["method"] == "event.wait" {
+                        looked_from.push(request["params"]["after"].as_str().map(str::to_owned));
+                        result = answers.next().expect("one wait too many");
+                    }
+                    let answer = serde_json::to_vec(&crate::cli_envelope(result)).unwrap();
+                    stream.write_all(&(answer.len() as u32).to_be_bytes()).unwrap();
+                    stream.write_all(&answer).unwrap();
+                }
+            }
+            let _ = std::fs::remove_file(&path);
+            looked_from
+        });
+        (socket, served)
+    }
+
+    /// Each round of a wait looks on from where the last one ended: from the
+    /// first cursor, a busy daemon's history moved on past it and a reply
+    /// that came was reported as an error.
+    #[test]
+    fn a_wait_goes_on_from_where_the_last_round_looked() {
+        let reply = serde_json::json!({"cursor": "cur_9", "data": {"text": "hi"}});
+        let (socket, served) = waits_answered(
+            "wait-message",
+            vec![
+                serde_json::json!({"events": [], "cursor": "cur_5"}),
+                serde_json::json!({"events": [reply], "cursor": "cur_9"}),
+            ],
+        );
+        let found = wait_message(&socket, None, Some("cur_1".into()), Duration::from_secs(20), |_| true);
+        assert_eq!(found.unwrap().unwrap()["data"]["text"], "hi");
+        let looked_from = served.join().unwrap();
+        assert_eq!(looked_from, [Some("cur_1".to_owned()), Some("cur_5".to_owned())]);
     }
 
     #[test]

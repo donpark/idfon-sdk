@@ -411,6 +411,8 @@ async function speakStreamed(cfg, text, call, signal) {
 /// The spoken form of a reply: `IDFON-SPEAK/1` carries it in its `text` field
 /// (docs/voice-multimodal.md); every other IDFON-*/1 envelope block is markup
 /// that must never be read aloud (hearing it read is the 'countdown' gibberish).
+/// One is its header and a line of JSON, or `key=value` lines (a file's
+/// ticket, an invite), which go to the end: tools' envelopes come last.
 function spokenText(reply) {
   const speak = /IDFON-SPEAK\/1\s*\n(\{[^\n]*\})/.exec(reply);
   if (speak) {
@@ -419,7 +421,11 @@ function spokenText(reply) {
       if (t) return String(t).trim();
     } catch { /* fall through to stripping */ }
   }
-  return reply.replace(/IDFON-[A-Z-]+\/1\s*\n\{[^\n]*\}/g, "").trim();
+  // The name's length is bounded: "IDFON-IDFON-…" took time by its square.
+  return reply
+    .replace(/IDFON-[A-Z-]{1,32}\/\d+\s*\n\{[^\n]*\}/g, "")
+    .replace(/(?:^|\n)IDFON-[A-Z-]{1,32}\/\d+[ \t\r]*(?:\n[\s\S]*)?$/, "")
+    .trim();
 }
 
 // Energy endpointer (|s16| > 300, 800 ms quiet tail), mirroring idfon-voice.

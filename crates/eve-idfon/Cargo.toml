@@ -10,6 +10,7 @@ name = "eve-idfon"
 path = "src/main.rs"
 
 [dev-dependencies]
+idfon-stress = { path = "../../../idfon-core/crates/idfon-stress" }
 tokio = { version = "1", features = ["test-util"] }
 
 [dependencies]

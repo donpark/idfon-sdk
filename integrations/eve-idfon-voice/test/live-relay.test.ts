@@ -17,7 +17,7 @@ const relayPath = join(dirname(fileURLToPath(import.meta.url)), "..", "live-rela
 const SECRET = "test-secret";
 const FRAME = 480; // 20 ms at 24 kHz
 // Sample values that tell the mock STT which call's audio it heard.
-const LEVELS: Record<number, string> = { 1000: "a", 2000: "b", 3000: "slow", 4000: "hung", 5000: "long" };
+const LEVELS: Record<number, string> = { 1000: "a", 2000: "b", 3000: "slow", 4000: "hung", 5000: "long", 6000: "file" };
 
 type Transcript = { peer_id: string; call_id: string; turn_id: string; role: string; text: string };
 
@@ -70,6 +70,7 @@ function mockBridge() {
         if (text.includes("slow")) await new Promise((resolve) => setTimeout(resolve, 1500));
         if (text === "hung") return; // takes the audio and never answers
         if (text === "long") return json({ text: "Once upon a time. ".repeat(300).trim() });
+        if (text === "file") return json({ text: "Here it is.\nIDFON-DATA/1\nticket=blobabc\nsize=22" });
         if (!res.destroyed) json({ text });
         return;
       }
@@ -334,6 +335,21 @@ test("a reply longer than the provider takes at once is spoken in pieces", async
     await until("the whole story", () => story().join(" ").length >= 300 * 18 - 1);
     assert.equal(story().join(" "), "Once upon a time. ".repeat(300).trim());
     assert.ok(story().every((text) => text.endsWith(".")), "cut inside a sentence");
+  } finally {
+    clearInterval(pump);
+    await stop();
+  }
+});
+
+test("a file's ticket is never read aloud", async () => {
+  const { bridge, stop } = await startRelay();
+  const pump = setInterval(() => frames(bridge.event, "call-f", 0, 1), 20);
+  try {
+    await bridge.ready;
+    frames(bridge.event, "call-f", 6000, 60);
+    frames(bridge.event, "call-f", 0, 45);
+    await until("a reply", () => bridge.spoken.some((text) => text.startsWith("Here")));
+    assert.equal(bridge.spoken.find((text) => text.startsWith("Here")), "Here it is.");
   } finally {
     clearInterval(pump);
     await stop();

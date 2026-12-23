@@ -403,6 +403,26 @@ mod tests {
         format!("{GROUP_HEADER}\npayload={}", BASE64.encode(payload.to_string()))
     }
 
+    /// An invite is a contact's word: whatever it holds, it is read or not,
+    /// and the note it makes is one short line.
+    #[test]
+    fn stress_an_invite() {
+        let payload = r#"{"id":"r","name":"Weekend","kind":"group","members":[{"id":"a","name":"x"},{"id":"b"}],"removed":["c"]}"#;
+        let check = |json: &str| {
+            let text = format!("{GROUP_HEADER}\npayload={}", BASE64.encode(json));
+            let Some(invite) = parse_invite(&text) else { return };
+            let note = joined_note(&invite.name, invite.members.len());
+            assert!(!note.contains(char::is_control) && note.chars().count() < 160, "{note}");
+            RoomRegistry::default().apply_invite(Some(&invite.id), "a", "me", &text);
+        };
+        idfon_stress::text("holder_invite", &[payload], check);
+        idfon_stress::large("holder_invite", &["[", "{\"a\":", "\"", "{\"id\":\"a\"},"], check);
+        let sample = invite("r", &["a"]);
+        idfon_stress::text("holder_invite_text", &[&sample], |text| {
+            parse_invite(text);
+        });
+    }
+
     fn temp_home(name: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let home = std::env::temp_dir().join(format!("eve-idfon-rooms-{name}-{}-{nanos}", std::process::id()));

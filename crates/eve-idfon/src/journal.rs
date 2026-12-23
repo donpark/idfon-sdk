@@ -208,10 +208,12 @@ impl Journal {
         let mut targets = HashMap::new();
         let mut admitted = HashMap::new();
         if let Ok(file) = File::open(&log_path) {
-            for line in BufReader::new(file).lines() {
+            // Bytes: a line torn inside a character is no text, and reading
+            // it as one ended the journal there.
+            for line in BufReader::new(file).split(b'\n') {
                 let Ok(line) = line else { break };
-                // A torn last line (a crash mid-write) is skipped.
-                let Ok(entry) = serde_json::from_str::<Entry>(&line) else {
+                // A torn line (a crash, or a full disk, mid-write) is skipped.
+                let Ok(entry) = serde_json::from_slice::<Entry>(&line) else {
                     continue;
                 };
                 match entry {
@@ -445,7 +447,13 @@ impl Journal {
     fn append(&mut self, entry: &Entry) -> Result<()> {
         let mut line = serde_json::to_string(entry)?;
         line.push('\n');
-        self.log.write_all(line.as_bytes())?;
+        let end = self.log.metadata()?.len();
+        if let Err(error) = self.log.write_all(line.as_bytes()) {
+            // Part of it is there (a full disk): the next entry would be
+            // written onto its end, and lost with it.
+            let _ = self.log.set_len(end);
+            return Err(error.into());
+        }
         self.log.sync_data()?;
         self.appended += 1;
         if self.appended > 2048 + 2 * self.order.len() {
@@ -981,6 +989,20 @@ mod tests {
         drop(journal);
         let journal = Journal::open_at(&home, now + 30 * 24 * HOUR_MS, |_, _| true).unwrap();
         assert_eq!(target_keys(&journal), ["chatty-2"]);
+    }
+
+    #[test]
+    fn a_torn_line_takes_no_later_turn_with_it() {
+        let home = temp_home("torn");
+        std::fs::create_dir_all(&home).unwrap();
+        let entry = |key: &str| {
+            let entry = serde_json::json!({"op": "turn", "key": key, "target": target("p1"), "at_ms": wall_ms()});
+            format!("{entry}\n").into_bytes()
+        };
+        // Torn inside a character of a name.
+        let torn = b"{\"op\":\"turn\",\"key\":\"caf\xc3\n".to_vec();
+        std::fs::write(home.join("turns.jsonl"), [entry("one"), torn, entry("two")].concat()).unwrap();
+        assert_eq!(target_keys(&Journal::open(&home).unwrap()), ["one", "two"]);
     }
 
     #[test]

@@ -269,8 +269,10 @@ impl Tool {
             }
         }
         let mut argv = Vec::new();
-        if arguments.get("json").and_then(Value::as_bool) == Some(true) {
-            argv.push("--json".to_owned());
+        match arguments.get("json") {
+            Some(Value::Bool(true)) => argv.push("--json".to_owned()),
+            None | Some(Value::Bool(false) | Value::Null) => {}
+            Some(_) => return Err("json must be true or false".into()),
         }
         argv.extend(self.path.iter().cloned());
         let mut positionals: Vec<(usize, Vec<String>)> = Vec::new();
@@ -429,12 +431,21 @@ pub fn serve<P: People + 'static>(globals: Vec<String>, files: Files<P>) -> io::
     let calls = Arc::new(Calls::default());
     let _end = EndCalls(Arc::clone(&calls));
     let mut legacy = false;
-    for line in io::stdin().lock().lines() {
+    // Bytes, not text: one line that isn't UTF-8 ended the server.
+    for line in io::stdin().lock().split(b'\n') {
         let line = line?;
-        if line.trim().is_empty() {
+        if line.trim_ascii().is_empty() {
             continue;
         }
-        let request: Value = match serde_json::from_str(&line) {
+        let request: Value = match serde_json::from_slice(&line) {
+            Ok(value) if !Value::is_object(&value) => {
+                // A batch, which nothing answered: its client waited for ever.
+                write(
+                    &stdout,
+                    &json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32600, "message": "send one request object per line"}}),
+                );
+                continue;
+            }
             Ok(value) => value,
             Err(error) => {
                 write(
@@ -586,7 +597,9 @@ fn run(globals: &[String], argv: &[String], calls: &Calls, number: u64) -> (Stri
         bytes
     });
     let mut printed = Vec::new();
-    let _ = stdout.read_to_end(&mut printed);
+    let _ = (&mut stdout).take(MAX_PRINTED).read_to_end(&mut printed);
+    // The rest too, so the command can end.
+    let left_out = io::copy(&mut stdout, &mut io::sink()).unwrap_or(0);
     let stderr = errors.join().unwrap_or_default();
     // Both pipes are closed: it has exited, or is about to.
     let status = match calls.exited(number).map(|mut child| child.wait()) {
@@ -594,13 +607,7 @@ fn run(globals: &[String], argv: &[String], calls: &Calls, number: u64) -> (Stri
         Some(Err(error)) => return (format!("cannot run idfon: {error}"), true),
         None => return cancelled(),
     };
-    let mut text = match String::from_utf8(printed) {
-        Ok(text) => text,
-        Err(error) => format!(
-            "({} bytes of binary output; pass `out` to save it to a file)\n",
-            error.as_bytes().len()
-        ),
-    };
+    let mut text = as_text(printed, left_out);
     let stderr = String::from_utf8_lossy(&stderr);
     if !stderr.trim().is_empty() && !(json && !text.trim().is_empty()) {
         text.push_str(&stderr);
@@ -614,6 +621,29 @@ fn run(globals: &[String], argv: &[String], calls: &Calls, number: u64) -> (Stri
         };
     }
     (text.trim_end().to_owned(), failed)
+}
+
+/// The most a call returns. What a command prints can be a contact's file,
+/// of any size: all of it was held here, and handed to the model.
+const MAX_PRINTED: u64 = 4 << 20;
+
+/// What a command printed, as text, given how many more bytes came after.
+fn as_text(mut printed: Vec<u8>, left_out: u64) -> String {
+    let total = printed.len() as u64 + left_out;
+    if let (true, Err(error)) = (left_out > 0, std::str::from_utf8(&printed)) {
+        // Cut inside a character.
+        if error.error_len().is_none() {
+            let whole = error.valid_up_to();
+            printed.truncate(whole);
+        }
+    }
+    match String::from_utf8(printed) {
+        Ok(text) if left_out == 0 => text,
+        Ok(text) => {
+            format!("{text}\n(cut: {total} bytes in all; pass `out` to save them to a file, or ask for less)\n")
+        }
+        Err(_) => format!("({total} bytes of binary output; pass `out` to save it to a file)\n"),
+    }
 }
 
 fn write(stdout: &Mutex<io::Stdout>, value: &Value) {
@@ -739,6 +769,15 @@ mod tests {
         assert!(calls.lock().iter().any(|call| call.number == two));
         drop(EndCalls(Arc::new(calls)));
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_huge_output_is_cut_between_characters() {
+        assert_eq!(as_text(b"hi\n".to_vec(), 0), "hi\n");
+        let cut = as_text("caf\u{e9}".as_bytes()[..4].to_vec(), 10);
+        assert!(cut.starts_with("caf\n(cut: 14 bytes in all"), "{cut}");
+        assert!(as_text(vec![0xff, 0xfe], 0).starts_with("(2 bytes of binary"));
+        assert!(as_text(vec![0xff, b'a'], 5).starts_with("(7 bytes of binary"));
     }
 
     #[test]

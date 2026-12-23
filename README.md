@@ -77,7 +77,7 @@ idfon identity list            # one you; contacts get tags instead
 idfon tag add bob Work         # tags decide what contacts see (presence, photo)
 idfon card send bob "Lunch?" --action yes=Yes --action no=No --wait   # buttons; prints the answer
 idfon peer list
-idfon peer add <endpoint-id-or-address> --name bob
+idfon peer add bob.vcf --name bob   # a card (`idfon contact export`), an idfon://add link or a ticket
 
 # Store data and retrieve it by ticket
 idfon put recording.wav > ticket.txt

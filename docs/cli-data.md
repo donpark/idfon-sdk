@@ -131,7 +131,8 @@ idfon recv -o data.bin                      # takes a recent file, else waits
   an agent or an older CLI) that arrived within the last 2 minutes
   (`--since`) and that no `recv` saved yet, else waits (default 60 s,
   `--timeout`) for the next one, fetches the blob, and streams it to stdout or
-  `-o FILE`. So one `recv` per file saves them all, in order. `--from PEER`
+  `-o FILE`. So one `recv` per file saves them all, in order. A file it can't
+  fetch is named on stderr and the next one taken. `--from PEER`
   filters by sender. The declared size is verified against the fetched byte
   count.
 - Received text messages that are not file envelopes are ignored, so `recv`

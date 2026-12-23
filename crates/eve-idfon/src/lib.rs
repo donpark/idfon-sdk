@@ -2555,16 +2555,18 @@ fn escape_envelopes(text: &str) -> String {
     let mut escaped = String::with_capacity(rest.len());
     while let Some(at) = rest.find(PREFIX) {
         let (before, header) = rest.split_at(at);
-        let tail = &header[PREFIX.len()..];
-        let kind = tail
+        // The whole run of a header's letters at once: from each "IDFON-" to
+        // its end, "IDFON-IDFON-…" took time by its square.
+        let run = header
             .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
-            .unwrap_or(tail.len());
+            .unwrap_or(header.len());
+        let (run, tail) = header.split_at(run);
         escaped.push_str(before);
-        escaped.push_str(if tail[kind..].starts_with('/') {
-            "IDFON_"
+        if tail.starts_with('/') {
+            escaped.push_str(&run.replace(PREFIX, "IDFON_"));
         } else {
-            PREFIX
-        });
+            escaped.push_str(run);
+        }
         rest = tail;
     }
     escaped.push_str(rest);
@@ -3786,6 +3788,58 @@ mod tests {
         assert!(!may_receive("b:1|a:9|b", &target(None), member));
     }
 
+    /// Every envelope a contact's message may hold, under changed input
+    /// (idfon-core crates/idfon-stress): nothing panics, hangs or allocates by
+    /// the sender's number.
+    #[test]
+    fn stress_what_a_contact_writes() {
+        let payload = |json: &str| BASE64.encode(json);
+        let samples = [
+            encode_a2a_envelope(1, "hi", Some("00-t"), Some("x")),
+            format!(
+                "IDFON-STATUS/1\npayload={}\n",
+                payload(r#"{"event":"turn.failed","data":{"a":[1]}}"#)
+            ),
+            format!(
+                "IDFON-HITL-RESPONSE/1\npayload={}\n",
+                payload(r#"[{"requestId":"r","value":"yes"}]"#)
+            ),
+            "IDFON-FILE/1\nname=a.png\nsize=12\nticket=blobabc\nIDFON-REF/1\n{}".to_owned(),
+            "see you\nIDFON-LINK/1\ntitle=x\nIDFON-FROM/1\nname=QQ==\nbye".to_owned(),
+            "IDFON-READ/1\nid=1".to_owned(),
+        ];
+        let samples: Vec<&str> = samples.iter().map(String::as_str).collect();
+        let check = |text: &str| {
+            if let Some(envelope) = parse_a2a_envelope(text) {
+                let again = encode_a2a_envelope(envelope.depth, &envelope.text, None, None);
+                assert_eq!(parse_a2a_envelope(&again).map(|read| read.text), Some(envelope.text));
+            }
+            parse_status_envelope(text);
+            parse_input_response(text);
+            parse_data_envelope(text);
+            ambient_envelope(text);
+            let kept = strip_annotation_envelopes(text);
+            assert!(kept.len() <= text.len());
+            assert!(!escape_envelopes(text).contains("IDFON-FILE/1"));
+        };
+        idfon_stress::text("holder_contact_text", &samples, check);
+        idfon_stress::large(
+            "holder_contact_text",
+            &[
+                "IDFON-",
+                "IDFON-FILE/1\n",
+                "IDFON-LINK/1\n",
+                "a=b\n",
+                "payload=",
+                "\n",
+                "=",
+                "\nIDFON-",
+                "é",
+            ],
+            check,
+        );
+    }
+
     #[test]
     fn model_text_cannot_carry_an_envelope() {
         for (text, escaped) in [
@@ -3798,6 +3852,11 @@ mod tests {
         ] {
             assert_eq!(escape_envelopes(text), escaped);
         }
+        // In time by its length, not by its square (minutes for this one).
+        let started = std::time::Instant::now();
+        let text = "IDFON-".repeat(100_000);
+        assert_eq!(escape_envelopes(&text), text);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

@@ -66,7 +66,7 @@ idfon ask "Delete build/?" --to don # Allow/Deny on don's phone, even locked (it
 
 idfon access check bob [CAPABILITY] # may you message bob? (default message.send)
 idfon access grant bob              # allow sending to and receiving from bob
-idfon access ticket bob --expires 2026-12-31   # a ticket that lets bob message you
+idfon access ticket bob --expires 30d   # a ticket that lets bob message you
 idfon request list                  # messages from people who aren't your contacts
                                     #   yet, or whom you know only from a group (held
                                     #   until you decide)

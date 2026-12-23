@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { defineChannel, POST } from "eve/channels";
 import { parseAnswers } from "eve/client";
 
+import { attachmentName, mediaTypeForName } from "../attachment";
 import extension from "../extension";
 import { logger } from "../log";
 import { drainEnvelopes } from "../outbox";
@@ -12,26 +13,6 @@ import { bridge as client } from "../bridge";
 import { lateTurnNote } from "../late";
 
 const log = logger("idfon.agent");
-
-const MIME_BY_EXTENSION: Record<string, string> = {
-  png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif",
-  webp: "image/webp", pdf: "application/pdf", txt: "text/plain",
-  md: "text/markdown", json: "application/json", csv: "text/csv",
-  html: "text/html", svg: "image/svg+xml", wav: "audio/wav",
-  mp3: "audio/mpeg", ogg: "audio/ogg", mp4: "video/mp4",
-};
-
-/// The attachment's file name, from its envelope's `name=` line.
-function attachmentName(text: string): string {
-  return /(?:^|\n)name=([^\n]+)/.exec(text)?.[1]?.trim() ?? "";
-}
-
-/// Media type from a file name, so an image (e.g. a screenshot) reaches the
-/// model as an image, a text file as text, and neither as an opaque blob.
-function mediaTypeForName(name: string): string {
-  const ext = name.toLowerCase().split(".").pop() ?? "";
-  return MIME_BY_EXTENSION[ext] ?? "application/octet-stream";
-}
 
 type TurnIn = {
   message_id: string;

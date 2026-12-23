@@ -15,7 +15,11 @@
  */
 export function escapeEnvelopes(text: string): string {
   // U+212A (KELVIN SIGN) compares equal to K in the apps' string search.
-  return text.replaceAll("\u212a", "K").replace(/IDFON-(?=[A-Z0-9-]*\/)/g, "IDFON_");
+  // By whole runs of a header's letters: looking ahead from each "IDFON-" took
+  // time by the square of "IDFON-IDFON-…".
+  return text
+    .replaceAll("\u212a", "K")
+    .replace(/[A-Z0-9-]+\/?/g, (run) => (run.endsWith("/") ? run.replaceAll("IDFON-", "IDFON_") : run));
 }
 
 /** `HEADER\n{json}`. */

@@ -171,6 +171,9 @@ echo "PASS: access check not granted"
 S=$(Q "$A" access check --subject "$B_PID" --capability bogus.cap --json)
 echo "$S" | jq -e '.ok == true and .result.allowed == false' >/dev/null
 echo "PASS: open capability with no grant reports not-allowed"
+Q "$A" access check bob messge.send 2>&1 >/dev/null | grep -q 'no capability "messge.send"'
+Q "$A" access ticket bob --capability messge.send 2>&1 >/dev/null | grep -q 'no capability "messge.send"'
+echo "PASS: a mistyped capability is named"
 T=$(Q "$A" access ticket --subject "$B_PID" --capability message.send)
 [ -n "$T" ] && [ "$T" != null ]
 echo "PASS: access ticket prints the ticket"
@@ -194,6 +197,7 @@ echo "PASS: access grant by name keys on the peer id"
 # Like an MCP contact, this peer's id (an account id) is not its endpoint id:
 # a grant by endpoint id must land on the peer id.
 M_EP=$(printf '%064d' 7)
+fails "peer add of a mistyped path" Q "$A" peer add carol.vfc --json
 ok "peer add (id differs from endpoint id)" Q "$A" peer add mcp-like --name mcpish --endpoint-id "$M_EP" --json
 S=$(Q "$A" access grant "$M_EP" vendor.by.endpoint --custom --json)
 echo "$S" | jq -e '.result.grants[0].grant.subject == "mcp-like"' >/dev/null
@@ -407,6 +411,8 @@ rm -f "$(echo "$S" | jq -r .result.out)"
 echo "PASS: get --json saves to a file the envelope names"
 Q "$A" get "$T" -o "$work/no-such-dir/x" 2>&1 | grep -q "cannot write $work/no-such-dir/x"
 echo "PASS: get -o names the file it cannot write"
+(cd "$work" && Q "$A" get "$T" -o - | cmp -s "$work/payload.bin" - && [ ! -e ./- ])
+echo "PASS: get -o - writes to stdout"
 Q "$A" put </dev/null 2>&1 | grep -q 'no data on stdin; pass FILE'
 echo "PASS: put with empty stdin refuses to store nothing"
 Q "$A" contact import "$work/no-such.vcf" 2>&1 | grep -q "cannot read $work/no-such.vcf"
@@ -435,6 +441,14 @@ done
 [ "$(H "$B" recv --timeout 1s 2>/dev/null)" = second ]
 fails "recv gives a file once" H "$B" recv --timeout 300ms
 echo "PASS: recv takes files in the order they came"
+# One that can't be fetched doesn't hold back the one after it.
+Q "$A" send bob "$(printf 'IDFON-FILE/1\nname=broken.txt\nsize=3\nticket=blobbroken')" >/dev/null
+printf after > "$work/after.txt"
+Q "$A" send bob --file "$work/after.txt" >/dev/null
+[ "$(H "$B" recv --timeout 1s 2>"$work/recv.err")" = after ]
+grep -q "could not fetch a file from alice: .*not a blob ticket" "$work/recv.err"
+fails "recv gives up on a broken ticket" H "$B" recv --timeout 300ms
+echo "PASS: recv goes on past a file it can't fetch"
 # Every send is a message, the same file too; --idempotency-key makes it one.
 texts() { Q "$B" inbox -n 100 --json | jq -r '.result.messages[].data.text'; }
 BEFORE=$(texts | grep -cx 'name=first.txt')
@@ -536,6 +550,11 @@ Q "$C" room create --id room_cli_dan --name dan-only --member "$D_PID" --json >/
 if Q "$C" room send room_cli_dan "hello dan" --json >"$work/room.json"; then echo "FAIL: a room send to nobody exited 0" >&2; exit 1; fi
 jq -e '.ok == false and (.error.message | contains("not sent to")) and (.result.failures | length == 1)' "$work/room.json" >/dev/null
 echo "PASS: room send that reaches nobody fails"
+fails "room create with a member nobody knows" Q "$C" room create ghost --member nobody
+for _ in 1 2; do Q "$C" room create twin --json >/dev/null; done
+Q "$C" room leave twin 2>&1 | grep -q '2 rooms are named "twin"; use the id: r_'
+[ "$(Q "$C" room list --json | jq '[.result.rooms[] | select(.name == "twin")] | length')" = 2 ]
+echo "PASS: a name two rooms have is refused, not guessed"
 
 # C moves to a new phone: the same identity, a new endpoint key (Transfer to
 # New iPhone leaves the old one behind). C's daemon tells B at start, and
