@@ -168,9 +168,10 @@ agree "a c d" "a c d"
 [ "$(copy b)" = null ] || fail "b still holds the group"
 echo "ok: b left while a was off, and a heard it"
 
+# Whether anything on this daemon's disk (its socket aside) names b as a does.
+names_landlord() { find "$work/$1" -type f -exec cat {} + | LC_ALL=C grep -aq landlord-nickname; }
+names_landlord a || fail "the search finds nothing even where the name is"
 for who in b c d; do
-  if Q "$who" peer list --json | grep -q landlord-nickname || grep -aq landlord-nickname "$work/$who"/*; then
-    fail "$who has a's private name for b"
-  fi
+  if names_landlord "$who"; then fail "$who has a's private name for b"; fi
 done
 echo "PASS: one group on four devices, and a private name stayed private"
