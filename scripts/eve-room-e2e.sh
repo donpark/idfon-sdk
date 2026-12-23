@@ -131,10 +131,15 @@ for entry in "a b" "b a"; do
   # shellcheck disable=SC2086
   set -- $entry
   card=$("$NUF" --socket "$(sock "$2")" status --json)
-  "$NUF" --socket "$(sock "$1")" peer add "$(printf '%s' "$card" | jq -r .result.identity.public_key)" --name "$2" \
+  other=$(printf '%s' "$card" | jq -r .result.identity.public_key)
+  "$NUF" --socket "$(sock "$1")" peer add "$other" --name "$2" \
     --endpoint-id "$(printf '%s' "$card" | jq -r .result.identity.endpoint_id)" \
     --endpoint-addr "$(printf '%s' "$card" | jq -r '.result.ticket | implode')" \
     --device-set "$(printf '%s' "$card" | jq -r .result.identity.device_set)" --json >/dev/null
+  for capability in message.send message.receive; do
+    "$NUF" --socket "$(sock "$1")" access allow --subject "$other" \
+      --capability "$capability" --json >/dev/null
+  done
 done
 ROOM="r_$(printf '%032d' 21)"
 "$NUF" --socket "$(sock a)" room create --id "$ROOM" --name Room --member b --member eve-holder \
