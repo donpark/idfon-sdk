@@ -672,6 +672,16 @@ mod tests {
         EndpointAddr::new(endpoint.id()).with_ip_addr((std::net::Ipv4Addr::LOCALHOST, port).into())
     }
 
+    /// A port another device could reach has the macOS firewall ask about each
+    /// new test binary. Fails if `.cargo/config.toml` loses its setting.
+    #[tokio::test]
+    async fn a_tests_endpoint_is_reachable_from_this_mac_only() {
+        no_relay();
+        let sockets = bind_call_endpoint().await.expect("endpoint").bound_sockets();
+        assert!(!sockets.is_empty());
+        assert!(sockets.iter().all(|socket| socket.ip().is_loopback()), "{sockets:?}");
+    }
+
     /// idfon-core security invariant: every endpoint negotiates hybrid
     /// post-quantum key exchange. iroh-live's `EndpointConfig` (the agent's
     /// call endpoint until 2026-12-01) picks `ring`, which is X25519 only.
