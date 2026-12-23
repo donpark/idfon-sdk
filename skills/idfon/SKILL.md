@@ -66,9 +66,12 @@ idfon ask "Delete build/?" --to don # Allow/Deny on don's phone, even locked (it
                                     #   a sleeping phone); exits 0 only if don taps
                                     #   Allow (no answer in 5m counts as no)
 
+idfon access list [bob]             # who may do what: message.receive = they may message
+                                    #   you, message.send = you may message them
 idfon access check bob [CAPABILITY] # may you message bob? (default message.send)
 idfon access grant bob              # allow sending to and receiving from bob
 idfon access ticket bob --expires 30d   # a ticket that lets bob message you
+idfon access revoke bob message.receive # take it back, in groups too; tickets stop working
 idfon request list                  # messages from people who aren't your contacts
                                     #   yet, or whom you know only from a group (held
                                     #   until you decide)
@@ -89,7 +92,7 @@ idfon visibility --presence on      # show contacts when you're online (off by d
 - You speak as the user. What you `send`, `card send`, `room send` or `call`
   reaches real people under the user's name. Write only to people the user
   asked you to contact.
-- `request accept`/`decline`, `access grant`, `access ticket`, `peer remove`,
+- `request accept`/`decline`, `access grant`/`revoke`, `access ticket`, `peer remove`,
   `peer block`/`unblock`, `room add`/`remove`/`leave` (every member sees it), tag or visibility changes, `publish` (a public URL) and `contact invite` (a
   link that makes whoever opens it a contact) change who can reach the user. Do them when
   the user asked for them; otherwise ask first.
@@ -147,6 +150,7 @@ that helps (with `--json`: `error.message` and `error.next`). Common ones:
 - `idfon rpc METHOD '{json}'` calls any daemon method directly.
 - `idfon config show | set KEY VALUE | unset KEY` manage settings (env var wins over `~/.idfon/config.toml`); `--profile NAME` runs a separate daemon.
 - `idfon skill` prints this guide for the installed version. `idfon mcp server`
-  runs idfon as an MCP server: each command is a tool (`peer add` → `peer_add`),
-  except those that change settings, who is in a group, or who is blocked.
+  runs idfon as an MCP server: commands are tools (`card send` → `card_send`),
+  except those that change settings or who can reach the user (contacts,
+  requests, blocks, groups, access, invites). The user runs those in a terminal.
 - `idfon <command> --help` lists every flag.

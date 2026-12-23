@@ -160,6 +160,20 @@ says b "c hears this"
 hears c "c hears this"
 echo "ok: blocked at c alone, until unblocked"
 
+# Revoked for one person, it holds in the group, and a change of the group
+# doesn't give it back.
+Q c access revoke "$ID_b" message.receive | grep -q '^revoked message.receive' || fail "revoke said nothing"
+Q a rpc room.update "{\"room\":\"$ROOM\",\"name\":\"after the revoke\"}" >/dev/null
+agree "a b c d" "a b c d"
+says b "c took this right back" 2>/dev/null || true
+hears a "c took this right back"
+sleep 1
+silent c "c took this right back"
+Q c access grant "$ID_b" message.receive >/dev/null
+says b "c gave it back"
+hears c "c gave it back"
+echo "ok: revoked at c, kept by the group's next change, until granted again"
+
 stop a
 Q b room leave "$ROOM" --json >/dev/null
 agree "c d" "a c d"

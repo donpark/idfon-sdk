@@ -180,6 +180,12 @@ one (`ambiguous_peer`), is an error. So is a capability idfon doesn't know,
 which is most likely a typo: the error lists the known names. The daemon keeps
 a grant for any name, so `--custom` grants another program's own.
 
+`access list [PEER]` shows what was granted, one line per person and group,
+and what was taken back. `access revoke PEER CAPABILITY...` takes it back: the
+grants for groups too, and no ticket or group gives it again, one they never
+used included. Only `access grant` does (or accepting them). A ticket nobody
+has used yet is not in the list: idfon keeps no record of those.
+
 Alternatively, a sender can present a capability ticket issued by the
 receiver instead of a local grant: `idfon access ticket alice` (on B) prints
 the ticket token, which `send --capability-ticket` accepts; a verified ticket

@@ -161,12 +161,12 @@ idfon-mcp connect --peer '<peer-ticket>'
 connections. This area is experimental. See
 [MCP transport](docs/mcp-transport.md).
 
-To give an agent idfon itself as tools, run `idfon mcp server` (stdio): every
-CLI command is a tool (`peer add` is `peer_add`), except those that
-reconfigure the daemon (`rpc`, `config set`/`unset`, `provider`, `gateway`,
-and granting `mcp.transport`) and `contact invite` (its link adds whoever
-opens it to your contacts), and the skill (`idfon skill`) is the server's
-instructions:
+To give an agent idfon itself as tools, run `idfon mcp server` (stdio). It
+offers the CLI commands on a fixed list (`card send` is `card_send`): those
+that read, and those that send to people who are your contacts already.
+Commands that change who can reach you (contacts, requests, blocks, groups,
+access, invites) or idfon's settings are not tools; you run them in a
+terminal. The skill (`idfon skill`) is the server's instructions:
 
 ```json
 { "mcpServers": { "idfon": { "command": "idfon", "args": ["mcp", "server"] } } }

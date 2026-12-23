@@ -2,7 +2,8 @@
 set -eu
 
 # idfon as an MCP server: `idfon mcp server` speaks MCP over stdio and serves
-# every CLI command as a tool. Consent stays with the daemon: sending to an
+# the CLI commands on its list as tools; those that change who can reach the
+# user are not. Consent stays with the daemon: sending to an
 # ungranted peer comes back as a tool error (with the CLI's hint), sending to
 # a granted peer delivers. Files go out only from the files folder, or after
 # an Allow on the phone (a third daemon here), and are saved only in it.

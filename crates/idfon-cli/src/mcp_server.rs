@@ -1,15 +1,15 @@
 //! `idfon mcp server`: idfon as an MCP server over stdio.
 //!
-//! Every CLI command is a tool, generated from the clap definitions, so the
-//! MCP surface never falls behind the CLI: `peer add` is the tool `peer_add`,
-//! its positionals and flags are the tool's arguments. A call runs this same
+//! The commands in [`TOOLS`] are tools, generated from the clap definitions:
+//! `peer list` is the tool `peer_list`, a command's positionals and flags are
+//! the tool's arguments. A call runs this same
 //! binary with those arguments and returns what it printed (`json: true` adds
 //! `--json`: the text is then exactly one JSON envelope, errors included). A
 //! denied call comes back as a tool error with the daemon's message and hint.
 //! Calls get no stdin, so a command that reads it fails ("no data on stdin;
 //! pass FILE") rather than sending nothing. The daemon trusts every local
-//! caller, so the commands that reconfigure it are not tools (see [`EXCLUDED`]),
-//! and the files a call names are checked first ([`crate::mcp_files`]).
+//! caller, so what a call may do is decided here: by that list, and for the
+//! files a call names by [`crate::mcp_files`].
 //!
 //! Speaks MCP `2026-07-28` (`server/discover`, `_meta` on every request) and
 //! the older `initialize` handshake, for clients that still use it.
@@ -38,38 +38,73 @@ const META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
 const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_UNSUPPORTED_VERSION: i64 = -32022;
 
-/// Commands that are not tools: this server and the relay (`mcp …`, which
-/// block), `shutdown` (other clients share the daemon), `skill` (it is the
-/// server's instructions already), and the commands that reconfigure the
-/// daemon or go around the CLI. Peer text reaches the model through these
-/// tools, so a tool call may be a prompt injection: `rpc mcp.configure` or
-/// `config set mcp.command` plus an `mcp.transport` grant would hand a peer a
-/// shell, `config set ask.peer` would redirect approvals, `config set
-/// edge.url` would send the stored tokens elsewhere, `provider start`
-/// serves a local folder to peers, and `contact invite` makes a link that
-/// adds whoever opens it to the user's contacts. `room add` shows a person
-/// everything said in a group from then on; `room remove` and `peer block` make
-/// someone's messages vanish without a word, and unblocking undoes the user's own
-/// decision. The user runs these in a terminal.
-const EXCLUDED: &[&[&str]] = &[
-    &["mcp"],
-    &["shutdown"],
-    &["skill"],
-    &["rpc"],
-    &["config", "set"],
-    &["config", "unset"],
-    &["provider"],
-    &["gateway"],
-    &["contact", "invite"],
-    &["room", "add"],
-    &["room", "remove"],
-    &["peer", "block"],
-    &["peer", "unblock"],
-    &["request", "unblock"],
+/// The commands a model may run. Any other is not a tool, a new one neither
+/// until it is added here. Text from other people reaches the model through
+/// these tools, so a call may be a prompt injection: ask what it does for
+/// whoever wrote that text. A tool may read, and speak to people who are
+/// contacts already. Never one that
+///
+/// - changes who may reach the user, or whom a name reaches: contacts and their
+///   devices, contact requests, blocks, groups and who is in them, grants,
+///   tickets and invites (`peer add` and `send` in a row sent anything to
+///   anyone);
+/// - reconfigures the daemon or goes around the CLI: `rpc`, `config set`,
+///   `provider`, `gateway`, `mcp` (with a grant of `mcp.transport`, that
+///   handed a peer a shell; `ask.peer` picks who approves; `edge.url` is where
+///   the stored tokens go), `shutdown` (others use the daemon too).
+///
+/// The user runs those in a terminal.
+const TOOLS: &[&str] = &[
+    "send",
+    "inbox",
+    "recv",
+    "peer list",
+    "peer blocked",
+    "peer resolve",
+    "peer show",
+    "peer status",
+    "room list",
+    "room send",
+    "room call join",
+    "room call leave",
+    "room call status",
+    "put",
+    "get",
+    "live publish",
+    "live list",
+    "live stop",
+    "live watch",
+    "call",
+    "answer",
+    "access check",
+    "access list",
+    "request list",
+    "status",
+    "doctor",
+    "identity list",
+    "identity rename",
+    "tag list",
+    "tag add",
+    "tag remove",
+    "tag set",
+    "tag rename",
+    "tag delete",
+    "visibility",
+    "card send",
+    "card wait",
+    "ask",
+    "contact export",
+    "events",
+    "wait",
+    "operation get",
+    "operation wait",
+    "operation cancel",
+    "publish",
+    "fetch",
+    "web open",
+    "config path",
+    "config show",
 ];
-/// Capabilities a tool call may not grant or put in a ticket: `mcp.transport`
-/// splices the holder to the configured local MCP command.
-const REFUSED_CAPABILITIES: &[&str] = &["mcp.transport"];
 /// Flags that would block forever under a tool call.
 const EXCLUDED_ARGS: &[&str] = &["follow"];
 /// (tool, argument) pairs no call may choose: `publish` sends the stored
@@ -104,11 +139,22 @@ pub struct Tool {
     params: Vec<Param>,
 }
 
-/// One tool per leaf command of the CLI, minus [`EXCLUDED`].
+/// The commands in [`TOOLS`].
 pub fn tools() -> Vec<Tool> {
+    tools_of(crate::Cli::command())
+}
+
+fn tools_of(command: clap::Command) -> Vec<Tool> {
+    let mut commands = commands_of(command);
+    commands.retain(|tool| TOOLS.contains(&tool.path.join(" ").as_str()));
+    commands
+}
+
+/// Every command that does something (`peer add`, not `peer`), as the tool it
+/// would be.
+fn commands_of(mut command: clap::Command) -> Vec<Tool> {
     // Built, so positionals have their indices (globals are propagated too,
     // and skipped below: the server passes its own).
-    let mut command = crate::Cli::command();
     command.build();
     let mut out = Vec::new();
     collect(&command, &mut Vec::new(), &mut out);
@@ -121,17 +167,24 @@ fn collect(command: &clap::Command, path: &mut Vec<String>, out: &mut Vec<Tool>)
             continue;
         }
         path.push(sub.get_name().to_owned());
-        let excluded = EXCLUDED
-            .iter()
-            .any(|prefix| path.starts_with(&prefix.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
-        if !excluded {
-            if sub.has_subcommands() {
-                collect(sub, path, out);
-            } else {
-                out.push(tool(sub, path));
-            }
+        if sub.has_subcommands() {
+            collect(sub, path, out);
+        } else {
+            out.push(tool(sub, path));
         }
         path.pop();
+    }
+}
+
+/// Why there is no tool `name`: a model that knows the CLI asks for its other
+/// commands too.
+fn no_such_tool(name: &str) -> String {
+    match commands_of(crate::Cli::command()).iter().find(|tool| tool.name == name) {
+        Some(command) => format!(
+            "{name} is not a tool: only the user runs `idfon {}`, in a terminal",
+            command.path.join(" ")
+        ),
+        None => format!("Unknown tool: {name}"),
     }
 }
 
@@ -255,26 +308,6 @@ impl Tool {
                 return Err(format!("unknown argument {key:?} for {}", self.name));
             }
         }
-        if self.path.first().map(String::as_str) == Some("access") {
-            let named = ["capabilities", "capability"]
-                .iter()
-                .filter_map(|key| arguments.get(*key))
-                .flat_map(|value| match value {
-                    Value::Array(items) => items.clone(),
-                    other => vec![other.clone()],
-                });
-            for value in named {
-                if let Some(capability) = value
-                    .as_str()
-                    .filter(|text| REFUSED_CAPABILITIES.contains(&text.trim()))
-                {
-                    return Err(format!(
-                        "{capability} cannot be granted from a tool call; the user grants it in a terminal \
-                         (`idfon access grant <peer> {capability}`)"
-                    ));
-                }
-            }
-        }
         let mut argv = Vec::new();
         match arguments.get("json") {
             Some(Value::Bool(true)) => argv.push("--json".to_owned()),
@@ -337,11 +370,12 @@ fn scalar(value: &Value) -> Result<String, String> {
 /// The server's instructions: how tools map to commands, then the skill.
 fn instructions(files: &str) -> String {
     format!(
-        "Each tool is an idfon CLI command: `idfon peer add carol.vcf` is the tool `peer_add` with \
-         `{{\"input\": \"carol.vcf\"}}`; flags are arguments of the same name. The guide below uses \
-         CLI syntax. `rpc`, `config set`/`unset`, `provider` and `gateway` are not tools, and no \
-         tool grants `mcp.transport`: they reconfigure the daemon, so ask the user to run them in \
-         a terminal.\n\n{files}\n\n{}",
+        "Each tool is an idfon CLI command: `idfon peer show carol` is the tool `peer_show` with \
+         `{{\"ref\": \"carol\"}}`; flags are arguments of the same name. The guide below uses \
+         CLI syntax and names more commands than there are tools: those that change who can reach \
+         the user (adding or removing contacts, contact requests, blocks, groups and their members, \
+         access, invites) or idfon's settings are the user's to run, in a terminal. Say which \
+         command; don't look for a way around.\n\n{files}\n\n{}",
         crate::SKILL
     )
 }
@@ -546,7 +580,7 @@ fn call<P: People>(
 ) -> Value {
     let name = params["name"].as_str().unwrap_or_default();
     let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
-        return json!({"jsonrpc": "2.0", "id": id, "error": {"code": ERR_INVALID_PARAMS, "message": format!("Unknown tool: {name}")}});
+        return json!({"jsonrpc": "2.0", "id": id, "error": {"code": ERR_INVALID_PARAMS, "message": no_such_tool(name)}});
     };
     let (text, is_error) = execute(tool, files, &params["arguments"], run).unwrap_or_else(|message| (message, true));
     json!({"jsonrpc": "2.0", "id": id, "result": {
@@ -711,49 +745,113 @@ mod tests {
             .unwrap_or_else(|| panic!("no tool {name}"))
     }
 
+    /// Commands that are no tools, and why not is in [`TOOLS`]'s words.
+    const LEFT_OUT: &[&str] = &[
+        // Who may reach the user, and whom a name reaches.
+        "peer add",
+        "peer update",
+        "peer remove",
+        "peer device add",
+        "peer device update",
+        "peer device remove",
+        "peer block",
+        "peer unblock",
+        "contact import",
+        "contact invite",
+        "request accept",
+        "request decline",
+        "request unblock",
+        "room create",
+        "room add",
+        "room remove",
+        "room leave",
+        "access grant",
+        "access revoke",
+        "access ticket",
+        // The daemon's settings, and ways around the CLI.
+        "rpc",
+        "config set",
+        "config unset",
+        "provider start",
+        "provider stop",
+        "gateway start",
+        "gateway stop",
+        "mcp listen",
+        "mcp configure",
+        "shutdown",
+        // This server, and what it tells every client already.
+        "mcp server",
+        "skill",
+    ];
+
+    /// Every command is in one of the two lists. A new one is not a tool by
+    /// itself; this fails until someone has decided.
     #[test]
-    fn every_command_is_a_tool_except_the_excluded() {
-        let names: Vec<String> = tools().into_iter().map(|tool| tool.name).collect();
-        for name in [
-            "send",
-            "inbox",
-            "peer_add",
-            "card_send",
-            "card_wait",
-            "request_accept",
-            "ask",
-            "room_call_join",
-            "peer_blocked",
-            "access_grant",
-            "config_show",
-            "config_path",
-            "contact_export",
-            "contact_import",
-        ] {
-            assert!(names.contains(&name.to_owned()), "{name} missing from {names:?}");
+    fn every_command_is_a_tool_or_left_out_on_purpose() {
+        let commands: Vec<String> = commands_of(crate::Cli::command())
+            .iter()
+            .map(|tool| tool.path.join(" "))
+            .collect();
+        for command in &commands {
+            let (listed, left_out) = (TOOLS.contains(&command.as_str()), LEFT_OUT.contains(&command.as_str()));
+            assert!(
+                listed != left_out,
+                "`{command}`: put it in TOOLS if a model tricked by someone else's text may run it, else in LEFT_OUT"
+            );
         }
+        // A renamed command would leave its old name behind.
+        for name in TOOLS.iter().chain(LEFT_OUT) {
+            assert!(commands.contains(&name.to_string()), "`{name}` is no command");
+        }
+        assert_eq!(tools().len(), TOOLS.len());
+    }
+
+    #[test]
+    fn a_new_command_is_not_a_tool() {
+        let cli = crate::Cli::command()
+            .subcommand(clap::Command::new("wipe"))
+            .mut_subcommand("peer", |peer| peer.subcommand(clap::Command::new("export")));
+        let all: Vec<String> = commands_of(cli.clone()).into_iter().map(|tool| tool.name).collect();
+        assert!(all.contains(&"wipe".into()) && all.contains(&"peer_export".into()));
+        // Changing the command moves it, so in no order.
+        let names = |tools: Vec<Tool>| {
+            let mut names: Vec<String> = tools.into_iter().map(|tool| tool.name).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(tools_of(cli)), names(tools()));
+    }
+
+    /// With `mcp.transport` a peer once got `sh -c`. No tool grants anything,
+    /// makes a ticket or an invite, or changes who is a contact or in a group.
+    #[test]
+    fn tools_cannot_change_who_may_reach_you() {
         for name in [
-            "mcp_server",
-            "mcp_listen",
-            "mcp_configure",
-            "shutdown",
-            "skill",
-            "rpc",
-            "config_set",
-            "config_unset",
-            "provider_start",
-            "provider_stop",
-            "gateway_start",
-            "gateway_stop",
+            "access_grant",
+            "access_revoke",
+            "access_ticket",
             "contact_invite",
-            "room_add",
-            "room_remove",
+            "contact_import",
+            "peer_add",
+            "peer_update",
+            "peer_device_add",
             "peer_block",
             "peer_unblock",
+            "request_accept",
             "request_unblock",
+            "room_create",
+            "room_add",
+            "room_remove",
+            "rpc",
+            "config_set",
+            "mcp_configure",
         ] {
-            assert!(!names.contains(&name.to_owned()), "{name} should not be a tool");
+            assert!(tools().iter().all(|tool| tool.name != name), "{name}");
+            // Asked for all the same: whose it is to run.
+            let answer = no_such_tool(name);
+            assert!(answer.contains("only the user runs `idfon "), "{answer}");
         }
+        assert_eq!(no_such_tool("peer_ad"), "Unknown tool: peer_ad");
     }
 
     /// A cancelled call's process ends with it, and it gets no response.
@@ -793,27 +891,6 @@ mod tests {
         assert!(as_text(vec![0xff, b'a'], 5).starts_with("(7 bytes of binary"));
     }
 
-    #[test]
-    fn tools_cannot_grant_mcp_transport() {
-        let grant = find("access_grant");
-        assert!(grant
-            .argv(&json!({"peer": "bob", "capabilities": ["message.send", "mcp.transport"]}))
-            .is_err());
-        assert!(grant
-            .argv(&json!({"peer": "bob", "capabilities": [" mcp.transport "]}))
-            .is_err());
-        assert!(grant
-            .argv(&json!({"peer": "bob", "capabilities": ["message.send"]}))
-            .is_ok());
-        let ticket = find("access_ticket");
-        assert!(ticket
-            .argv(&json!({"peer": "bob", "capability": "mcp.transport"}))
-            .is_err());
-        assert!(ticket
-            .argv(&json!({"peer": "bob", "capability": "message.receive"}))
-            .is_ok());
-    }
-
     /// A new file argument must get a rule in `mcp_files::FILE_ARGS`: without
     /// one, a tricked model could send or overwrite any file through it.
     #[test]
@@ -824,7 +901,6 @@ mod tests {
             ("recv", "since"),
             ("send", "message"),
             ("put", "mime"),
-            ("access_ticket", "path_scope"),
             ("ask", "question"),
             ("contact_export", "peer"),
             ("fetch", "url"),
@@ -933,10 +1009,10 @@ mod tests {
                 "Lunch?"
             ]
         );
-        let argv = find("access_grant")
-            .argv(&json!({"peer": "bob", "capabilities": ["message.send"]}))
+        let argv = find("access_check")
+            .argv(&json!({"peer": "bob", "capability": "message.send"}))
             .unwrap();
-        assert_eq!(argv, ["access", "grant", "--", "bob", "message.send"]);
+        assert_eq!(argv, ["access", "check", "--", "bob", "message.send"]);
         assert!(find("send").argv(&json!({"peer": "bob", "bogus": 1})).is_err());
         assert!(
             find("card_send").argv(&json!({"peer": "bob"})).is_err(),
