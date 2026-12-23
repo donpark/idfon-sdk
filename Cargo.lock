@@ -2143,6 +2143,7 @@ dependencies = [
 name = "idfon-config"
 version = "0.20.0"
 dependencies = [
+ "libc",
  "toml",
  "toml_edit",
 ]

@@ -2745,6 +2745,14 @@ fn split_idfon_url(url: &str) -> io::Result<(String, String)> {
 fn http_get(addr: &str, path: &str, token: &str) -> io::Result<(u16, Vec<u8>)> {
     use std::io::{Read, Write};
 
+    // The path goes into the request line as is: a space or a line break
+    // would write headers, or a second request, with the gateway's token.
+    if path.bytes().any(|byte| byte <= b' ' || byte == 0x7f) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a URL cannot hold spaces or line breaks; percent-encode them",
+        ));
+    }
     let mut stream = std::net::TcpStream::connect(addr)?;
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n");
@@ -3183,9 +3191,19 @@ fn start_daemon(socket: &str) -> io::Result<Client> {
                     let stderr = std::fs::File::create(&daemon_log)
                         .map(Stdio::from)
                         .unwrap_or_else(|_| Stdio::null());
-                    let spawned = StdCommand::new(&daemon)
-                        .args(&location)
-                        .args(RELAY_ARGS.get().map_or(&[][..], Vec::as_slice))
+                    let mut command = StdCommand::new(&daemon);
+                    command.args(&location);
+                    let mut relay = RELAY_ARGS.get().into_iter().flatten();
+                    while let Some(arg) = relay.next() {
+                        // The daemon outlives this command, and `ps` shows its
+                        // arguments to every local user.
+                        if arg == "--relay-token" {
+                            command.envs(relay.next().map(|token| ("IDFON_RELAY_TOKEN", token)));
+                        } else {
+                            command.arg(arg);
+                        }
+                    }
+                    let spawned = command
                         // Marks it disposable: `restart_if_stale` may
                         // restart it after a rebuild.
                         .env("IDFON_AUTOSTARTED", "1")
@@ -3297,12 +3315,14 @@ fn put_data(
     };
     let resource_id = resource_id.unwrap_or_else(generated_resource_id);
     let mime = mime.cloned().or_else(|| file.and_then(|path| guess_mime(path)));
-    let put = |chunk: &[u8], append: bool, finish: bool| {
+    let put = |chunk: &[u8], append: bool, finish: bool, more: bool| {
         let params = rpc::BlobPut {
             resource_id: resource_id.clone(),
             bytes: chunk.to_vec(),
             append,
             finish,
+            // Without it the first chunk is also kept as a file of its own.
+            more,
             mime: mime.clone(),
         };
         call_plain(socket, &params, identity)
@@ -3311,14 +3331,14 @@ fn put_data(
     let mut offset = 0;
     while offset < data.len() || response.is_none() {
         let end = (offset + CHUNK).min(data.len());
-        response = Some(put(&data[offset..end], offset > 0, false)?);
+        response = Some(put(&data[offset..end], offset > 0, false, end < data.len())?);
         offset = end;
         if offset >= data.len() {
             break;
         }
     }
     if offset > CHUNK {
-        response = Some(put(&[], false, true)?);
+        response = Some(put(&[], false, true, false)?);
     }
     let response = response.expect("at least one request");
     if !response.ok {
@@ -4424,6 +4444,13 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello")
                 .unwrap();
         });
+        // Refused before it connects.
+        for path in ["/x HTTP/1.1\r\nX: y", "/a b", "/a\nb"] {
+            assert_eq!(
+                http_get(&addr, path, "tok").unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
         let (status, body) = http_get(&addr, "/x", "tok").unwrap();
         assert_eq!(status, 200);
         assert_eq!(body, b"hello");

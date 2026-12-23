@@ -158,6 +158,8 @@ export function dropStaleRegistrations(registry, roster, idfonHome) {
 // The holder prints the ticket as one token, the form `--reply-ticket-file`
 // reads.
 export function mintReplyTicket(peerId, options = {}) {
+  // One id a line in the allow file: a line break would admit a second peer.
+  if (!/^[0-9a-f]{64}$/.test(peerId)) throw new Error("peer_id must be 64 hex digits");
   const idfonHome = options.idfonHome ?? expandHome(process.env.IDFON_HOME ?? "~/.idfon");
   const bin = options.bin ?? defaultBin();
   const run = options.run ?? ((args) => execFileSync(bin, args, { encoding: "utf8" }));
@@ -288,13 +290,23 @@ async function selfCheck() {
 
   // Reply ticket: the agency's key, the holder's token as is, the target admitted.
   let args;
-  const ticket = mintReplyTicket("target-ep", {
+  const target = "ab".repeat(32);
+  for (const bad of ["target-ep", `${target}\n${target}`, "--public"]) {
+    let refused = false;
+    try {
+      mintReplyTicket(bad, { idfonHome, run: () => "ajsstoken" });
+    } catch {
+      refused = true;
+    }
+    if (!refused) throw new Error(`reply ticket for a bad peer id: ${JSON.stringify(bad)}`);
+  }
+  const ticket = mintReplyTicket(target, {
     idfonHome,
     run: (a) => ((args = a), "ajsstoken\n"),
   });
   if (ticket !== "ajsstoken") throw new Error("reply ticket is not the holder's token");
   if (args[1] !== `${idfonHome}/agency/holder.key`) throw new Error("reply ticket not signed with the agency key");
-  if (!readFileSync(join(idfonHome, "agency", "allowed-peers"), "utf8").includes("target-ep")) {
+  if (!readFileSync(join(idfonHome, "agency", "allowed-peers"), "utf8").includes(target)) {
     throw new Error("target not admitted to the agency allow-file");
   }
 

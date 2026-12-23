@@ -66,3 +66,12 @@ test("rotates to one generation when the file passes the size cap", () => {
   assert.ok(statSync(join(dir, "d.jsonl.1")).size > 0, "previous generation kept");
   assert.ok(statSync(join(dir, "d.jsonl")).size > 0, "current file keeps appending");
 });
+
+test("each line names who signed the report, and one event stays small", () => {
+  const dir = tmp();
+  const report = { device: "iphone", events: [{ kind: "k", detail: { text: "x".repeat(100_000) } }] };
+  fileReport(dir, "IDFON-DIAG/1\n" + JSON.stringify(report), "peer-a");
+  const line = readFileSync(join(dir, "iphone.jsonl"), "utf8");
+  assert.equal(JSON.parse(line).peer_id, "peer-a");
+  assert.ok(line.length < 1000);
+});

@@ -23,7 +23,13 @@ export EVE_INSTANCE="${EVE_INSTANCE:-radio-world}"
 export IDFON_RADIO_ROOT="$root"
 export IDFON_RADIO_INSTANCE="${IDFON_RADIO_INSTANCE:-radio-world}"
 
-menu="$root/agents/radio-world/shows.opml"
+# The menu callers see, and can add stations to: this station's own copy, never
+# the tracked starting list. Delete it to start over from that list.
+menu="$root/agents/radio/instances/radio-world/shows.opml"
+if [ ! -s "$menu" ] && [ -s "$root/agents/radio-world/shows.opml" ]; then
+  mkdir -p "$(dirname "$menu")"
+  cp "$root/agents/radio-world/shows.opml" "$menu"
+fi
 if [ ! -s "$menu" ]; then
   echo "radio-world: curating the station menu (Radio Browser)…" >&2
   node "$root/scripts/radio-stations-opml.mjs" --out "$menu" >&2 \

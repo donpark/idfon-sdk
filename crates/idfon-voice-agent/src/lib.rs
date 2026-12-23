@@ -238,6 +238,7 @@ impl TurnBridge {
                 endpoint_id: self.endpoint_id.clone(),
                 idempotency_key: turn_id.clone(),
                 conversation: None,
+                room: false,
                 text: text.to_string(),
                 blob_ticket: None,
                 size_bytes: None,

@@ -5,6 +5,10 @@ import { mockModel } from "eve/evals";
 // filed by the file-diag hook and get no reply — the app sender is
 // fire-and-forget. Any other message gets one line pointing at the files.
 export default defineAgent({
+  // No bash, file or web tools: whoever writes to the agent steers them, and
+  // bash reaches this machine's loopback and LAN (AGENTS.md, "Security
+  // invariants"). Add one back as a file in tools/.
+  defaultTools: false,
   model: mockModel(({ lastUserMessage }) =>
     lastUserMessage.startsWith("IDFON-DIAG/1\n")
       ? "<eve-empty-delivery/>"

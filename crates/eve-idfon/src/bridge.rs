@@ -200,10 +200,6 @@ impl<T> Waiters<T> {
             None
         }
     }
-
-    fn drain(&self) -> Vec<Waiter<T>> {
-        locked(&self.map).drain().map(|(_, (_, tx))| tx).collect()
-    }
 }
 
 /// Caller turn ids by the turn's message id ([`MAX_TURN_IDS`],
@@ -323,10 +319,14 @@ impl Bridge {
                     let key = request_id.clone();
                     self.resolve(&key, frame);
                 }
-                IpcFrame::Error { code, message } => {
-                    // The holder's error frames carry no request id, so one
-                    // fails every request in flight (as bridge.mjs did).
-                    for waiter in self.pending.drain() {
+                IpcFrame::Error {
+                    code,
+                    message,
+                    request_id,
+                } => {
+                    // Only the request that failed: a stranger's refused
+                    // message must not fail the replies under way.
+                    if let Some(waiter) = request_id.and_then(|key| self.pending.take(&key)) {
                         let _ = waiter.send(Err(format!("Error: {code}: {message}")));
                     }
                     // `message` is the event's own field in tracing; the holder's
@@ -382,9 +382,15 @@ impl Bridge {
             "forwarding to agent"
         );
         let is_turn = kind == "turn.in";
-        if let IpcFrame::TurnIn { text, context, .. } = &frame {
-            // A reply to an in-flight intro is consumed here, not forwarded.
-            if let Some(waiter) = reply_to_of(text).and_then(|key| self.replies.take(key)) {
+        if let IpcFrame::TurnIn {
+            text, context, peer_id, ..
+        } = &frame
+        {
+            // A reply to an in-flight intro is consumed here, not forwarded:
+            // only from the peer it was asked of, or a stranger who guessed
+            // the id would answer with a card of their own.
+            let key = reply_to_of(text).map(|reply_to| intro_key(peer_id, reply_to));
+            if let Some(waiter) = key.and_then(|key| self.replies.take(&key)) {
                 let _ = waiter.send(Ok(serde_json::to_value(&frame).unwrap_or(Value::Null)));
                 self.ack_turn(message_id, "accepted");
                 return;
@@ -581,7 +587,9 @@ impl Bridge {
                 let (id, rx) = self.wait_reply(&key, timeout);
                 return self.send_local(&body, &local_id, &key, id, rx).await;
             }
-            reply = Some((reply_to, self.wait_reply(reply_to, timeout)));
+            let key = intro_key(peer_id, reply_to);
+            let waiting = self.wait_reply(&key, timeout);
+            reply = Some((key, waiting));
         }
         // Typed here; bridge.mjs passed them through and a mistyped one broke
         // the holder's frame decoding.
@@ -1330,6 +1338,11 @@ fn turn_id_of(context: &str) -> Option<&str> {
     line_value(context, "Turn: ", |character| !character.is_whitespace())
 }
 
+/// Where the wait for `peer_id`'s answer to `reply_to` is kept.
+fn intro_key(peer_id: &str, reply_to: &str) -> String {
+    format!("{peer_id} {reply_to}")
+}
+
 /// `reply_to=<id>` at the start of a line: the intro this turn answers.
 fn reply_to_of(text: &str) -> Option<&str> {
     line_value(text, "reply_to=", |character| {
@@ -1519,6 +1532,7 @@ mod tests {
             endpoint_id: "peer-a".into(),
             idempotency_key: "key".into(),
             conversation: None,
+            room: false,
             text: text.into(),
             blob_ticket: None,
             size_bytes: None,
@@ -1838,16 +1852,29 @@ mod tests {
                 })
                 .await
                 .unwrap();
+            // Somebody else's turn with the same id is an ordinary message.
             h.holder_out
-                .send(turn("agent-b:m2", "here it is\nreply_to=intro-1", None))
+                .send(turn("peer-a:m1", "my card instead\nreply_to=intro-1", None))
                 .await
                 .unwrap();
-            match h.holder_in.recv().await.unwrap() {
-                IpcFrame::TurnAck { message_id, status } => {
-                    assert_eq!(message_id, "agent-b:m2");
-                    assert_eq!(status, "accepted");
+            let mut answer = turn("agent-b:m2", "here it is\nreply_to=intro-1", None);
+            if let IpcFrame::TurnIn { peer_id, .. } = &mut answer {
+                *peer_id = "agent-b".into();
+            }
+            h.holder_out.send(answer).await.unwrap();
+            loop {
+                let frame = h.holder_in.recv().await.unwrap();
+                if matches!(&frame, IpcFrame::TurnAck { message_id, .. } if message_id == "peer-a:m1") {
+                    continue;
                 }
-                other => panic!("unexpected {other:?}"),
+                match frame {
+                    IpcFrame::TurnAck { message_id, status } => {
+                        assert_eq!(message_id, "agent-b:m2");
+                        assert_eq!(status, "accepted");
+                        break;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
             }
         };
         let ((status, body), ()) = tokio::join!(send, holder);
@@ -1856,6 +1883,8 @@ mod tests {
         assert_eq!(body["type"], "peer.ack");
         assert_eq!(body["message_id"], "m9");
         assert_eq!(body["reply"]["text"], "here it is\nreply_to=intro-1");
+        let forwarded = h.eve.posts.recv().await.unwrap();
+        assert!(format!("{forwarded:?}").contains("my card instead"));
         assert!(h.eve.posts.try_recv().is_err(), "the intro reply reached Eve");
     }
 
@@ -1915,32 +1944,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_holder_error_fails_every_waiting_request() {
+    async fn a_holder_error_fails_only_the_request_it_names() {
         let mut h = harness().await;
         let api = h.api.clone();
         let card = api.post_json(
             "/card",
             json!({ "subject": "peer-b", "capabilities": ["agent.receive"] }),
         );
+        let blob = api.post_json("/blob", json!({ "ticket": "blob-1" }));
         let holder = async {
-            let IpcFrame::TicketIssue {
-                subject, capabilities, ..
-            } = h.holder_in.recv().await.unwrap()
-            else {
-                panic!()
-            };
-            assert_eq!(subject, "peer-b");
-            assert_eq!(capabilities, ["agent.receive"]);
+            let (mut card_id, mut blob_id) = (None, None);
+            for _ in 0..2 {
+                match h.holder_in.recv().await.unwrap() {
+                    IpcFrame::TicketIssue {
+                        request_id,
+                        subject,
+                        capabilities,
+                    } => {
+                        assert_eq!(subject, "peer-b");
+                        assert_eq!(capabilities, ["agent.receive"]);
+                        card_id = Some(request_id);
+                    }
+                    IpcFrame::BlobFetch { request_id, .. } => blob_id = Some(request_id),
+                    other => panic!("{other:?}"),
+                }
+            }
+            // A stranger's refused message names no request: it fails none.
+            for (code, request_id) in [("unauthorized", None), ("ipc_request_failed", card_id)] {
+                h.holder_out
+                    .send(IpcFrame::Error {
+                        code: code.into(),
+                        message: "boom".into(),
+                        request_id,
+                    })
+                    .await
+                    .unwrap();
+            }
             h.holder_out
-                .send(IpcFrame::Error {
-                    code: "ipc_request_failed".into(),
-                    message: "boom".into(),
+                .send(IpcFrame::BlobResult {
+                    request_id: blob_id.unwrap(),
+                    bytes_base64: "aGk=".into(),
+                    size_bytes: 2,
                 })
                 .await
                 .unwrap();
         };
-        let ((status, body), ()) = tokio::join!(card, holder);
+        let ((status, body), (blob_status, _), ()) = tokio::join!(card, blob, holder);
         assert_eq!((status, body.as_str()), (502, "Error: ipc_request_failed: boom\n"));
+        assert_eq!(blob_status, 200);
     }
 
     #[tokio::test]

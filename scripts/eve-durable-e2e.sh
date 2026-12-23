@@ -152,7 +152,8 @@ grep -q "reply from eve: hello" "$work/events.log" || {
 # 5. Exactly once: no resend after Eve took it, one reply.
 sleep 12
 turns=$(grep -c "turn received" "$work/eve.log" || true)
-replies=$(grep -c "reply from eve: hello" "$work/events.log" || true)
+# The message itself, not the streamed partials of it (`IDFON-CALL/1`).
+replies=$(grep -c '"text":"reply from eve: hello' "$work/events.log" || true)
 [ "$turns" = 1 ] || { echo "FAIL: Eve got the turn $turns times"; exit 1; }
 [ "$replies" = 1 ] || { echo "FAIL: $replies replies"; exit 1; }
 # The message text leaves the disk once Eve has the turn.

@@ -70,7 +70,8 @@ if [ -r "$instance_env" ]; then
   home="${EVE_VOICE_HOME:-$HOME/.idfon/$instance}"
 fi
 contact_name="${EVE_CONTACT_NAME:-$instance}"
-mkdir -p "$home"
+# Tickets, logs and pairing.txt in it are nobody else's to read.
+mkdir -p "$home" && chmod 700 "$home"
 # Live config: the agent's own, or an override for a provider tryout
 # (scripts/voice-serve.sh passes EVE_LIVE_CONFIG). Resolved and validated up
 # front: an explicitly configured live config that does not exist is an

@@ -218,6 +218,7 @@ impl GptLiveBackend {
                         endpoint_id: endpoint_id.clone(),
                         idempotency_key: format!("live-delegation-{}", delegation.delegation_id),
                         conversation: None,
+                        room: false,
                         text: delegation.request,
                         blob_ticket: None,
                         size_bytes: None,

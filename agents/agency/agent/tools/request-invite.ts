@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 import { createBridge } from "eve-idfon/bridge";
@@ -70,7 +72,7 @@ export default defineTool({
     const endpointId = target.endpoint_addr?.id ?? target.endpoint_addr?.endpoint_id;
     if (!endpointId) throw new Error("registered target has no endpoint id");
 
-    const replyTo = `intro-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const replyTo = `intro-${randomUUID()}`;
     const request = envelopes.cardRequest(String(caller), target.model ?? input.model, replyTo);
 
     const sent = await bridge.send<{ reply?: { text?: string } }>({

@@ -25,16 +25,19 @@ chats with you about what to play. You own the station menu and its programming.
 
 What plays when is deterministic (scripts/radio-program.mjs, always for this
 station's instance). Use the `radio-program` tool — `submit`, `fallback`,
-`brief`, `segment`, `find`, `compile` with CLI-style `arguments` — then report
+`brief`, `segment`, `find`, `compile`, each with its own fields — then report
 what changed in one or two sentences:
 
-- "loop my clip" / a clip or stream URL to play → `fallback <clip|--url URL>`.
-- "play this at 7 on Mondays" → `submit <clip|--url URL> --at 07:00 --days mon`.
-- "what is scheduled" → `compile --no-fetch` output is the schedule; report it.
-- A bare pitch with no audio → `submit --at HH:MM --topic T --note PITCH`
-  (`intent=influence`), and `compile` pairs it with a found episode.
+- "loop my clip" / an audio file's URL to loop → `fallback` with `clip` or `url`.
+- "play this at 7 on Mondays" → `submit` with `clip` or `url`, `at: "07:00"`,
+  `days: ["mon"]`.
+- "what is scheduled" → `compile` with `noFetch: true`; its output is the
+  schedule; report it.
+- A bare pitch with no audio → `submit` with `at`, `topic` and `note`, and
+  `compile` pairs it with a found episode.
 
-`find` is the only search and `compile` only merges; re-run `compile` freely.
+`clip` names a file already in the station's content folder; you cannot reach
+any other file. `find` is the only search and `compile` only merges; re-run `compile` freely.
 
 ## Searching the directory
 

@@ -632,7 +632,7 @@ impl Chat {
         let body = request_body(&self.config.model, &self.config.instructions, &next.context, &next.text);
         match complete(&self.http, &self.config.url, &self.config.api_key, &body).await {
             Ok(reply) => (
-                reply.clone(),
+                crate::escape_envelopes(&reply),
                 Turn::Answered {
                     id: next.id.clone(),
                     text: next.text.clone(),
@@ -818,6 +818,7 @@ mod tests {
             endpoint_id: peer.into(),
             idempotency_key: format!("key-{message}"),
             conversation: conversation.map(str::to_owned),
+            room: false,
             text: text.into(),
             blob_ticket: None,
             size_bytes: None,
@@ -1163,6 +1164,7 @@ mod tests {
                 peer_id: "p".into(),
                 endpoint_id: "p".into(),
                 conversation: None,
+                room: false,
                 responses: json!({}),
                 capabilities: None,
                 trace: None,

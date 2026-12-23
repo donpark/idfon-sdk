@@ -11,8 +11,15 @@ const MAX_EVENTS = 64;
 // One rotated generation, size-capped: a monitor runs unattended, so the
 // files must not grow without bound (docs/diag.md open item).
 const MAX_BYTES = 8 * 1024 * 1024;
+// One event's detail, as JSON: a report must not roll a device's history over.
+const MAX_DETAIL = 4096;
 
-export function fileReport(dir: string, text: string): number {
+/**
+ * `peerId`: who signed the message. `device` is only what the report says of
+ * itself, so each line names both, and one filed for a device by a stranger
+ * can be told from the device's own.
+ */
+export function fileReport(dir: string, text: string, peerId?: string): number {
   if (!text.startsWith(PREFIX)) return 0;
   let report: any;
   try {
@@ -28,15 +35,16 @@ export function fileReport(dir: string, text: string): number {
   const filed_ms = Date.now();
   const lines = events.map((event) =>
     JSON.stringify({
-      device,
-      build,
-      ts_ms: event?.ts_ms ?? 0,
-      kind: event?.kind ?? "unknown",
-      detail: event?.detail ?? {},
+      device: device.slice(0, 128),
+      build: build.slice(0, 128),
+      ts_ms: Number(event?.ts_ms) || 0,
+      kind: String(event?.kind ?? "unknown").slice(0, 128),
+      detail: JSON.stringify(event?.detail ?? {}).length > MAX_DETAIL ? { truncated: true } : event?.detail ?? {},
       filed_ms,
+      ...(peerId ? { peer_id: peerId } : {}),
     }));
   // The device name becomes a filename; keep it path-safe.
-  const safe = device.replace(/[^A-Za-z0-9._-]/g, "_");
+  const safe = device.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128);
   const file = join(dir, `${safe}.jsonl`);
   let existing = 0;
   try {

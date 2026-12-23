@@ -60,6 +60,8 @@ mac_ticket_endpoint=$(printf '%s' "$mac_ticket" | jq -r '.endpoint_id // .id // 
 }
 [ "$mac_ticket" != null ] || { echo "Mac has no contact ticket" >&2; exit 1; }
 
+pair_error=$(mktemp "${TMPDIR:-/tmp}/idfon-pair-error.XXXXXX")
+
 add_mac() {
   local name=$1 ticket=$2
   local account endpoint addr devices
@@ -76,12 +78,12 @@ add_mac() {
   addr=$(printf '%s' "$ticket" | jq -r 'if (.endpoint_addr | type) == "string" then .endpoint_addr else (.endpoint_addr // .) | tojson end')
   $cli --socket "$socket" peer remove "$name" --identity "$mac_id" >/dev/null 2>&1 || true
   if ! $cli --socket "$socket" peer add "$account" --identity "$mac_id" --name "$name" \
-    --endpoint-id "$endpoint" --endpoint-addr "$addr" ${set_args[@]+"${set_args[@]}"} >/dev/null 2>/tmp/idfon-pair-error; then
-    if grep -q "peer name already exists" /tmp/idfon-pair-error; then
+    --endpoint-id "$endpoint" --endpoint-addr "$addr" ${set_args[@]+"${set_args[@]}"} >/dev/null 2>"$pair_error"; then
+    if grep -q "peer name already exists" "$pair_error"; then
       $cli --socket "$socket" peer update "$account" --identity "$mac_id" \
         --name "$name" --endpoint-id "$endpoint" --endpoint-addr "$addr" ${set_args[@]+"${set_args[@]}"} >/dev/null
     else
-      cat /tmp/idfon-pair-error >&2
+      cat "$pair_error" >&2
       return 1
     fi
   fi
@@ -94,7 +96,7 @@ add_mac() {
 # iOS receives current Mac and Eve tickets. Its launch console prints the
 # current iOS ticket, which is then installed into the Mac daemon.
 log=$(mktemp /tmp/idfon-pair-apple.XXXXXX)
-cleanup() { rm -f "$log"; }
+cleanup() { rm -f "$log" "$pair_error"; }
 trap cleanup EXIT
 # Unpair stale names in a separate launch: AppDelegate handles each request
 # asynchronously, so mixing remove and add in one launch races them.

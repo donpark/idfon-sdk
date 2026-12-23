@@ -39,13 +39,15 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { appendFile, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { existsSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import qrcode from "qrcode-generator";
+
+import { downloadPublic } from "./lib/public-fetch.mjs";
 
 const ROOT = path.resolve(fileURLToPath(new URL("..", import.meta.url)));
 const RADIO = path.join(ROOT, "agents", "radio");
@@ -55,6 +57,11 @@ const BASE_PROGRAMME = path.join(RADIO, "programme.json");
 const ROSTER = path.join(RADIO, "roster.json");
 
 const RATE = 24_000; // the live-call profile; stream.rs refuses anything else
+
+// What ffmpeg may read a clip as. Playlist and script formats (hls, concat,
+// dash, …) are left out: one of those can name other files on this machine.
+const CLIP_FORMATS =
+  "aac,ac3,aiff,amr,ape,asf,avi,caf,flac,matroska,mov,mp3,mpegts,ogg,w64,wav";
 
 const SEED_SCHEDULE = {
   _comment:
@@ -165,7 +172,7 @@ async function submit() {
 
   if (intent === "play") {
     if (!url && !existsSync(clip)) throw new Error(`no such clip: ${clip}`);
-    submission.clip = await ingest(url ?? clip, values.title ?? values.topic ?? "programme");
+    submission.clip = await ingest(url ?? clip, values.title ?? values.topic ?? "programme", { remote: Boolean(url) });
   }
 
   await append(state.submissions, submission);
@@ -185,7 +192,7 @@ async function fallback() {
   if (!clip && !url) throw new Error("fallback needs a clip path or --url");
   if (!url && !existsSync(clip)) throw new Error(`no such clip: ${clip}`);
   const target = path.join(state.dir, "fallback.wav");
-  await ingest(url ?? clip, "fallback", { target });
+  await ingest(url ?? clip, "fallback", { target, remote: Boolean(url) });
   console.log(`fallback -> ${path.relative(ROOT, target)} (loops whenever no slot is active)`);
 }
 
@@ -338,7 +345,10 @@ async function sayToClip(text, name) {
   if (!bin) throw new Error("no TTS on this host: need `say` (macOS) or `espeak-ng`");
   const raw = path.join(os.tmpdir(), `idfon-segment-${process.pid}.${bin === "say" ? "aiff" : "wav"}`);
   try {
-    const spoken = spawnSync(bin, bin === "say" ? ["-o", raw, text] : ["-w", raw, text], {
+    // The words go in on stdin: as an argument, words that start with `-f`
+    // would name a file for `say` to read aloud.
+    const spoken = spawnSync(bin, bin === "say" ? ["-o", raw, "-f", "-"] : ["-w", raw, "--stdin"], {
+      input: text,
       encoding: "utf8",
     });
     if (spoken.status !== 0) throw new Error(`${bin} failed: ${(spoken.stderr ?? "").trim()}`);
@@ -472,6 +482,7 @@ async function compile() {
     used.add(candidate.url);
     const file = await ingest(candidate.url, candidate.title, {
       noFetch: values["no-fetch"],
+      remote: true,
     });
     if (!file) {
       unfilled.push(`${submission.topic}: ${candidate.title} (not fetched)`);
@@ -799,10 +810,10 @@ ${items}
 
 // --- audio ------------------------------------------------------------------
 
-/// Convert whatever ffmpeg can read (a file, an episode URL) into the 24 kHz
-/// mono PCM WAV the stream backend plays. Returns the path relative to the
+/// Convert an audio file (on disk, or `remote`: at an http(s) URL) into the
+/// 24 kHz mono PCM WAV the stream backend plays. Returns the path relative to the
 /// station's state dir, which is how the schedule refers to content.
-async function ingest(source, label, { noFetch = false, target: exact } = {}) {
+async function ingest(source, label, { noFetch = false, target: exact, remote = false } = {}) {
   if (noFetch) return null;
   await mkdir(state.content, { recursive: true });
   const stem = String(label ?? "programme")
@@ -818,19 +829,35 @@ async function ingest(source, label, { noFetch = false, target: exact } = {}) {
   if (!exact && existsSync(target)) return path.relative(state.dir, target);
 
   console.log(
-    `converting ${source.startsWith("http") ? "episode" : source} -> ${path.basename(target)}`
+    `converting ${remote ? "episode" : source} -> ${path.basename(target)}`
   );
-  ffmpeg(source, target);
+  if (!remote) {
+    ffmpeg(source, target);
+    return path.relative(state.dir, target);
+  }
+  // Downloaded here, not by ffmpeg: a caller's URL must not reach this
+  // machine's own network.
+  const dir = await mkdtemp(path.join(os.tmpdir(), "idfon-episode-"));
+  try {
+    const episode = path.join(dir, "episode");
+    await downloadPublic(source, episode).catch((error) => {
+      throw new Error(`cannot fetch ${source}: ${error.message}`);
+    });
+    ffmpeg(episode, target);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
   return path.relative(state.dir, target);
 }
 
-/// Anything ffmpeg can read -> the call profile (24 kHz mono s16 PCM).
+/// An audio file on disk -> the call profile (24 kHz mono s16 PCM).
 function ffmpeg(source, target) {
   const result = spawnSync(
     "ffmpeg",
     [
       "-nostdin", "-loglevel", "error", "-y",
-      "-i", source,
+      "-protocol_whitelist", "file", "-format_whitelist", CLIP_FORMATS,
+      "-i", `file:${source}`,
       "-ar", String(RATE), "-ac", "1", "-c:a", "pcm_s16le",
       target,
     ],

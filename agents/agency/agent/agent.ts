@@ -7,6 +7,10 @@ import { defineAgent } from "eve";
 const model = process.env.EVE_IDFON_MODEL || "openai/gpt-6-luna";
 
 export default defineAgent({
+  // No bash, file or web tools: whoever writes to the agent steers them, and
+  // bash reaches this machine's loopback and LAN (AGENTS.md, "Security
+  // invariants"). Add one back as a file in tools/.
+  defaultTools: false,
   model,
   // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
   experimental: { workflow: { retention: 0 } },

@@ -27,6 +27,8 @@
 
 import { readFileSync, writeFileSync } from "node:fs";
 
+import { openPublic } from "./lib/public-fetch.mjs";
+
 const args = process.argv.slice(2);
 const opt = (name, fallback) => {
   const i = args.indexOf(`--${name}`);
@@ -47,6 +49,13 @@ const JSON_OUT = flag("json");
 const CHECK = !flag("no-check");
 const USER_AGENT = "idfon-radio-stations/1 (menu contact curation)";
 
+/// Stations a menu holds at most: a caller can ask for `--append` all day.
+const MAX_MENU = 300;
+
+/// Directory text is anyone's: one short line, no control characters.
+const cleanName = (text) =>
+  String(text ?? "").replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim().slice(0, 80);
+
 const escapeXml = (text) =>
   text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;");
 
@@ -55,18 +64,19 @@ async function isLive(url) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 6000);
   try {
-    const response = await fetch(url, {
+    const response = await openPublic(url, {
       headers: { "User-Agent": USER_AGENT },
       signal: controller.signal,
     });
-    const type = (response.headers.get("content-type") || "").toLowerCase();
-    if (!response.ok || type.includes("text/html")) return false;
+    const type = (response.headers["content-type"] || "").toLowerCase();
+    const ok = response.statusCode >= 200 && response.statusCode < 300;
+    if (!ok || type.includes("text/html")) {
+      response.destroy();
+      return false;
+    }
     // Read a little real payload to prove bytes flow, then let go.
-    const reader = response.body?.getReader?.();
-    if (!reader) return type.startsWith("audio/") || type.includes("mpegurl");
-    const { value } = await reader.read();
-    await reader.cancel();
-    return (value?.length ?? 0) > 0;
+    for await (const chunk of response) return chunk.length > 0;
+    return false;
   } catch {
     return false;
   } finally {
@@ -95,11 +105,12 @@ async function discover() {
   for (const station of stations) {
     const stream = (station.url_resolved || station.url || "").trim();
     if (!/^https?:\/\//.test(stream)) continue;
-    if (!station.name?.trim()) continue;
+    const name = cleanName(station.name);
+    if (!name) continue;
     const entry = {
-      name: station.name.trim(),
+      name,
       stream,
-      country: (station.country || "").trim() || "Other",
+      country: cleanName(station.country) || "Other",
       bitrate: station.bitrate || 0,
     };
     const prior = seen.get(stream);
@@ -148,6 +159,8 @@ function appendToMenu(file, stations) {
     console.error(`radio-stations-opml: all ${stations.length} already in ${file}`);
     return;
   }
+  const held = existing.match(/<outline\b[^>]*\burl=/g)?.length ?? 0;
+  if (held + fresh.length > MAX_MENU) throw new Error(`the menu is full (${held} stations)`);
   if (!existing.includes("</body>")) throw new Error(`${file} has no </body>`);
   const block = `  <outline text="Found">\n${fresh.map(outline).join("\n")}\n  </outline>\n`;
   writeFileSync(file, existing.replace("</body>", `${block}</body>`));

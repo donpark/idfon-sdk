@@ -16,11 +16,11 @@ export default defineTool({
   inputSchema: z.object({
     quick: z.boolean().optional().describe("Short run (3 samples, small blob)"),
     count: z.number().int().positive().max(100).optional().describe("Messages per config (default 10)"),
-    relayUrl: z.string().optional().describe("Private relay URL to compare (default https://relay.idfon.net:8443)"),
   }),
-  async execute({ quick, count, relayUrl }) {
+  async execute({ quick, count }) {
+    // Always the default relay: both daemons hand the relay they dial our
+    // relay token, so the URL is never the model's to pick.
     const rows = await runMatrix({
-      relayUrl,
       count: count ?? (quick ? 3 : 10),
       blobBytes: quick ? 256 * 1024 : 1024 * 1024,
     });

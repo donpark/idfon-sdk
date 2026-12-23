@@ -23,7 +23,7 @@ async function load(entry) {
 
 const { formatFeedback, parseFeedback } = await load("page/message.ts");
 const { respond } = await load("agent/lib/respond.ts");
-const { feedbackRecord } = await load("agent/tools/feedback-save.ts");
+const { feedbackRecord, saveRecord } = await load("agent/tools/feedback-save.ts");
 
 test("a submission round-trips through the message format", () => {
   const text = formatFeedback({ category: "idea", rating: 4, text: "Nearby should explain itself." });
@@ -67,6 +67,15 @@ test("a record keeps the sender, the parsed fields and the raw message", () => {
     category: "bug", rating: 2, text: "crash", message,
   });
   assert.equal(feedbackRecord("free text", undefined).category, null);
+});
+
+test("a full inbox takes no more", async () => {
+  const file = join(root, "test/.build", `inbox-${process.pid}.jsonl`);
+  await writeFile(file, "x".repeat(90));
+  await assert.rejects(saveRecord(file, { message: "0123456789" }, 100), /full/);
+  assert.equal((await stat(file)).size, 90);
+  await saveRecord(file, {}, 100);
+  assert.equal((await stat(file)).size, 93);
 });
 
 test("the built page is one self-contained file", async () => {

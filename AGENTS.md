@@ -64,7 +64,47 @@ model-chosen value as attacker-chosen.
 - **Agent tools take no host paths or free-form command lines from the model.**
   Map model choices onto operator-owned values (an id from a list, a file
   under the instance's content dir); a model-chosen path or URL is a file read
-  or SSRF for whoever messages the agent.
+  or SSRF for whoever messages the agent. A URL somebody else chose is fetched
+  through `scripts/lib/public-fetch.mjs` (public addresses only, checked on
+  each connection), never by ffmpeg, which reads local files of plain audio
+  formats only; words go to a program on stdin; `publish-live` reads only
+  `<home>/live`; the bench writes only to `IDFON_BENCH_PEERS`. Tests:
+  `agents/radio-world/test/`, `agents/bench/test/`,
+  `live_publish_reads_only_the_live_folder`.
+- **Every agent sets `defaultTools: false`.** Eve's bash runs curl with the
+  host's loopback and LAN in reach. Add back only the tool an agent needs, as
+  a file in its `agent/tools/`. Test: `no agent carries Eve's default tools`
+  (`integrations/eve-idfon/test/security.test.ts`).
+- **An Eve session belongs to the signed sender.** `conversation` is the
+  sender's text, so `sessionAddress` puts it under the sender's own peer id; a
+  session is shared only for a room whose roster lists the sender and the
+  agent (the holder's `room` flag), and a reply goes to another peer only as a
+  member of it. Tests: `a conversation the sender names never opens another
+  peer's session`, `only_a_roster_makes_a_sender_a_member`,
+  `a_reply_reaches_others_only_as_room_members`, `scripts/eve-room-e2e.sh`.
+- **A turn that waits for an approval keeps its asker.** The holder forgets who
+  asked only when the turn is over (`ends_turn`), not at
+  `authorization.required`, or the answer after Approve or Deny goes nowhere.
+  Tests: `a_turn_waiting_for_approval_keeps_its_asker`,
+  `scripts/eve-hitl-e2e.sh`.
+- **Only tools send `IDFON-*` envelopes.** The apps cut a reply at such a
+  header anywhere, so model text goes through `escapeEnvelopes`
+  (`escape_envelopes` in the holder's chat backend) before a tool's envelopes
+  are added. Tests: `model text cannot carry an envelope`,
+  `model_text_cannot_carry_an_envelope`.
+- **A card is bound, limited and expires.** `card_spec`: one 64-hex subject,
+  `message.receive` plus at most `agent.receive`, 180 days; the `issue-card`
+  tool answers only a turn that holds `agent.receive` (the agency), and an
+  introduction's reply counts only from the peer it was asked of. Tests:
+  `a_card_is_bound_limited_and_expires`, `a card is minted only for a turn
+  that holds agent.receive`, `an_intro_reply_is_consumed_and_acked_not_forwarded`.
+- **One sender cannot stall or fail the others.** The holder fetches
+  attachments off its main loop, `MAX_BLOB_FETCHES` at a time, and only up to
+  `MAX_BLOB_FETCH_BYTES`; an error frame fails only the request it names;
+  senders without a card of their own share one turn budget. Tests:
+  `an_oversized_attachment_is_refused_before_it_is_downloaded`,
+  `a_holder_error_fails_only_the_request_it_names`,
+  `strangers_share_one_turn_budget`.
 - **A voice agent's call belongs to its caller.** The agent runs one call
   per caller, side by side, keyed by the signed sender peer id (never a field
   in the text). Every contact who may call an agent can send `IDFON-LIVE/1`
