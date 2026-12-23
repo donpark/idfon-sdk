@@ -150,6 +150,10 @@ The channel-local address maps a conversation to a durable session:
   `conversation` token for multiple threads per peer. Peers share a session
   only in a room whose roster (`IDFON-GROUP/1`) lists the sender and the agent
   (`extension/session-address.ts`); without the roster each gets their own.
+  An invite is not a turn, except the one that adds the agent, which reads "I
+  added you to the group "Trip" (2 other members)."; renames, photos and new
+  members only update the roster. A member the invite doesn't mention stays
+  until its `removed` names them (`crates/eve-idfon/src/rooms.rs`).
 - One peer (or peer+conversation) ↔ one Eve `sessionId`, persisted by the
   channel so follow-ups resume the same durable conversation.
 - `turnPolicy` (Eve's `steer`/`queue`) decides what happens when a message
@@ -205,7 +209,15 @@ across restarts of the holder or the Eve server (`scripts/eve-durable-e2e.sh`):
   `IDFON-CALL/1` snapshots) follow the reply target of the turn they answer
   (`in_reply_to`), never the peer's latest inbound route: a 1:1 reply cannot
   stream into a group the peer wrote to since. A delta naming no known turn
-  is not streamed (the final reply still arrives).
+  is not streamed (the final reply still arrives), and after a snapshot that
+  could not be delivered the turn sends no more of them.
+- What goes to a peer goes in order in that peer's own queue
+  (`crates/eve-idfon/src/lanes.rs`), so a phone that is out of reach holds up
+  nobody else's replies, prompts or calls. A room member who refuses a reply
+  for now, because the group's invite hasn't reached them yet, gets it again
+  for up to 37 s. A reply whose peer can't be reached is not kept.
+- An answer to a prompt (`/idfon/input`) that Eve didn't take is posted again
+  for about a minute and a half.
 - The holder logs timings to `stats.jsonl` (first reply, idle gaps; the serve
   script adds the Eve server's cold start): the input for each agent's idle
   timeout once agents start on demand (idfon-home

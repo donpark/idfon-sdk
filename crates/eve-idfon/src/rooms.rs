@@ -12,7 +12,8 @@
 //! `room.get` to read and nothing to poll: a roster is refreshed when an
 //! invite arrives, accepted for a known room only from a current member, and
 //! saved in the holder's home (`rooms.json`) so a restart keeps it. Time never
-//! trims a roster: a member stays until an invite leaves them out.
+//! trims a roster: a member stays until an invite takes them out
+//! ([`GroupInvite::removed`]).
 //!
 //! Fallback, for a room whose invite the holder never got (made before this
 //! build, or by a client that sends none): distinct senders seen, each for
@@ -119,8 +120,13 @@ impl Rosters {
 /// What an `IDFON-GROUP/1` invite did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Invite {
-    /// The room's roster is now the invite's.
-    Applied { members: usize, listed: bool },
+    /// The room's roster now says what the invite does.
+    Applied {
+        members: usize,
+        listed: bool,
+        /// The invite put the holder in the room: what the agent is told of it.
+        joined: Option<String>,
+    },
     /// Ignored: a known room changes only by a current member's invite.
     NotAMember,
     /// Ignored: its room id is not the conversation it came in.
@@ -132,7 +138,13 @@ pub enum Invite {
 #[derive(Deserialize)]
 struct GroupInvite {
     id: String,
+    #[serde(default)]
+    name: String,
     members: Vec<InviteMember>,
+    /// Who was taken out. A member in neither list stays: the sender's app
+    /// could not tell. Without it (an app from before 2026-12-23) a member
+    /// left out of the list was removed.
+    removed: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -140,8 +152,8 @@ struct InviteMember {
     id: String,
 }
 
-/// An `IDFON-GROUP/1` envelope's room id and member ids; the rest of the
-/// payload (names, addresses, photo) is not read.
+/// An `IDFON-GROUP/1` envelope's room id, name and member ids; the rest of
+/// the payload (members' names, addresses, photo) is not read.
 fn parse_invite(text: &str) -> Option<GroupInvite> {
     let mut lines = text.lines();
     if lines.next()?.trim_end() != GROUP_HEADER {
@@ -149,6 +161,24 @@ fn parse_invite(text: &str) -> Option<GroupInvite> {
     }
     let payload = lines.find_map(|line| line.trim_end().strip_prefix("payload="))?;
     serde_json::from_slice(&BASE64.decode(payload).ok()?).ok()
+}
+
+/// The turn for an invite that added the agent to a room, in the sender's
+/// words: the message it stands for.
+fn joined_note(name: &str, others: usize) -> String {
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    let group = if name.is_empty() {
+        "a group".into()
+    } else {
+        format!("the group \"{name}\"")
+    };
+    let members = if others == 1 {
+        "1 other member".into()
+    } else {
+        format!("{others} other members")
+    };
+    format!("I added you to {group} ({members}).")
 }
 
 fn wall_ms() -> u64 {
@@ -239,23 +269,31 @@ impl RoomRegistry {
         let mut rosters = self.rosters();
         // A change only from a current member (chat-envelopes.md); a new room
         // from anyone the holder admitted.
-        if rosters
-            .rooms
-            .get(&invite.id)
-            .is_some_and(|known| !known.members.contains(sender))
-        {
+        let known = rosters.rooms.get(&invite.id);
+        if known.is_some_and(|known| !known.members.contains(sender)) {
             return Invite::NotAMember;
         }
-        let listed = invite.members.iter().any(|member| member.id == own);
-        let members: BTreeSet<String> = invite
+        let mut listed = invite.members.iter().any(|member| member.id == own);
+        let mut members: BTreeSet<String> = invite
             .members
             .into_iter()
             .map(|member| member.id)
             .filter(|id| !id.is_empty() && id != own)
             .collect();
+        if let (Some(removed), Some(known)) = (invite.removed, known) {
+            // A sender who leaves sends the list without themselves.
+            let kept = |id: &str| id != sender && !removed.iter().any(|gone| gone == id);
+            listed = listed || (known.listed && kept(own));
+            members.extend(known.members.iter().filter(|id| kept(id)).cloned());
+            if members.len() > MAX_ROSTER {
+                return Invite::TooLarge;
+            }
+        }
+        let joins = listed && !known.is_some_and(|known| known.listed);
         let applied = Invite::Applied {
             members: members.len(),
             listed,
+            joined: joins.then(|| joined_note(&invite.name, members.len())),
         };
         rosters.rooms.insert(
             invite.id,
@@ -429,7 +467,8 @@ mod tests {
             applied,
             Some(Invite::Applied {
                 members: 2,
-                listed: true
+                listed: true,
+                joined: Some("I added you to the group \"Weekend\" (2 other members).".into()),
             })
         );
         // peer-b never wrote: still a room, and a month later too.
@@ -472,7 +511,8 @@ mod tests {
             registry.apply_invite(Some("room"), "peer-a", own, &second),
             Some(Invite::Applied {
                 members: 1,
-                listed: true
+                listed: true,
+                joined: None,
             })
         );
         assert!(!registry.is_room(Some("room")));
@@ -483,11 +523,59 @@ mod tests {
             registry.apply_invite(Some("room"), "peer-a", own, &third),
             Some(Invite::Applied {
                 members: 2,
-                listed: false
+                listed: false,
+                joined: None,
             })
         );
         assert!(!registry.holds_target("room", "peer-a"));
         assert!(!registry.is_member("room", "peer-a"));
+    }
+
+    #[test]
+    fn a_member_the_invite_does_not_mention_stays() {
+        let registry = RoomRegistry::default();
+        let send = |from: &str, members: &[&str], removed: &[&str]| {
+            let members: Vec<_> = members.iter().map(|id| serde_json::json!({"id": id})).collect();
+            let payload = serde_json::json!({"id": "room", "members": members, "removed": removed});
+            let text = format!("{GROUP_HEADER}\npayload={}", BASE64.encode(payload.to_string()));
+            registry.apply_invite(Some("room"), from, "agent", &text)
+        };
+        let applied = |members, listed| {
+            Some(Invite::Applied {
+                members,
+                listed,
+                joined: None,
+            })
+        };
+        // Being added is what the agent hears of; a change to the room is not.
+        let added = |members: usize| {
+            let count = if members == 1 {
+                "1 other member".into()
+            } else {
+                format!("{members} other members")
+            };
+            Some(Invite::Applied {
+                members,
+                listed: true,
+                joined: Some(format!("I added you to a group ({count}).")),
+            })
+        };
+        assert_eq!(send("a", &["a", "b", "c", "agent"], &[]), added(3));
+        // b's app knows neither c nor the agent, and renames the group.
+        assert_eq!(send("b", &["a", "b"], &[]), applied(3, true));
+        assert!(registry.is_member("room", "c"));
+        // Taken out by name.
+        assert_eq!(send("a", &["a", "b", "agent"], &["c"]), applied(2, true));
+        assert!(!registry.is_member("room", "c"));
+        // b leaves: their own list is without them.
+        assert_eq!(send("b", &["a", "agent"], &[]), applied(1, true));
+        assert!(!registry.is_member("room", "b"));
+        // The agent taken out, then put back.
+        assert_eq!(send("a", &["a"], &["agent"]), applied(1, false));
+        assert!(!registry.is_member("room", "a"));
+        assert_eq!(send("a", &["a"], &[]), applied(1, false));
+        assert_eq!(send("a", &["a", "agent"], &[]), added(1));
+        assert!(registry.is_member("room", "a"));
     }
 
     #[test]

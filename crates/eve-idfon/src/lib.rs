@@ -11,7 +11,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use clap::{Parser, Subcommand};
-use idfon_core::transport::{IrohTransport, MessageTransport, TransportError};
+use idfon_core::transport::{IrohTransport, TransportError};
 use idfon_core::IdentityKey;
 use idfon_core::{sign_message, sign_message_with_ticket, verify_message, AuthError, CapabilityTicket, TicketSpec};
 use idfon_protocol::{
@@ -32,6 +32,7 @@ pub mod cascade;
 mod chat;
 pub mod deltas;
 mod journal;
+mod lanes;
 pub mod live;
 pub mod live_audio;
 pub mod records;
@@ -1327,8 +1328,33 @@ async fn serve(options: ServeOptions) -> Result<()> {
     };
 
     let blob_fetches = Arc::new(tokio::sync::Semaphore::new(MAX_BLOB_FETCHES));
+    let outbound = Outbound {
+        key: key.clone(),
+        transport: Arc::clone(&transport),
+        targets: Arc::clone(&targets),
+        journal: Arc::clone(&journal),
+        reply_ticket: reply_ticket.clone(),
+        out_tx: out_tx.clone(),
+    };
+    let mut lanes = lanes::Lanes::default();
     while let Some(frame) = reply_rx.recv().await {
         let request_key = frame.request_key();
+        if let IpcFrame::ReplyOut { in_reply_to, .. } = &frame {
+            let turn = in_reply_to.split_once('|').map_or(in_reply_to.as_str(), |(key, _)| key);
+            locked(&stats).reply(turn, Instant::now());
+        }
+        if let Some(peer) = outbound.recipient(&frame).await {
+            let outbound = outbound.clone();
+            lanes.run(&peer, async move {
+                if let Err(error) = outbound.send(frame).await {
+                    let _ = outbound
+                        .out_tx
+                        .send(IpcFrame::request_failed(request_key, &error))
+                        .await;
+                }
+            });
+            continue;
+        }
         let result = match frame {
             IpcFrame::TurnAck { message_id, status } => match status.as_str() {
                 "accepted" | "rejected" => {
@@ -1344,46 +1370,12 @@ async fn serve(options: ServeOptions) -> Result<()> {
                     Ok(())
                 }
             },
-            IpcFrame::ReplyOut { ref in_reply_to, .. } => {
-                let turn = in_reply_to.split_once('|').map_or(in_reply_to.as_str(), |(key, _)| key);
-                locked(&stats).reply(turn, Instant::now());
-                handle_reply(frame, &key, &transport, &targets, reply_ticket.as_ref(), out_tx.clone()).await
-            }
-            IpcFrame::StatusOut {
-                request_id,
-                in_reply_to,
-                event,
-                data,
-            } => {
-                // Continue the caller's trace on the status reply, as for reply.
-                let trace = targets
-                    .lock()
-                    .await
-                    .get(&in_reply_to)
-                    .and_then(|target| target.trace.clone());
-                let span = tracing::info_span!(
-                    "idfon.seam",
-                    direction = "out",
-                    kind = "status",
-                    in_reply_to = %in_reply_to,
-                    trace = ?trace,
-                );
-                idfon_telemetry::set_remote_parent(&span, trace.as_deref());
-                handle_status(
-                    request_id,
-                    in_reply_to,
-                    event,
-                    data,
-                    &key,
-                    &transport,
-                    &targets,
-                    &journal,
-                    reply_ticket.as_ref(),
-                    out_tx.clone(),
-                )
-                .instrument(span)
-                .await
-            }
+            // Not over the network: a reply for a live call's own speaker, or
+            // one whose target is gone.
+            IpcFrame::ReplyOut { .. }
+            | IpcFrame::StatusOut { .. }
+            | IpcFrame::InputOut { .. }
+            | IpcFrame::PeerSendOut { .. } => outbound.send(frame).await,
             IpcFrame::BlobFetch { request_id, ticket } => {
                 // Off this loop, which carries every peer's replies: a sender
                 // that answers slowly, or not at all, holds up only its own turn.
@@ -1450,19 +1442,24 @@ async fn serve(options: ServeOptions) -> Result<()> {
                         // transcript snapshot (the unit stream) so it can
                         // speak chunk-per-chunk and upsert the bubble.
                         DeltaRoute::Snapshot { peer, route } => {
-                            cascade::push_and_send(
-                                &key,
-                                &transport,
-                                reply_ticket.as_ref(),
-                                &peer,
-                                &route,
-                                &turn_id,
-                                step_index,
-                                sequence,
-                                &text,
-                            )
-                            .await;
-                            false
+                            let (outbound, lane) = (outbound.clone(), peer.clone());
+                            lanes.run(&lane, async move {
+                                cascade::push_and_send(
+                                    &outbound.key,
+                                    &*outbound.transport,
+                                    outbound.reply_ticket.as_ref(),
+                                    &peer,
+                                    &route,
+                                    &turn_id,
+                                    step_index,
+                                    sequence,
+                                    &text,
+                                )
+                                .await;
+                                let result = IpcFrame::StreamAppendResult { request_id, accepted };
+                                let _ = outbound.out_tx.send(result).await;
+                            });
+                            continue;
                         }
                         DeltaRoute::Drop => false,
                     };
@@ -1548,74 +1545,6 @@ async fn serve(options: ServeOptions) -> Result<()> {
                     delegate_allow_file.as_deref(),
                     out_tx.clone(),
                 )
-                .await
-            }
-            IpcFrame::InputOut {
-                request_id,
-                peer_id,
-                endpoint_id,
-                conversation,
-                requests,
-            } => {
-                // New outbound flow: mint the trace, then root the span on it so
-                // the collector trace id matches the envelope's `trace`.
-                let trace = idfon_core::new_traceparent();
-                let span = tracing::info_span!(
-                    "idfon.seam",
-                    direction = "out",
-                    kind = "input",
-                    request_id = %request_id,
-                    peer_id = %peer_id,
-                    trace = %trace,
-                );
-                idfon_telemetry::set_remote_parent(&span, Some(&trace));
-                handle_input(
-                    request_id,
-                    peer_id,
-                    endpoint_id,
-                    conversation,
-                    requests,
-                    trace,
-                    &key,
-                    &transport,
-                    out_tx.clone(),
-                )
-                .instrument(span)
-                .await
-            }
-            IpcFrame::PeerSendOut {
-                request_id,
-                peer_id,
-                endpoint_id,
-                conversation,
-                text,
-                capability_ticket,
-                a2a_depth,
-            } => {
-                let trace = idfon_core::new_traceparent();
-                let span = tracing::info_span!(
-                    "idfon.seam",
-                    direction = "out",
-                    kind = "peer_send",
-                    request_id = %request_id,
-                    peer_id = %peer_id,
-                    trace = %trace,
-                );
-                idfon_telemetry::set_remote_parent(&span, Some(&trace));
-                handle_peer_send(
-                    request_id,
-                    peer_id,
-                    endpoint_id,
-                    conversation,
-                    text,
-                    capability_ticket,
-                    a2a_depth,
-                    trace,
-                    &key,
-                    &transport,
-                    out_tx.clone(),
-                )
-                .instrument(span)
                 .await
             }
             IpcFrame::VoiceOptionsUpdate { options } => {
@@ -1807,7 +1736,7 @@ async fn handle_message(
         rooms::registry().observe(conversation, &message.sender.peer_id);
     }
     let key = (message.sender.peer_id.clone(), message.idempotency_key.clone());
-    let admitted = seen.lock().await.admit(key, &wire_text, Instant::now());
+    let admitted = seen.lock().await.admit(key.clone(), &wire_text, Instant::now());
     match admitted {
         seen::Seen::New => {}
         seen::Seen::Conflict => {
@@ -1837,20 +1766,36 @@ async fn handle_message(
         }
     }
     // Only a new message: a repeat of an older invite must not undo a newer one.
-    if let Some(applied) = rooms::registry().apply_invite(
+    let invite = rooms::registry().apply_invite(
         message.conversation.as_deref(),
         &message.sender.peer_id,
         &holder_peer_id,
         &text,
-    ) {
-        tracing::info!(
-            target: "idfon.holder",
-            message_id = %message.message_id,
-            peer_id = %message.sender.peer_id,
-            result = ?applied,
-            "room invite read"
-        );
-    }
+    );
+    let text = match invite {
+        None => text,
+        Some(applied) => {
+            tracing::info!(
+                target: "idfon.holder",
+                message_id = %message.message_id,
+                peer_id = %message.sender.peer_id,
+                result = ?applied,
+                "room invite read"
+            );
+            // The roster itself (keys, device sets, the group's photo) is
+            // never a turn: the agent answered it to the whole group at every
+            // rename. Only being added is one, in words.
+            match applied {
+                rooms::Invite::Applied { joined: Some(note), .. } => note,
+                _ => {
+                    return Ok(MessageAck {
+                        message_id: message.message_id,
+                        status: AckStatus::Accepted,
+                    })
+                }
+            }
+        }
+    };
 
     let room = message
         .conversation
@@ -2056,6 +2001,8 @@ async fn handle_message(
     }
     drop(targets_guard);
     if let Err((code, reason)) = recorded {
+        // Not taken: the sender's retry must run, not count as a repeat of it.
+        seen.lock().await.forget(&key);
         let _ = out_tx
             .send(IpcFrame::Error {
                 code: code.into(),
@@ -2135,6 +2082,153 @@ async fn admit(rate_limits: &RateLimits, key: &str, max: usize, window: Duration
     }
     entries.push_back(now);
     true
+}
+
+/// What sending the backend's frames to peers takes: one clone per send, off
+/// the frame loop (lanes.rs).
+#[derive(Clone)]
+struct Outbound {
+    key: IdentityKey,
+    transport: Arc<IrohTransport>,
+    targets: Targets,
+    journal: SharedJournal,
+    reply_ticket: Option<CapabilityTicket>,
+    out_tx: mpsc::Sender<IpcFrame>,
+}
+
+impl Outbound {
+    /// The peer `frame` goes to over the network; `None` if it goes to none.
+    async fn recipient(&self, frame: &IpcFrame) -> Option<String> {
+        match frame {
+            IpcFrame::ReplyOut { in_reply_to, .. } => reply_target(&self.targets, in_reply_to)
+                .await
+                .filter(|target| !target.live_only)
+                .map(|target| target.peer_id),
+            IpcFrame::StatusOut { in_reply_to, .. } => reply_target(&self.targets, in_reply_to)
+                .await
+                .map(|target| target.peer_id),
+            IpcFrame::InputOut { peer_id, .. } | IpcFrame::PeerSendOut { peer_id, .. } => Some(peer_id.clone()),
+            _ => None,
+        }
+    }
+
+    async fn send(&self, frame: IpcFrame) -> Result<()> {
+        match frame {
+            IpcFrame::ReplyOut { .. } => {
+                handle_reply(
+                    frame,
+                    &self.key,
+                    &self.transport,
+                    &self.targets,
+                    self.reply_ticket.as_ref(),
+                    self.out_tx.clone(),
+                )
+                .await
+            }
+            IpcFrame::StatusOut {
+                request_id,
+                in_reply_to,
+                event,
+                data,
+            } => {
+                // Continue the caller's trace on the status reply, as for reply.
+                let trace = reply_target(&self.targets, &in_reply_to)
+                    .await
+                    .and_then(|target| target.trace);
+                let span = tracing::info_span!(
+                    "idfon.seam",
+                    direction = "out",
+                    kind = "status",
+                    in_reply_to = %in_reply_to,
+                    trace = ?trace,
+                );
+                idfon_telemetry::set_remote_parent(&span, trace.as_deref());
+                handle_status(
+                    request_id,
+                    in_reply_to,
+                    event,
+                    data,
+                    &self.key,
+                    &self.transport,
+                    &self.targets,
+                    &self.journal,
+                    self.reply_ticket.as_ref(),
+                    self.out_tx.clone(),
+                )
+                .instrument(span)
+                .await
+            }
+            IpcFrame::InputOut {
+                request_id,
+                peer_id,
+                endpoint_id,
+                conversation,
+                requests,
+            } => {
+                // New outbound flow: mint the trace, then root the span on it so
+                // the collector trace id matches the envelope's `trace`.
+                let trace = idfon_core::new_traceparent();
+                let span = tracing::info_span!(
+                    "idfon.seam",
+                    direction = "out",
+                    kind = "input",
+                    request_id = %request_id,
+                    peer_id = %peer_id,
+                    trace = %trace,
+                );
+                idfon_telemetry::set_remote_parent(&span, Some(&trace));
+                handle_input(
+                    request_id,
+                    peer_id,
+                    endpoint_id,
+                    conversation,
+                    requests,
+                    trace,
+                    &self.key,
+                    &self.transport,
+                    self.out_tx.clone(),
+                )
+                .instrument(span)
+                .await
+            }
+            IpcFrame::PeerSendOut {
+                request_id,
+                peer_id,
+                endpoint_id,
+                conversation,
+                text,
+                capability_ticket,
+                a2a_depth,
+            } => {
+                let trace = idfon_core::new_traceparent();
+                let span = tracing::info_span!(
+                    "idfon.seam",
+                    direction = "out",
+                    kind = "peer_send",
+                    request_id = %request_id,
+                    peer_id = %peer_id,
+                    trace = %trace,
+                );
+                idfon_telemetry::set_remote_parent(&span, Some(&trace));
+                handle_peer_send(
+                    request_id,
+                    peer_id,
+                    endpoint_id,
+                    conversation,
+                    text,
+                    capability_ticket,
+                    a2a_depth,
+                    trace,
+                    &self.key,
+                    &self.transport,
+                    self.out_tx.clone(),
+                )
+                .instrument(span)
+                .await
+            }
+            _ => Err(anyhow!("not a frame for a peer")),
+        }
+    }
 }
 
 /// Wraps [`handle_reply_inner`] in a span that continues the caller's trace, so
@@ -2243,7 +2337,7 @@ async fn handle_reply_inner(
         .map_err(|error| anyhow!("sign reply: {error}"))?;
         envelope.trace = target.trace.clone();
         envelope.telemetry = Some(idfon_telemetry::mode().to_string());
-        match transport.send(&target_addr, &envelope).await {
+        match lanes::send(transport, &target_addr, &envelope).await {
             Ok(ack) => format!("{:?}", ack.status).to_lowercase(),
             Err(error) => {
                 tracing::warn!(target: "idfon.holder", peer_id = %target.peer_id, error = %error, "send reply failed");
@@ -2360,8 +2454,7 @@ async fn handle_status(
     .map_err(|error| anyhow!("sign status: {error}"))?;
     envelope.trace = target.trace.clone();
     envelope.telemetry = Some(idfon_telemetry::mode().to_string());
-    transport
-        .send(&EndpointAddr::new(endpoint_id), &envelope)
+    lanes::send(transport, &EndpointAddr::new(endpoint_id), &envelope)
         .await
         .map_err(|error| anyhow!("send status to {}: {error}", target.peer_id))?;
     tracing::info!(
@@ -2425,8 +2518,7 @@ async fn handle_input(
     .map_err(|error| anyhow!("sign input request: {error}"))?;
     envelope.trace = Some(trace);
     envelope.telemetry = Some(idfon_telemetry::mode().to_string());
-    let ack = transport
-        .send(&EndpointAddr::new(endpoint_id), &envelope)
+    let ack = lanes::send(transport, &EndpointAddr::new(endpoint_id), &envelope)
         .await
         .map_err(|error| anyhow!("send input request to {target_peer_id}: {error}"))?;
     tracing::info!(
@@ -2496,12 +2588,12 @@ fn encode_a2a_envelope(depth: u8, text: &str, trace: Option<&str>, telemetry: Op
 /// The chat envelopes that are about the sender, never a turn for the agent
 /// (idfon-core docs/chat-envelopes.md): presence, typing, read receipts,
 /// reactions, edits, unsends, profile photos and their checks, doorbell keys, "free to talk?" knocks,
-/// introduction notices, card-sharing preferences (idfon-home
+/// hollers, introduction notices, card-sharing preferences (idfon-home
 /// docs/introductions.md: agents drop them, so two agents cannot loop on
 /// them) and a contact's moved devices (a daemon sends those only to contacts
 /// that keep device sets, which a holder doesn't). Returns the envelope name.
 fn ambient_envelope(text: &str) -> Option<&'static str> {
-    const AMBIENT: [&str; 13] = [
+    const AMBIENT: [&str; 15] = [
         "IDFON-PRESENCE/1",
         "IDFON-TYPING/1",
         "IDFON-READ/1",
@@ -2511,7 +2603,9 @@ fn ambient_envelope(text: &str) -> Option<&'static str> {
         "IDFON-PROFILE/1",
         "IDFON-PROFILE-CHECK/1",
         "IDFON-DOORBELL/1",
+        "IDFON-DOORBELL/2",
         "IDFON-KNOCK/1",
+        "IDFON-HOLLER/1",
         "IDFON-INTRO/1",
         "IDFON-SHARE/1",
         "IDFON-DEVICES/1",
@@ -2679,8 +2773,7 @@ async fn handle_peer_send(
     .map_err(|error| anyhow!("sign peer message: {error}"))?;
     envelope.trace = Some(trace);
     envelope.telemetry = Some(idfon_telemetry::mode().to_string());
-    let ack = transport
-        .send(&EndpointAddr::new(endpoint_id), &envelope)
+    let ack = lanes::send(transport, &EndpointAddr::new(endpoint_id), &envelope)
         .await
         .map_err(|error| anyhow!("send peer message to {target_peer_id}: {error}"))?;
     tracing::info!(
@@ -3617,8 +3710,9 @@ mod tests {
 
     #[tokio::test]
     async fn an_oversized_attachment_is_refused_before_it_is_downloaded() {
+        idfon_core::relay::test_on_loopback();
         let bind = |lookup: Option<EndpointAddr>| async move {
-            let mut builder = idfon_core::tls::builder().relay_mode(iroh::RelayMode::Disabled);
+            let mut builder = idfon_core::relay::endpoint_builder().unwrap();
             if let Some(addr) = lookup {
                 builder =
                     builder.address_lookup(iroh::address_lookup::memory::MemoryLookup::from_endpoint_info([addr]));
@@ -3843,6 +3937,133 @@ mod tests {
         let deepgram = merged.iter().find(|o| o["id"] == "deepgram:nova-3").unwrap();
         assert_eq!(deepgram["label"], "Deepgram (fast)");
         assert!(merged.iter().any(|o| o["id"] == "on-device:nemotron"));
+    }
+
+    /// A holder's message handler with one admitted sender.
+    struct Door {
+        inbound: Inbound,
+        backend: mpsc::Receiver<IpcFrame>,
+        sender: IdentityKey,
+        ticket: CapabilityTicket,
+        home: PathBuf,
+    }
+
+    impl Door {
+        async fn open(name: &str) -> Self {
+            idfon_core::relay::test_on_loopback();
+            let home = std::env::temp_dir().join(format!("eve-idfon-door-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&home);
+            std::fs::create_dir_all(&home).unwrap();
+            let (key, sender) = (IdentityKey::generate(), IdentityKey::generate());
+            let ticket = TicketSpec {
+                subject: Some(sender.peer_id()),
+                capabilities: vec![Capability::MessageReceive],
+                expires_at: None,
+                ticket_id: "ticket-1".into(),
+                ..Default::default()
+            }
+            .issue(&key)
+            .unwrap();
+            let (out_tx, backend) = mpsc::channel(64);
+            let inbound = Inbound {
+                targets: Targets::default(),
+                seen: Seen::default(),
+                rate_limits: RateLimits::default(),
+                out_tx,
+                allow: Arc::default(),
+                holder_peer_id: key.peer_id(),
+                transport: Arc::new(IrohTransport::builder().bind().await.unwrap()),
+                key,
+                live_registry: Arc::default(),
+                live_params: serde_json::json!({}),
+                journal: Arc::new(std::sync::Mutex::new(journal::Journal::open(&home).unwrap())),
+                stats: Arc::new(std::sync::Mutex::new(stats::Stats::new(home.join("stats.jsonl")))),
+            };
+            Self {
+                inbound,
+                backend,
+                sender,
+                ticket,
+                home,
+            }
+        }
+
+        async fn say(
+            &self,
+            key: &str,
+            room: Option<&str>,
+            text: &str,
+        ) -> std::result::Result<MessageAck, TransportError> {
+            let sender = self.sender.peer_id();
+            let message = sign_message_with_ticket(
+                &self.sender,
+                sender.clone(),
+                next_message_id("msg_"),
+                MessageContent::Text { text: text.into() },
+                key,
+                room.map(str::to_owned),
+                Some(self.ticket.clone()),
+            )
+            .unwrap();
+            handle_message(message, sender, self.inbound.clone()).await
+        }
+
+        /// The texts of the turns the agent got since the last look.
+        fn turns(&mut self) -> Vec<String> {
+            std::iter::from_fn(|| self.backend.try_recv().ok())
+                .filter_map(|frame| match frame {
+                    IpcFrame::TurnIn { text, .. } => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Door {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_the_holder_could_not_save_is_taken_when_it_comes_again() {
+        let mut door = Door::open("disk-full").await;
+        let turns = door.home.join("turns-open");
+        std::fs::remove_dir_all(&turns).unwrap();
+        assert!(door.say("k1", None, "are you there?").await.is_err());
+        assert!(door.turns().is_empty());
+
+        // The sender's app tries again; its message was never taken.
+        std::fs::create_dir_all(&turns).unwrap();
+        let again = door.say("k1", None, "are you there?").await.unwrap();
+        assert!(matches!(again.status, AckStatus::Accepted), "{:?}", again.status);
+        assert_eq!(door.turns(), ["are you there?"]);
+    }
+
+    #[tokio::test]
+    async fn the_agent_hears_it_joined_a_group_not_every_change_to_it() {
+        let mut door = Door::open("invites").await;
+        let (me, agent) = (door.sender.peer_id(), door.inbound.holder_peer_id.clone());
+        let invite = |name: &str, others: &[&str]| {
+            let members: Vec<_> = [me.as_str(), agent.as_str()]
+                .iter()
+                .chain(others)
+                .map(|id| serde_json::json!({"id": id, "deviceSet": "d1.x"}))
+                .collect();
+            let payload = serde_json::json!({
+                "id": "room-invites", "name": name, "members": members, "removed": [], "photo": "aGk=",
+            });
+            format!("IDFON-GROUP/1\npayload={}", BASE64.encode(payload.to_string()))
+        };
+        let room = Some("room-invites");
+        door.say("k1", room, &invite("Trip", &["ann"])).await.unwrap();
+        assert_eq!(door.turns(), ["I added you to the group \"Trip\" (2 other members)."]);
+        door.say("k2", room, &invite("Trip to Rome", &["ann", "bob"]))
+            .await
+            .unwrap();
+        assert!(door.turns().is_empty());
+        door.say("k3", room, "which train?").await.unwrap();
+        assert_eq!(door.turns(), ["which train?"]);
     }
 
     #[test]
@@ -4153,6 +4374,12 @@ mod tests {
         );
         assert_eq!(ambient_envelope("IDFON-TYPING/1\r\nstate=on"), Some("IDFON-TYPING/1"));
         assert_eq!(ambient_envelope("IDFON-DOORBELL/1\nkey=abc"), Some("IDFON-DOORBELL/1"));
+        // What the apps send now, to agents too: on pairing and at each new key.
+        assert_eq!(ambient_envelope("IDFON-DOORBELL/2\nkey=abc"), Some("IDFON-DOORBELL/2"));
+        assert_eq!(
+            ambient_envelope("IDFON-HOLLER/1\naction=allow\nlevel=all"),
+            Some("IDFON-HOLLER/1")
+        );
         assert_eq!(
             ambient_envelope("IDFON-INTRO/1\nto=abc\nname=Bob"),
             Some("IDFON-INTRO/1")
