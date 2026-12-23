@@ -243,6 +243,8 @@ Read this before pairing, renaming, rekeying or retiring an agent.
     relay.
   - The bridge-only `idfon/mcp/1` test (`idfon-mcp serve`/`connect`, no
     daemon) is idfon-core's `scripts/mcp-e2e.sh`.
+  - `scripts/group-e2e.sh`: a group on four daemons: changes at once, someone
+    taken out while off, a block, a private name that stays private.
   - `scripts/room-e2e.sh`: one `room send` reaches two members under one
     conversation (runs `pnpm cli build` first).
   - `scripts/video-e2e.sh`: live H.264 between two daemons, broadcast and
