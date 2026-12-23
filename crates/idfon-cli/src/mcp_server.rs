@@ -109,7 +109,7 @@ const TOOLS: &[&str] = &[
 const EXCLUDED_ARGS: &[&str] = &["follow"];
 /// (tool, argument) pairs no call may choose: `publish` sends the stored
 /// upload token to its `url`.
-const EXCLUDED_TOOL_ARGS: &[(&str, &str)] = &[("publish", "url"), ("publish", "token")];
+const EXCLUDED_TOOL_ARGS: &[(&str, &str)] = &[("publish", "url"), ("publish", "token_env")];
 
 #[derive(Debug, Clone, PartialEq)]
 enum Kind {
@@ -943,7 +943,7 @@ mod tests {
     #[test]
     fn publish_cannot_choose_the_server_or_token() {
         let publish = find("publish");
-        for name in ["url", "token"] {
+        for name in ["url", "token_env"] {
             assert!(publish.schema()["properties"].get(name).is_none(), "{name}");
             assert!(publish.argv(&json!({"file": "a", name: "x"})).is_err(), "{name}");
         }

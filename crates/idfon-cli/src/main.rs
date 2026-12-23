@@ -132,9 +132,6 @@ struct Cli {
     /// Auto-started daemon: relay URLs (per-run parameter; docs/relay-config.md)
     #[arg(long, global = true, value_name = "URLS", hide = true)]
     relay_urls: Option<String>,
-    /// Auto-started daemon: relay shared bearer token
-    #[arg(long, global = true, value_name = "TOKEN", hide = true)]
-    relay_token: Option<String>,
     /// Auto-started daemon: drop IP transports (relay-only)
     #[arg(long, global = true, hide = true)]
     relay_only: bool,
@@ -288,10 +285,13 @@ enum WebCmd {
 
 #[derive(Subcommand)]
 enum IdentityCmd {
-    /// Show your identity (there is one)
+    /// Show your identities: the card with your name, and the anonymous one
     List,
     /// Change your name (what your card shows)
-    Rename { name: String },
+    Rename {
+        /// Your new name
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -299,27 +299,48 @@ enum TagCmd {
     /// List tags: contacts carrying each, and what it hides
     List,
     /// Put a tag on a contact: `idfon tag add bob Work`
-    Add { peer: String, tag: String },
+    Add {
+        /// Their name, alias or id
+        peer: String,
+        /// The tag; a new one is made
+        tag: String,
+    },
     /// Take a tag off a contact
-    Remove { peer: String, tag: String },
+    Remove {
+        /// Their name, alias or id
+        peer: String,
+        /// The tag
+        tag: String,
+    },
     /// Create a tag or change what its contacts can't see
     Set {
+        /// The tag
         name: String,
         /// Hide when you're online from contacts with this tag
         #[arg(long, conflicts_with = "show_presence")]
         hide_presence: bool,
+        /// Let them see when you're online again
         #[arg(long)]
         show_presence: bool,
         /// Hide your photo from contacts with this tag
         #[arg(long, conflicts_with = "show_photo")]
         hide_photo: bool,
+        /// Let them see your photo again
         #[arg(long)]
         show_photo: bool,
     },
     /// Rename a tag everywhere
-    Rename { name: String, to: String },
+    Rename {
+        /// The tag as it is called now
+        name: String,
+        /// Its new name
+        to: String,
+    },
     /// Delete a tag (from every contact)
-    Delete { name: String },
+    Delete {
+        /// The tag
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -349,6 +370,7 @@ struct CardSendArgs {
     /// The card's title
     #[arg(value_name = "TITLE")]
     title: String,
+    /// A line under the title
     #[arg(long)]
     subtitle: Option<String>,
     /// A button: ID=TITLE (repeat for more)
@@ -430,10 +452,13 @@ enum PeerCmd {
         /// Stable account/virtual ID; defaults to REF for legacy direct peers
         #[arg(long = "account-id")]
         account_id: Option<String>,
+        /// What to call them (default: the name on their card)
         #[arg(long)]
         name: Option<String>,
+        /// A device's endpoint id
         #[arg(long = "endpoint-id")]
         endpoint_id: Option<String>,
+        /// Where that device can be reached (JSON), as `peer resolve` shows it
         #[arg(long = "endpoint-addr")]
         endpoint_addr: Option<String>,
         /// Legacy call handling, mapped to a ring score: auto | bar (50) |
@@ -451,12 +476,16 @@ enum PeerCmd {
     },
     /// Update a peer
     Update {
+        /// Their name, alias or id
         #[arg(value_name = "REF")]
         peer_ref: String,
+        /// What to call them from now on
         #[arg(long)]
         name: Option<String>,
+        /// Their main device's endpoint id
         #[arg(long = "endpoint-id")]
         endpoint_id: Option<String>,
+        /// Where that device can be reached (JSON), as `peer resolve` shows it
         #[arg(long = "endpoint-addr")]
         endpoint_addr: Option<String>,
         /// Legacy call handling, mapped to a ring score: auto | bar (50) |
@@ -477,6 +506,7 @@ enum PeerCmd {
     },
     /// Remove a peer
     Remove {
+        /// Their name, alias or id
         #[arg(value_name = "REF")]
         peer_ref: String,
     },
@@ -500,16 +530,19 @@ enum PeerCmd {
     Blocked,
     /// Resolve a peer reference to live connection info
     Resolve {
+        /// Their name, alias or id
         #[arg(value_name = "REF")]
         peer_ref: String,
     },
     /// Show peer details
     Show {
+        /// Their name, alias or id
         #[arg(value_name = "REF")]
         peer_ref: String,
     },
     /// Show peer connectivity status
     Status {
+        /// Their name, alias or id
         #[arg(value_name = "REF")]
         peer_ref: String,
     },
@@ -539,6 +572,7 @@ enum ContactCmd {
     },
     /// Add every idfon card in a vCard file as a peer (FILE may be '-' for stdin)
     Import {
+        /// The .vcf file
         #[arg(value_name = "FILE")]
         file: Option<String>,
     },
@@ -548,38 +582,52 @@ enum ContactCmd {
 enum PeerDeviceCmd {
     /// Add a device endpoint to an existing account peer
     Add {
+        /// Their name, alias or id
         #[arg(value_name = "PEER")]
         peer_ref: String,
+        /// The device's endpoint id
         #[arg(long = "endpoint-id")]
         endpoint_id: String,
+        /// Where that device can be reached (JSON), as `peer resolve` shows it
         #[arg(long = "endpoint-addr")]
         endpoint_addr: Option<String>,
+        /// What to call the device, e.g. "Laptop"
         #[arg(long)]
         label: Option<String>,
+        /// What kind of device it is, e.g. mobile or desktop
         #[arg(long = "device-class")]
         device_class: Option<String>,
+        /// What the device can do, e.g. message.receive (repeatable)
         #[arg(long = "capability")]
         capabilities: Vec<String>,
     },
     /// Update an existing device endpoint
     Update {
+        /// Their name, alias or id
         #[arg(value_name = "PEER")]
         peer_ref: String,
+        /// The device's endpoint id
         #[arg(long = "endpoint-id")]
         endpoint_id: String,
+        /// Where that device can be reached (JSON), as `peer resolve` shows it
         #[arg(long = "endpoint-addr")]
         endpoint_addr: Option<String>,
+        /// What to call the device, e.g. "Laptop"
         #[arg(long)]
         label: Option<String>,
+        /// What kind of device it is, e.g. mobile or desktop
         #[arg(long = "device-class")]
         device_class: Option<String>,
+        /// What the device can do, e.g. message.receive (repeatable)
         #[arg(long = "capability")]
         capabilities: Vec<String>,
     },
     /// Remove a device endpoint
     Remove {
+        /// Their name, alias or id
         #[arg(value_name = "PEER")]
         peer_ref: String,
+        /// The device's endpoint id
         #[arg(long = "endpoint-id")]
         endpoint_id: String,
     },
@@ -633,6 +681,7 @@ struct SendArgs {
     /// Holder-issued capability ticket token (see `idfon access ticket`).
     #[arg(long = "capability-ticket")]
     capability_ticket: Option<String>,
+    /// Try each of their devices this many more times before giving up (default 4, 5 at most)
     #[arg(long)]
     retries: Option<u64>,
     /// Delivery policy: failover (default), one, or all
@@ -709,6 +758,7 @@ enum ConfigCmd {
     Set {
         /// Key (`edge.url`) or env var name (`IDFON_EDGE_URL`)
         key: String,
+        /// Its new value
         value: String,
     },
     /// Remove a setting from the config file
@@ -723,6 +773,7 @@ enum LiveCmd {
     /// Broadcast an audio FILE (.wav); prints the live ticket and returns (the
     /// daemon keeps broadcasting until `live stop ID`)
     Publish {
+        /// The .wav file, or a video file with --video
         file: String,
         /// Repeat the file forever
         #[arg(long = "loop")]
@@ -740,20 +791,27 @@ enum LiveCmd {
     /// List running broadcasts
     List,
     /// Stop a broadcast by id (see `live list`)
-    Stop { id: String },
+    Stop {
+        /// The broadcast's id
+        id: String,
+    },
     /// Record a live ticket to FILE (default: stdout)
     Watch {
+        /// The live ticket (`live publish` prints one)
         ticket: String,
+        /// Save to FILE (default: stdout)
         #[arg(long, short = 'o')]
         out: Option<String>,
         /// Stop after this long, 10m at most
         #[arg(long, value_name = "DURATION", value_parser = ux::parse_recording, default_value = "15s")]
         duration: Duration,
+        /// Record the video instead of the audio
         #[arg(long)]
         video: bool,
         /// Video rendition: low, mid, high, highest
         #[arg(long)]
         quality: Option<String>,
+        /// Direct connections only: fail rather than go through a relay
         #[arg(long = "no-relay")]
         no_relay: bool,
     },
@@ -769,6 +827,7 @@ struct CallArgs {
     /// Hang up after this long
     #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
     duration: Option<Duration>,
+    /// Direct connections only: fail rather than go through a relay
     #[arg(long = "no-relay")]
     no_relay: bool,
 }
@@ -788,20 +847,26 @@ struct AnswerArgs {
     /// Hang up and stop recording after this long, 10m at most
     #[arg(long, value_name = "DURATION", value_parser = ux::parse_recording, default_value = "60s")]
     duration: Duration,
+    /// Record the video instead of the audio
     #[arg(long)]
     video: bool,
+    /// Video rendition: low, mid, high, highest
     #[arg(long)]
     quality: Option<String>,
+    /// Direct connections only: fail rather than go through a relay
     #[arg(long = "no-relay")]
     no_relay: bool,
 }
 
 #[derive(clap::Args)]
 struct EventsArgs {
+    /// Keep printing events as they happen, one per line
     #[arg(long)]
     follow: bool,
+    /// Only events after this cursor, as an earlier run printed it
     #[arg(long)]
     after: Option<String>,
+    /// Only this type, e.g. message.received
     #[arg(long = "type")]
     event_type: Option<String>,
 }
@@ -836,22 +901,28 @@ enum RoomCmd {
         /// Room name or id
         #[arg(value_name = "ROOM")]
         room: String,
+        /// The message text (or use --text)
         #[arg(value_name = "MESSAGE", conflicts_with = "text", required_unless_present = "text")]
         message: Option<String>,
+        /// The message text
         #[arg(long)]
         text: Option<String>,
+        /// Send once per KEY: running it again with the same KEY sends nothing new
         #[arg(long = "idempotency-key")]
         idempotency_key: Option<String>,
         /// Holder-issued capability ticket token (see `idfon access ticket`).
         #[arg(long = "capability-ticket")]
         capability_ticket: Option<String>,
+        /// Try each member's devices this many more times before giving up (default 4, 5 at most)
         #[arg(long)]
         retries: Option<u64>,
         /// Delivery policy applied independently to each room member
         #[arg(long, value_parser = ["failover", "one", "all"], default_value = "failover")]
         delivery: String,
+        /// Restrict delivery to these endpoint ids (repeatable)
         #[arg(long = "endpoint-id")]
         endpoint_ids: Vec<String>,
+        /// Restrict delivery to a device class, e.g. mobile or desktop
         #[arg(long = "device-class")]
         device_class: Option<String>,
     },
@@ -882,6 +953,7 @@ enum RoomCmd {
     /// Leave a room. A group's other members are told; one of them can add you
     /// again
     Leave {
+        /// Room name or id
         #[arg(value_name = "ROOM")]
         room: String,
     },
@@ -896,6 +968,7 @@ enum RoomCmd {
 enum RoomCallCmd {
     /// Join the room's call, starting one if none runs (12 people at most)
     Join {
+        /// Room name or id
         #[arg(value_name = "ROOM")]
         room: String,
         /// This member's published broadcast ticket
@@ -904,16 +977,19 @@ enum RoomCallCmd {
         /// This member's dial address JSON
         #[arg(long)]
         addr: Option<String>,
+        /// The codec of the audio in that broadcast, e.g. opus
         #[arg(long = "audio-codec")]
         audio_codec: Option<String>,
     },
     /// Leave the room's call
     Leave {
+        /// Room name or id
         #[arg(value_name = "ROOM")]
         room: String,
     },
     /// Show the room's call: session, roster, and whether this member is in it
     Status {
+        /// Room name or id
         #[arg(value_name = "ROOM")]
         room: String,
     },
@@ -935,17 +1011,24 @@ struct WaitArgs {
 #[derive(Subcommand)]
 enum OperationCmd {
     /// Fetch operation state
-    Get { operation_id: String },
+    Get {
+        /// The operation's id, as `send --json` prints it
+        operation_id: String,
+    },
     /// Wait until an operation is delivered; exits non-zero if it failed, expired
     /// or was cancelled, or is still pending after --timeout
     Wait {
+        /// The operation's id, as `send --json` prints it
         operation_id: String,
         /// Give up after this long
         #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "60s")]
         timeout: Duration,
     },
     /// Cancel an operation
-    Cancel { operation_id: String },
+    Cancel {
+        /// The operation's id, as `send --json` prints it
+        operation_id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1040,6 +1123,7 @@ enum McpCmd {
     /// (connect with `idfon-mcp connect --uds <socket>`); requires an
     /// `mcp.transport` grant for the peer
     Listen {
+        /// The peer whose MCP server to use: their name, alias or id
         #[arg(long, value_name = "PEER")]
         to: String,
     },
@@ -1051,6 +1135,7 @@ enum McpCmd {
     /// to (persisted; `IDFON_MCP_COMMAND` still overrides per process). Pass
     /// an empty command to disable the relay.
     Configure {
+        /// The command that runs your MCP server over stdio
         #[arg(long, value_name = "CMD", default_value = "")]
         command: String,
     },
@@ -1083,6 +1168,7 @@ struct PutArgs {
     path: Option<String>,
     #[arg(long, hide = true)]
     file: Option<String>,
+    /// An id to keep it under (default: a new one)
     #[arg(long = "resource-id")]
     resource_id: Option<String>,
     /// Mime type to tag the resource with (inferred from the file extension
@@ -1102,9 +1188,10 @@ struct PublishArgs {
     /// Edge base URL (default IDFON_EDGE_URL on the daemon)
     #[arg(long)]
     url: Option<String>,
-    /// Upload token (default IDFON_FILES_TOKEN, then IDFON_EDGE_TOKEN)
-    #[arg(long)]
-    token: Option<String>,
+    /// The environment variable that holds the upload token for --url (default: the daemon's
+    /// IDFON_FILES_TOKEN, then IDFON_EDGE_TOKEN, which go to the configured edge only)
+    #[arg(long, value_name = "NAME")]
+    token_env: Option<String>,
     /// Rental term, e.g. 30d, 12h, 90m (the edge may cap it). User publishes
     /// default to 24h; without a paid tier a user pin cannot exceed that.
     #[arg(long, value_name = "DURATION", value_parser = ux::parse_seconds)]
@@ -1117,6 +1204,7 @@ struct PublishArgs {
 
 #[derive(clap::Args)]
 struct GetArgs {
+    /// The ticket: from `put` or a message, or a live one
     ticket: String,
     /// Save to FILE (default: stdout)
     #[arg(long, short = 'o')]
@@ -1340,9 +1428,6 @@ fn run(mut cli: Cli) -> io::Result<()> {
     if let Some(urls) = &cli.relay_urls {
         relay_args.extend(["--relay-urls".to_string(), urls.clone()]);
     }
-    if let Some(token) = &cli.relay_token {
-        relay_args.extend(["--relay-token".to_string(), token.clone()]);
-    }
     if cli.relay_only {
         relay_args.push("--relay-only".to_string());
     }
@@ -1396,11 +1481,23 @@ fn run(mut cli: Cli) -> io::Result<()> {
             // The daemon may run with another cwd; hand it an absolute path.
             let path = std::fs::canonicalize(&args.file)
                 .map_err(|error| io::Error::new(error.kind(), format!("cannot read {}: {error}", args.file)))?;
+            // The name, not the token: `ps` shows arguments to every local user.
+            let token = args
+                .token_env
+                .map(|name| {
+                    std::env::var(&name)
+                        .ok()
+                        .filter(|token| !token.is_empty())
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidInput, format!("--token-env: {name} is not set"))
+                        })
+                })
+                .transpose()?;
             let params = rpc::FilePublish {
                 path: path.display().to_string(),
                 name: args.name,
                 url: args.url,
-                token: args.token,
+                token,
                 expires_in: args.expires_in,
                 permanent: args.permanent,
             };
@@ -3764,16 +3861,7 @@ fn start_daemon(socket: &str) -> io::Result<Client> {
                     // the daemon must not take it down for everyone else.
                     #[cfg(unix)]
                     std::os::unix::process::CommandExt::process_group(&mut command, 0);
-                    let mut relay = RELAY_ARGS.get().into_iter().flatten();
-                    while let Some(arg) = relay.next() {
-                        // The daemon outlives this command, and `ps` shows its
-                        // arguments to every local user.
-                        if arg == "--relay-token" {
-                            command.envs(relay.next().map(|token| ("IDFON_RELAY_TOKEN", token)));
-                        } else {
-                            command.arg(arg);
-                        }
-                    }
+                    command.args(RELAY_ARGS.get().into_iter().flatten());
                     let spawned = command
                         // Marks it disposable: `restart_if_stale` may
                         // restart it after a rebuild.
@@ -4951,6 +5039,47 @@ fn cmd_answer(socket: &str, args: &AnswerArgs, json: bool, identity: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// People and AI tools read what an argument is for in the help.
+    #[test]
+    fn every_argument_says_what_it_is_for() {
+        fn silent(command: &clap::Command, path: &str, found: &mut Vec<String>) {
+            for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                if arg.get_help().is_none() {
+                    found.push(format!("{path} {}", arg.get_id()));
+                }
+            }
+            for sub in command.get_subcommands().filter(|sub| !sub.is_hide_set()) {
+                silent(sub, &format!("{path} {}", sub.get_name()), found);
+            }
+        }
+        let mut found = Vec::new();
+        silent(&<Cli as clap::CommandFactory>::command(), "idfon", &mut found);
+        assert!(found.is_empty(), "no help for: {found:#?}");
+    }
+
+    /// `ps` shows a command's arguments to every local user.
+    #[test]
+    fn no_argument_takes_a_secret() {
+        fn secrets(command: &clap::Command, found: &mut Vec<String>) {
+            found.extend(
+                command
+                    .get_arguments()
+                    .filter_map(|arg| arg.get_long())
+                    .filter(|name| {
+                        ["token", "secret", "password", "key"]
+                            .iter()
+                            .any(|word| name.split('-').next_back() == Some(word))
+                    })
+                    .map(|name| format!("{} --{name}", command.get_name())),
+            );
+            command.get_subcommands().for_each(|sub| secrets(sub, found));
+        }
+        let mut found = Vec::new();
+        secrets(&<Cli as clap::CommandFactory>::command(), &mut found);
+        found.retain(|name| !name.ends_with("--idempotency-key"));
+        assert!(found.is_empty(), "secrets on the command line: {found:#?}");
+    }
 
     #[test]
     fn cli_failures_share_the_daemon_envelope() {
