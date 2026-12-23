@@ -33,7 +33,51 @@ pub fn resolve_peer(socket: &str, identity: Option<&str>, reference: &str) -> io
 /// first; tickets go to bearer keys). An unknown name or an ambiguous
 /// reference is an error.
 pub fn peer_key(socket: &str, identity: Option<&str>, reference: &str) -> io::Result<String> {
-    key_of(reference, peer_resolve(socket, identity, reference)?)
+    let response = peer_resolve(socket, identity, reference)?;
+    let ambiguous =
+        matches!(&response.body, ResponseBody::Failure { error, .. } if error.code == ErrorCode::AmbiguousPeer);
+    if ambiguous {
+        return Err(ambiguous_error(reference, &all_peers(socket, identity)));
+    }
+    key_of(reference, response)
+}
+
+/// A name several contacts have, with the ids it could mean.
+fn ambiguous_error(reference: &str, peers: &[Peer]) -> io::Error {
+    let same = |name: &String| name.eq_ignore_ascii_case(reference);
+    let ids: Vec<&str> = peers
+        .iter()
+        .filter(|peer| same(&peer.name) || peer.aliases.iter().any(same))
+        .map(|peer| peer.id.as_str())
+        .collect();
+    let mut message = format!("{reference:?} names more than one peer");
+    if !ids.is_empty() {
+        message = format!("{message}: {}", ids.join(", "));
+    }
+    request_error(&failure_envelope(&command_name(), ErrorCode::AmbiguousPeer, message))
+}
+
+/// The id of someone in the `peer.blocked` list by that id or name; a name
+/// two of them have is an error. `None`: nobody there.
+pub fn blocked_of(reference: &str, blocked: &[Value]) -> io::Result<Option<String>> {
+    let id = |person: &Value| person["peer_id"].as_str().unwrap_or_default().to_owned();
+    if let Some(person) = blocked.iter().find(|person| id(person).eq_ignore_ascii_case(reference)) {
+        return Ok(Some(id(person)));
+    }
+    let named: Vec<String> = blocked
+        .iter()
+        .filter(|person| person["name"] == reference)
+        .map(id)
+        .collect();
+    match &named[..] {
+        [] => Ok(None),
+        [id] => Ok(Some(id.clone())),
+        _ => Err(io::Error::other(format!(
+            "{} blocked people are named {reference:?}; use the id: {}",
+            named.len(),
+            named.join(", ")
+        ))),
+    }
 }
 
 fn peer_resolve(socket: &str, identity: Option<&str>, reference: &str) -> io::Result<Response> {
@@ -74,11 +118,7 @@ fn resolve_error(reference: &str, response: &Response) -> io::Error {
         return request_error(response);
     };
     match error.code {
-        ErrorCode::AmbiguousPeer => request_error(&failure_envelope(
-            &command_name(),
-            ErrorCode::AmbiguousPeer,
-            format!("{reference:?} names more than one peer"),
-        )),
+        ErrorCode::AmbiguousPeer => ambiguous_error(reference, &[]),
         ErrorCode::InvalidRequest if error.message == "peer not found" => {
             io::Error::other(format!("no peer named {reference:?} (see `idfon peer list`)"))
         }
@@ -743,6 +783,22 @@ pub(crate) mod tests {
             reported(&error),
             Some((ErrorCode::Internal, "store unavailable".into()))
         );
+    }
+
+    #[test]
+    fn someone_blocked_is_found_by_id_or_by_a_name_only_they_have() {
+        let blocked = [
+            ("a1", Some("Sam")),
+            ("b2", Some("Kim")),
+            ("c3", Some("Kim")),
+            ("d4", None),
+        ]
+        .map(|(id, name)| serde_json::json!({"peer_id": id, "name": name}));
+        let of = |reference: &str| blocked_of(reference, &blocked);
+        assert_eq!(of("Sam").unwrap().as_deref(), Some("a1"));
+        assert_eq!(of("D4").unwrap().as_deref(), Some("d4"));
+        assert_eq!(of("nobody").unwrap(), None);
+        assert!(of("Kim").unwrap_err().to_string().contains("b2, c3"));
     }
 
     #[test]

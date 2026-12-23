@@ -16,8 +16,8 @@
 //!   carries its turn's admit time (`at_ms`) and is forgotten
 //!   [`MAX_TARGET_AGE`] after it (at open and by [`Journal::expire_targets`]),
 //!   except a room member's latest target: a room's reply goes to every
-//!   member's latest turn, so it is held while the room's roster lists the
-//!   member, and for a room with no roster until a later turn of theirs or
+//!   member's latest turn, so it is held while the member is in the group,
+//!   and in a conversation that is no group until a later turn of theirs or
 //!   the target cap replaces it (`rooms::RoomRegistry::holds_target`). The
 //!   cap evicts held targets last.
 //!
@@ -936,8 +936,8 @@ mod tests {
         assert_eq!(Journal::open(&home).unwrap().targets().count(), 0);
     }
 
-    /// As a roster listing the holder and `silent` (and `chatty`) would.
-    fn roster_lists(conversation: &str, peer: &str) -> bool {
+    /// As a group with the holder and `silent` (and `chatty`) in it would.
+    fn in_group(conversation: &str, peer: &str) -> bool {
         conversation == "room" && (peer == "silent" || peer == "chatty")
     }
 
@@ -949,11 +949,11 @@ mod tests {
     }
 
     #[test]
-    fn a_room_members_latest_target_is_held_while_the_roster_lists_them() {
+    fn a_group_members_latest_target_is_held_while_they_are_in_it() {
         let home = temp_home("target-held");
         let now = wall_ms();
         let old = now - MAX_TARGET_AGE.as_millis() as u64 - HOUR_MS;
-        let mut journal = Journal::open_at(&home, now, roster_lists).unwrap();
+        let mut journal = Journal::open_at(&home, now, in_group).unwrap();
         for (key, peer, at) in [
             ("silent-1", "silent", old),
             ("chatty-1", "chatty", old),
@@ -969,14 +969,14 @@ mod tests {
             .unwrap();
         journal.delivered("silent-dm").unwrap();
         // The silent member's only turn is held however old; the chatty one's
-        // older turn is superseded and the one the roster dropped ages out.
+        // older turn is superseded and the one of who is gone ages out.
         let mut expired = journal.expire_targets(now);
         expired.sort();
         assert_eq!(expired, ["chatty-1", "gone-1", "silent-dm"]);
         assert_eq!(target_keys(&journal), ["silent-1", "chatty-2"]);
         // Held across a restart too.
         drop(journal);
-        let mut journal = Journal::open_at(&home, now, roster_lists).unwrap();
+        let mut journal = Journal::open_at(&home, now, in_group).unwrap();
         assert_eq!(target_keys(&journal), ["silent-1", "chatty-2"]);
         // The cap takes the unheld oldest first, a held one only when no other is left.
         journal
@@ -985,7 +985,7 @@ mod tests {
         journal.delivered("other").unwrap();
         assert_eq!(journal.evict_oldest().as_deref(), Some("other"));
         assert_eq!(journal.evict_oldest().as_deref(), Some("silent-1"));
-        // With no roster saying otherwise (the default), a room target is held.
+        // With no group saying otherwise (the default), a room target is held.
         drop(journal);
         let journal = Journal::open_at(&home, now + 30 * 24 * HOUR_MS, |_, _| true).unwrap();
         assert_eq!(target_keys(&journal), ["chatty-2"]);

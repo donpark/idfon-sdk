@@ -47,8 +47,10 @@ const ERR_UNSUPPORTED_VERSION: i64 = -32022;
 /// shell, `config set ask.peer` would redirect approvals, `config set
 /// edge.url` would send the stored tokens elsewhere, `provider start`
 /// serves a local folder to peers, and `contact invite` makes a link that
-/// adds whoever opens it to the user's contacts. The user runs these in a
-/// terminal.
+/// adds whoever opens it to the user's contacts. `room add` shows a person
+/// everything said in a group from then on; `room remove` and `peer block` make
+/// someone's messages vanish without a word, and unblocking undoes the user's own
+/// decision. The user runs these in a terminal.
 const EXCLUDED: &[&[&str]] = &[
     &["mcp"],
     &["shutdown"],
@@ -59,6 +61,11 @@ const EXCLUDED: &[&[&str]] = &[
     &["provider"],
     &["gateway"],
     &["contact", "invite"],
+    &["room", "add"],
+    &["room", "remove"],
+    &["peer", "block"],
+    &["peer", "unblock"],
+    &["request", "unblock"],
 ];
 /// Capabilities a tool call may not grant or put in a ticket: `mcp.transport`
 /// splices the holder to the configured local MCP command.
@@ -716,6 +723,7 @@ mod tests {
             "request_accept",
             "ask",
             "room_call_join",
+            "peer_blocked",
             "access_grant",
             "config_show",
             "config_path",
@@ -738,6 +746,11 @@ mod tests {
             "gateway_start",
             "gateway_stop",
             "contact_invite",
+            "room_add",
+            "room_remove",
+            "peer_block",
+            "peer_unblock",
+            "request_unblock",
         ] {
             assert!(!names.contains(&name.to_owned()), "{name} should not be a tool");
         }

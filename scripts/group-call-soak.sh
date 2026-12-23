@@ -64,7 +64,7 @@ for who in $WHO; do
   echo "$status" | jq -r '.result.ticket | implode' >"$work/$who.addr"
 done
 
-# Everyone knows everyone, both directions granted, one room.
+# Everyone knows everyone, both directions granted.
 for self in $WHO; do
   room_members=""
   for other in $WHO; do
@@ -80,9 +80,11 @@ for self in $WHO; do
     done
     room_members="$room_members --member $peer"
   done
-  # shellcheck disable=SC2086
-  "$NUF" --socket "$(sock "$self")" room create --id "$ROOM" --name soak $room_members --json >/dev/null
 done
+# The last makes the group; the others' daemons take it from theirs.
+# shellcheck disable=SC2086
+"$NUF" --socket "$(sock "$self")" room create --id "$ROOM" --name soak $room_members --json >/dev/null
+for who in $WHO; do idfon_wait_group "$NUF" "$(sock "$who")" "$ROOM"; done
 
 # One deadline for all: members started a second apart end together, after
 # the last sample.

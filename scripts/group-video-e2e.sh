@@ -83,12 +83,10 @@ for entry in "a $B_PID $B_EID $B_ADDR $B_SET" "a $C_PID $C_EID $C_ADDR $C_SET" \
 done
 
 
-for entry in "a $B_PID $C_PID" "b $A_PID $C_PID" "c $A_PID $B_PID"; do
-  # shellcheck disable=SC2086
-  set -- $entry
-  "$NUF" --socket "$(sock "$1")" room create --id "$ROOM" --name call \
-    --member "$2" --member "$3" --json >/dev/null
-done
+# a makes the group; b's and c's daemons take it from a's.
+"$NUF" --socket "$(sock a)" room create --id "$ROOM" --name call \
+  --member "$B_PID" --member "$C_PID" --json >/dev/null
+for who in b c; do idfon_wait_group "$NUF" "$(sock "$who")" "$ROOM"; done
 
 
 member() { # WHO HZ ARGS...

@@ -13,7 +13,8 @@ set -eu
 # answer --from (name, unknown, ambiguous; no call connects), request (list/accept/decline --block/unblock: a one-way
 # add held as a contact request), send --text (+ --idempotency-key), send --file,
 # recv (+ --out/--from), put (+ --resource-id/--json), get, events (+ --type),
-# wait, operation (get/wait/cancel), room send, --json envelopes, and documented
+# wait, operation (get/wait/cancel), room (send, add,
+# remove), peer (block, unblock, blocked), --json envelopes, and documented
 # failure paths (missing peers, bogus tickets/operations, recv timeout, an
 # offline contact). Also: skill, inbox --new, ask (allow / deny / no answer),
 # error hints, a reader of stdout that goes away, and the autostarted daemon:
@@ -555,6 +556,31 @@ for _ in 1 2; do Q "$C" room create twin --json >/dev/null; done
 Q "$C" room leave twin 2>&1 | grep -q '2 rooms are named "twin"; use the id: r_'
 [ "$(Q "$C" room list --json | jq '[.result.rooms[] | select(.name == "twin")] | length')" = 2 ]
 echo "PASS: a name two rooms have is refused, not guessed"
+
+# --- a group's members, and block ---------------------------------------------
+GROUP=$(Q "$C" room create trip --member bob --json | jq -r .result.room.id)
+idfon_wait_group "$NUF" "$B" "$GROUP"
+in_group() { Q "$1" room list --json | jq -e --arg id "$GROUP" '.result.rooms[] | select(.id == $id)' >/dev/null; }
+[ "$(Q "$C" room add trip dan)" = "added dan to trip" ]
+[ "$(Q "$C" room add trip dan)" = "already in trip: dan" ]
+[ "$(Q "$C" room remove trip bob)" = "bob is out of trip" ]
+for _ in $(seq 1 150); do in_group "$B" || break; sleep 0.1; done
+if in_group "$B"; then echo "FAIL: bob is still in the group he was taken out of" >&2; exit 1; fi
+Q "$C" room add trip bob >/dev/null
+idfon_wait_group "$NUF" "$B" "$GROUP"
+fails "room add to an open topic" Q "$C" room add room_cli_test bob
+fails "room add of nobody" Q "$C" room add trip nobody
+echo "PASS: room add and remove, seen by the one they are about"
+STRANGER=$(openssl rand -hex 32)
+[ "$(Q "$C" peer blocked)" = "nobody is blocked" ]
+Q "$C" peer block "$STRANGER" --name pest | grep -q '^blocked '
+Q "$C" peer block dan | grep -q '^blocked dan'
+[ "$(Q "$C" peer blocked --json | jq -r '[.result.blocked[].name] | sort | join(",")')" = "dan,pest" ]
+[ "$(Q "$C" peer unblock pest)" = "pest unblocked" ]
+[ "$(Q "$C" peer unblock dan)" = "dan unblocked" ]
+[ "$(Q "$C" peer unblock dan)" = "dan was not blocked" ]
+fails "peer block of an unknown name" Q "$C" peer block nobody
+echo "PASS: peer block takes a contact or a stranger's id"
 
 # C moves to a new phone: the same identity, a new endpoint key (Transfer to
 # New iPhone leaves the old one behind). C's daemon tells B at start, and

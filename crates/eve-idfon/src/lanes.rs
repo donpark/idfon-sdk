@@ -38,7 +38,7 @@ impl Lanes {
 }
 
 /// How long to wait before each new try of a message its receiver can't take
-/// yet: a member's app that has not had the group's invite, which is on its
+/// yet: a member's device that has not had the group's state, which is on its
 /// way from another member, refuses the group's messages until then.
 const NOT_YET_PAUSES: [Duration; 4] = [
     Duration::from_secs(2),
@@ -47,22 +47,29 @@ const NOT_YET_PAUSES: [Duration; 4] = [
     Duration::from_secs(20),
 ];
 
-/// Sends `message`, again if its receiver says to try later.
+/// Sends `message`, again if its receiver says to try later. In a group it
+/// carries the digest of the holder's copy, for the receiver to heal either
+/// (rooms.rs).
 pub async fn send(
     transport: &dyn MessageTransport,
     target: &EndpointAddr,
     message: &MessageEnvelope,
 ) -> Result<MessageAck, TransportError> {
-    for pause in NOT_YET_PAUSES {
-        match transport.send(target, message).await {
+    let mut message = message.clone();
+    let mut pauses = NOT_YET_PAUSES.into_iter();
+    loop {
+        message.group_digest = crate::rooms::registry().digest(message.conversation.as_deref());
+        match transport.send(target, &message).await {
             Err(TransportError::Rejected(error)) if error.retryable => {
+                let Some(pause) = pauses.next() else {
+                    return Err(TransportError::Rejected(error));
+                };
                 tracing::info!(target: "idfon.holder", message_id = %message.message_id, error = %error.message, "refused for now; will try again");
                 tokio::time::sleep(pause).await;
             }
             result => return result,
         }
     }
-    transport.send(target, message).await
 }
 
 #[cfg(test)]
@@ -110,9 +117,10 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_group_member_without_the_invite_yet_still_gets_the_reply() {
+    async fn a_group_member_without_the_group_yet_still_gets_the_reply() {
         let transport = FakeTransport::default();
         let key = IdentityKey::generate();
+        let room = "r_0000000000000000000000000000001a";
         let target = EndpointAddr::new(iroh::SecretKey::from_bytes(&[7; 32]).public());
         let message = sign_message(
             &key,
@@ -120,20 +128,22 @@ mod tests {
             "m1",
             MessageContent::Text { text: "hi".into() },
             "k1",
-            Some("room".into()),
+            Some(room.into()),
         )
         .unwrap();
-        transport.set_not_yet("room", true);
-        let invited = async {
+        transport.set_not_yet(room, true);
+        let added = async {
             tokio::time::sleep(Duration::from_secs(6)).await;
-            transport.set_not_yet("room", false);
+            transport.set_not_yet(room, false);
         };
-        let (sent, ()) = tokio::join!(send(&transport, &target, &message), invited);
+        let (sent, ()) = tokio::join!(send(&transport, &target, &message), added);
         sent.unwrap();
-        assert_eq!(transport.messages().len(), 1);
+        let sent = transport.messages();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].group_digest.is_some(), "with the digest of the holder's copy");
 
-        // An invite that never comes ends it.
-        transport.set_not_yet("room", true);
+        // A state that never comes ends it.
+        transport.set_not_yet(room, true);
         assert!(send(&transport, &target, &message).await.is_err());
     }
 }

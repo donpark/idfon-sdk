@@ -124,16 +124,32 @@ pids="$pids $!"
 pids="$pids $!"
 sleep 0.5
 
-ROOM="r_eve_room_e2e"
-A_PID=$("$NUF" --socket "$(sock a)" status --json | jq -r .result.identity.public_key)
-B_PID=$("$NUF" --socket "$(sock b)" status --json | jq -r .result.identity.public_key)
-# The members share the agent's session only once its roster lists them: the
-# invite a member's app sends (idfon-core docs/chat-envelopes.md).
-roster=$(jq -nc --arg room "$ROOM" --arg a "$A_PID" --arg b "$B_PID" --arg agent "$HOLDER_PID" \
-  '{id: $room, name: "Room", kind: "group", members: [$a, $b, $agent | {id: ., name: "x"}]}' | base64 | tr -d '\n')
-"$NUF" --socket "$(sock a)" send "$HOLDER_PID" --text "$(printf 'IDFON-GROUP/1\npayload=%s' "$roster")" \
-  --conversation "$ROOM" --idempotency-key eve-room-invite \
-  --capability-ticket "$A_TICKET" --retries 2 >/dev/null
+# A and B are contacts; A makes the group with B and the agent in it, and the
+# daemons and the holder take it from A's (idfon-core docs/protocol.md
+# "Groups"). The members share the agent's session only once they are in it.
+for entry in "a b" "b a"; do
+  # shellcheck disable=SC2086
+  set -- $entry
+  card=$("$NUF" --socket "$(sock "$2")" status --json)
+  other=$(printf '%s' "$card" | jq -r .result.identity.public_key)
+  "$NUF" --socket "$(sock "$1")" peer add "$other" --name "$2" \
+    --endpoint-id "$(printf '%s' "$card" | jq -r .result.identity.endpoint_id)" \
+    --endpoint-addr "$(printf '%s' "$card" | jq -r '.result.ticket | implode')" \
+    --device-set "$(printf '%s' "$card" | jq -r .result.identity.device_set)" --json >/dev/null
+  for capability in message.send message.receive; do
+    "$NUF" --socket "$(sock "$1")" access allow --subject "$other" \
+      --capability "$capability" --json >/dev/null
+  done
+done
+ROOM="r_$(printf '%032d' 21)"
+"$NUF" --socket "$(sock a)" room create --id "$ROOM" --name Room --member b --member eve-holder \
+  --capability-ticket "eve-holder=$A_TICKET" --json >/dev/null
+idfon_wait_group "$NUF" "$(sock b)" "$ROOM"
+for _ in $(seq 1 250); do
+  if grep -q "reply from eve: I added you" "$work/a.events" 2>/dev/null; then break; fi
+  sleep 0.1
+done
+grep -q "reply from eve: I added you" "$work/a.events"
 "$NUF" --socket "$(sock a)" send "$HOLDER_PID" --text hello-a \
   --conversation "$ROOM" --idempotency-key eve-room-a \
   --capability-ticket "$A_TICKET" --retries 2 >/dev/null
@@ -183,3 +199,19 @@ if grep -q "private-" "$work/b.events" || grep -q "hijack" "$work/a.events"; the
   exit 1
 fi
 echo "PASS: naming another peer's session in \`conversation\` joins nothing"
+
+# A takes B out: what B still writes in the group never reaches the agent.
+"$NUF" --socket "$(sock a)" room remove "$ROOM" b --json >/dev/null
+for _ in $(seq 1 150); do
+  if jq -e --arg b "$B_PID" '.state.people[$b].in == false' "$work/groups/$ROOM.json" >/dev/null; then break; fi
+  sleep 0.1
+done
+jq -e --arg b "$B_PID" '.state.people[$b].in == false' "$work/groups/$ROOM.json" >/dev/null
+"$NUF" --socket "$(sock b)" send "$HOLDER_PID" --text still-here --conversation "$ROOM" \
+  --idempotency-key eve-room-out --capability-ticket "$B_TICKET" >/dev/null 2>&1 || true
+say a after-b --conversation "$ROOM"
+if grep -q "still-here" "$work/a.events" "$work/b.events" || grep -q "after-b" "$work/b.events"; then
+  echo "FAIL: someone taken out of the group still reads or writes in it" >&2
+  exit 1
+fi
+echo "PASS: someone taken out of the group is out of the agent's too"
