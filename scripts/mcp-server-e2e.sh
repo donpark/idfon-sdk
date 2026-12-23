@@ -100,7 +100,7 @@ fi
 
 for _ in $(seq 1 100); do
   if Q "$B" events --json | jq -e '[.result.events[].data.text] | index("hi from mcp")' >/dev/null; then
-    echo "PASS: idfon mcp server (discover, tools from the CLI, put, file limits, grant-gated send, initialize)"
+    echo "PASS: idfon mcp server (discover, tools from the CLI, put, file limits, grant-gated send, cancelled calls, initialize)"
     exit 0
   fi
   sleep 0.1

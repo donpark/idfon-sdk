@@ -84,8 +84,8 @@ idfon put recording.wav > ticket.txt
 idfon get "$(cat ticket.txt)" -o copy.wav
 
 # Send text or a signaled file to a peer
-idfon send bob "hello"
-idfon send bob --file notes.pdf
+idfon send bob "hello"                  # queued; `idfon operation wait OP` for delivery
+idfon send bob "my notes" --file notes.pdf
 idfon recv -o notes.pdf
 
 # Publish or record live audio
@@ -101,8 +101,10 @@ idfon answer -o reply.wav
 stdout or a file. The CLI chunks transfers and the daemon stores them. The
 data does not go through the chat message path.
 
-`send PEER --file` stores a blob and sends its ticket as a peer message.
-`recv` waits for that message, then fetches the blob. Text and file delivery
+`send PEER --file` stores a blob and sends its ticket as a peer message, then
+the text if you gave one. `recv` takes the oldest such message of the last 2
+minutes that it hasn't saved yet, or waits for one, then fetches the blob.
+Text and file delivery
 require the relevant local capability grants. See
 [CLI data transfer](docs/cli-data.md) for pairing and transfer details.
 
@@ -124,7 +126,7 @@ Useful operational commands:
 ```sh
 idfon events --follow
 idfon wait --type message.received --timeout 60s
-idfon operation get <operation-id>
+idfon operation wait <operation-id>   # fails if the message wasn't delivered
 idfon access check --subject <peer-id> --capability message.receive
 idfon mcp listen --to <peer>
 idfon shutdown

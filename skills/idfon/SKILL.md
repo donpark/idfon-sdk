@@ -24,15 +24,17 @@ idfon contact invite                # prints a new invite to your card for one p
                                     #   (https://idfon.net/c/...): it works once, for 7 days,
                                     #   and whoever adds you from it becomes a contact
 
-idfon send bob "hello"              # message a peer
-idfon send bob "hello" --wait       # ...and print the reply as `bob: <text>` (--timeout 60s)
+idfon send bob "hello"              # message a peer: prints `queued for bob (OP)`
+idfon operation wait OP             # wait until it is delivered; fails if it isn't
+idfon send bob "hello" --wait       # send, and print the reply as `bob: <text>` (--timeout 60s)
 idfon inbox [--from bob] [-f]       # messages you received; -f keeps following
 idfon inbox --new                   # only messages since your last `inbox --new`
                                     #   (the first one shows everything kept)
 
 idfon send bob --file notes.txt     # send a file (waits for delivery)
-idfon recv -o copy.txt [--from bob] # save a file sent to you (takes one from the
-                                    #   last 2 minutes, else waits for the next)
+idfon send bob "the plan" --file plan.pdf   # ...then the message
+idfon recv -o copy.txt [--from bob] # save a file sent to you: the oldest from the last
+                                    #   2 minutes you haven't saved, else the next one
 
 idfon put notes.txt                 # store a file; prints a ticket anyone can download
 idfon get TICKET -o copy.txt        # download a ticket
@@ -40,9 +42,11 @@ idfon get TICKET -o copy.txt        # download a ticket
 idfon live publish song.wav --loop  # broadcast audio; prints its ticket and returns
                                     #   (the daemon keeps broadcasting)
 idfon live list | stop ID           # running broadcasts: id, kind, ticket
-idfon live watch TICKET -o rec.wav  # record someone's broadcast
+idfon live watch TICKET -o rec.wav  # record someone's broadcast (--duration 15s, 10m at most)
 idfon call bob --file song.wav      # 1:1 call; blocks until hangup
 idfon answer -o call.wav            # take the next incoming call (--from PEER: only theirs)
+                                    #   and record it: --timeout 2m for a call to come,
+                                    #   --duration 60s of it, 10m at most each
 
 idfon room create team --member bob # group with members
 idfon room send team "standup"
@@ -53,6 +57,8 @@ idfon card send bob "Lunch?" --action yes=Yes --action no=No --wait
 idfon card send bob "Book a table" --field name=Name --action book=Book --wait
                                     # fields: what bob types comes back as name=...
 idfon card send bob "Pick one" --sheet ...   # during a call, opens over bob's screen
+idfon card wait bob --card ID       # the answer to a card sent before, if bob already
+                                    #   answered or when he does
 idfon card wait bob --card compose  # bob picked one of your + actions (idfon.json)
 idfon ask "Delete build/?" --to don # Allow/Deny on don's phone, even locked (it rings
                                     #   a sleeping phone); exits 0 only if don taps
@@ -98,10 +104,17 @@ that helps (with `--json`: `error.message` and `error.next`). Common ones:
   them; `idfon access check PEER` shows it. Granting needs the user's OK.
 - Your first message to someone who hasn't added you goes as a contact
   request: it is delivered, but they reply only after they accept.
-- `sent, but no reply from bob within 1m`: the message went. Don't resend;
-  check later with `idfon inbox --from bob --new`.
-- `no file arrived within 1m`: once it is sent, run `recv` again (it takes a
-  file from the last 2 minutes).
+- `queued for bob` is not delivered yet: the daemon keeps trying for a short
+  while. `idfon operation wait OP` tells.
+- `delivered, but no reply from bob within 1m`: don't resend; check later with
+  `idfon inbox --from bob --new`.
+- `not delivered to bob: their device could not be reached`: bob is offline.
+  The message is gone; send it again later. `(still queued)` instead: it may
+  yet arrive, so run the `idfon operation wait` it names before you resend.
+- `no new file arrived within 1m`: once it is sent, run `recv` again (it takes
+  a file from the last 2 minutes, each once). To save one again, take its
+  ticket from `idfon inbox --json` and use `idfon get`.
+- `idfon has no capability "x"`: a typo; the error lists the names.
 - `no answer within 5m; keep waiting with idfon card wait ...`: run that
   command to keep waiting.
 - `no contact.request within 30s` (from `idfon wait`): nothing arrived; run it

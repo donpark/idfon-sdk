@@ -107,7 +107,8 @@ B_ADDR=$(ctx "$B" | jq -r '.result.ticket | implode')
 "$NUF" --socket "$A" access grant bob message.send
 "$NUF" --socket "$B" access grant alice message.receive
 head -c 300000 /dev/urandom > "$work/signaled.bin"
-"$NUF" --socket "$B" recv > "$work/signaled.received" &
+# recv notes what it handed out in the idfon home; not in the user's.
+IDFON_HOME="$work/home" "$NUF" --socket "$B" recv > "$work/signaled.received" &
 recv_pid=$!
 "$NUF" --socket "$A" send bob --file --retries 2 < "$work/signaled.bin" > "$work/signaled.ticket"
 wait "$recv_pid"

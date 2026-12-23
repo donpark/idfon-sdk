@@ -121,7 +121,9 @@ a whole agent unit — see **The radio-world agent** below.
   played directly. A station that drops is retried twice with a 1 s backoff
   first; if it still fails, the search hands over the same way. The committed
   menu is the fallback when the search cannot run or finds nothing, and the
-  call ends when a whole menu round has failed. Searches are at most one per
+  call ends when a whole menu round has failed, or when the listener's
+  connection is gone (a phone that lost its network sends no stop). Searches
+  are at most one per
   30 s, so a short clip cannot spin the directory. This needs
   `IDFON_RADIO_ROOT` (exported by `radio-world-serve.sh`); other stations keep
   cycling their menu. The app keeps showing the station that was picked; the

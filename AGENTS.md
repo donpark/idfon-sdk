@@ -116,6 +116,12 @@ model-chosen value as attacker-chosen.
   `another_contact_cannot_stop_or_speak_into_the_call`,
   `calls_from_different_contacts_run_side_by_side`,
   `the_caller_stops_the_call_but_not_with_a_stale_id`.
+- **A sender's id names its own contact first.** A contact's endpoints are what
+  its device set says, and a set can name someone else's id. The CLI matches a
+  message to a contact only through `ux::peer_matches` and `ux::sender_name`
+  (`crates/idfon-cli/src/ux.rs`): an id that is a contact's own is that
+  contact's alone, for names, `--from`, `--wait`, card answers and approvals.
+  Test: `a_senders_id_is_its_own_contacts_whatever_others_claim`.
 - **Agent call media follows idfon-core's call invariants.** Every iroh
   endpoint an agent binds comes from `idfon_core::relay::endpoint_builder()`
   (hybrid post-quantum key exchange plus idfon's relay config): in

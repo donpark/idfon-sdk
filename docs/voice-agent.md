@@ -195,6 +195,10 @@ answer, or forward to a wrapped agent (`voice_forward`).
 Node relay (`live-relay.mjs`); that process owns STT/TTS and the wrapped-agent
 hop, and posts audio back. See "Live calls in TypeScript".
 
+The holder knows a call from its start control on, so a hang-up while it is
+still connecting ends it. A call that can't be set up, or that ends on this
+side, sends the caller a stop.
+
 Either way the handler stays generic; **wrapping is agent/relay logic**, not
 handler logic. (A Rust-side "target override" that injects straight into
 another agent is *not* implemented — wrapping happens above the holder.)
@@ -392,7 +396,7 @@ batch REST stays the default.
 **The streaming split (`agents/voice/providers/deepgram-streaming.json`)** —
 Deepgram WebSocket STT (`nova-3`, `stream: true`) + Deepgram Aura TTS
 (`aura-2-thalia-en`); the server-cascade relay (`scripts/live-voice-serve.sh`)
-uses the same pair. ElevenLabs was dropped 2026-11-26. Four
+uses the same pair. ElevenLabs was dropped 2026-11-26. Five
 cascade behaviours are worth knowing:
 
 - **One reply, one synthesis.** TTS is synthesized for the **whole**
@@ -400,6 +404,10 @@ cascade behaviours are worth knowing:
   synthesis raced the completed reply and truncated multi-clause answers after
   the first sentence. The provider still streams, so first-audio latency stays
   low.
+- **A provider's failure isn't the call's.** An STT session that fails is opened
+  again, at once and then every second; a reply that can't be spoken is still
+  sent as transcript text. Five failures in a row end the call, with a stop to
+  the caller.
 - **Clauses in order.** A streaming provider's clauses go through one ordered
   worker; a task per clause interleaved their PCM and played the reply on top of
   itself.
@@ -540,7 +548,9 @@ which:
 - plays whatever the relay posts back to `POST /live/audio` (the
   `audio.append` IPC path) on the call's return leg. A post naming a
   `call_id` that is no longer the caller's current call is dropped, so
-  speech still in flight from a hung-up call never plays into the next.
+  speech still in flight from a hung-up call never plays into the next. Up to
+  5 minutes wait their turn, and what was posted can't be taken back: post in
+  step with playback if a barge-in must cut the reply off.
 
 `integrations/eve-idfon-voice/live-relay.mjs` is that relay: a plain Node
 process that reads the SSE stream, end-points utterances, runs STT, forwards

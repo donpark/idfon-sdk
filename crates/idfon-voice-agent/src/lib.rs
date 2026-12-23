@@ -19,7 +19,7 @@ use std::{
     },
 };
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use eve_idfon::{
     live::{LiveCallContext, LiveCallFuture, LiveCallHandler, AUDIO_PUBLISH},
     records, IpcFrame, ReplyTarget, Targets,
@@ -663,11 +663,43 @@ async fn handle_call(
         None => EndpointAddr::new(endpoint_id),
     };
 
+    let stop = Arc::new(AtomicBool::new(false));
+    let continued = Arc::new(AtomicBool::new(false));
+    let (text_tx, caller_text) = mpsc::unbounded_channel::<String>();
+    // Caller audio is only needed when the holder runs STT; otherwise the
+    // caller runs it on-device and sends text over a live control, so we keep
+    // an idle channel (with its sender alive) instead of subscribing.
+    let (idle_tx, idle) = mpsc::channel(1);
+    // Known before it is set up, which can take most of a minute: the caller
+    // may hang up meanwhile, and that stop must find the call.
+    let older = insert_call(
+        calls(),
+        &ctx.sender_peer_id,
+        CallHandle {
+            call_id: call_id.clone(),
+            stop: Arc::clone(&stop),
+            continued: Arc::clone(&continued),
+            text: text_tx,
+            _caller_keepalive: (!config.stt_server).then_some(idle_tx),
+        },
+    );
     // Resolved while this caller's previous call (if any) still plays. Other
     // callers' calls are untouched: the agent runs one call per caller.
     let answer = backend.prepare().await;
-    replace_call(calls(), &ctx.sender_peer_id, &call_id);
-    let session = CallSession::start(
+    if let Some(older) = older {
+        stop_for_newer(&older, &call_id);
+        tracing::info!(target: "idfon.voice", peer_id = %ctx.sender_peer_id, same_call = older.call_id == call_id, "call replaced by the caller's newer start");
+    }
+    let ending = CallEnding {
+        call_id: call_id.clone(),
+        stop: Arc::clone(&stop),
+        transport: Arc::clone(&ctx.transport),
+        key: ctx.key.clone(),
+        holder_endpoint_id: ctx.holder_endpoint_id.clone(),
+        caller_addr: caller_addr.clone(),
+        caller_peer_id: ctx.sender_peer_id.clone(),
+    };
+    let started = CallSession::start(
         &call_id,
         &caller_addr,
         ticket.peer(),
@@ -678,33 +710,32 @@ async fn handle_call(
         profile,
         &config.broadcast,
         answer,
+        Arc::clone(&stop),
     )
-    .await
-    .context("start voice-agent call")?;
-    let stop = Arc::clone(&session.stop);
-    let call_stop = Arc::clone(&stop);
-    // Caller audio is only needed when the holder runs STT; otherwise the
-    // caller runs it on-device and sends text over a live control, so we keep
-    // an idle channel (with its sender alive) instead of subscribing.
-    let (caller, caller_keepalive) = if config.stt_server {
-        (subscribe_caller(ticket, profile, Arc::clone(&stop)).await?, None)
-    } else {
-        let (tx, rx) = mpsc::channel(1);
-        (rx, Some(tx))
+    .await;
+    let session = match started {
+        Ok(session) => session,
+        Err(error) => {
+            // Not awaited: this message's answer is what tells the caller.
+            tokio::spawn(ending.finish(None));
+            return Err(error.context("start voice-agent call"));
+        }
     };
-    let (text_tx, caller_text) = mpsc::unbounded_channel::<String>();
-    let continued = Arc::new(AtomicBool::new(false));
-    let live_calls = insert_call(
-        calls(),
-        &ctx.sender_peer_id,
-        CallHandle {
-            call_id: call_id.clone(),
-            stop: Arc::clone(&stop),
-            continued: Arc::clone(&continued),
-            text: text_tx,
-            _caller_keepalive: caller_keepalive,
-        },
-    );
+    let caller = if config.stt_server {
+        subscribe_caller(ticket, profile, Arc::clone(&stop)).await
+    } else {
+        Ok(idle)
+    };
+    // Their stop, or a newer start of theirs, came while it was set up.
+    let over = stop.load(Ordering::Relaxed);
+    let caller = match caller {
+        Ok(caller) if !over => caller,
+        ended => {
+            tracing::info!(target: "idfon.voice", peer_id = %ctx.sender_peer_id, over, "call ended before it started");
+            tokio::spawn(ending.finish(Some(session)));
+            return if over { Ok(true) } else { ended.map(|_| true) };
+        }
+    };
     let audio = session.audio.clone();
     let bridge = TurnBridge::new(
         call_id.clone(),
@@ -721,14 +752,6 @@ async fn handle_call(
     // call for the peer starts; a re-publish (same id) takes them over.
     let (delta_tx, deltas) = mpsc::unbounded_channel();
     eve_idfon::deltas::register(&ctx.sender_peer_id, &call_id, delta_tx.clone());
-    let call_peer = ctx.sender_peer_id.clone();
-    let own_ticket = session.own_ticket.clone();
-    let hang_up = (
-        Arc::clone(&ctx.transport),
-        ctx.key.clone(),
-        ctx.holder_endpoint_id.clone(),
-        caller_addr.clone(),
-    );
     let media = VoiceMedia {
         caller,
         caller_text,
@@ -751,29 +774,59 @@ async fn handle_call(
         target: "idfon.voice",
         backend = %backend.name(),
         peer_id = %ctx.sender_peer_id,
-        live_calls,
+        live_calls = calls().lock().expect("calls mutex poisoned").len(),
         "call started"
     );
     tokio::spawn(async move {
         if let Err(error) = backend.run(media).await {
             tracing::error!(target: "idfon.voice", backend = %backend.name(), error = %error, "backend failed");
         }
-        session.shutdown().await;
-        eve_idfon::deltas::unregister(&call_peer, &delta_tx);
-        if clear_if_current(calls(), &call_peer, &call_stop) {
-            // Ended here, not by the caller's stop or newer start: the caller
-            // is owed a stop, or it sits in a call with nobody.
-            let (transport, key, holder, caller_addr) = hang_up;
-            let mut stop = LiveControl::new(LiveAction::Stop);
-            stop.call_id = Some(call_id);
-            stop.ticket = Some(own_ticket);
-            if let Err(error) = send_control(&transport, &key, &holder, &caller_addr, &call_peer, &stop, 2).await {
-                tracing::warn!(target: "idfon.voice", error = %error, "hang-up not delivered");
-            }
-        }
+        eve_idfon::deltas::unregister(&ending.caller_peer_id, &delta_tx);
+        ending.finish(Some(session)).await;
         tracing::info!(target: "idfon.voice", "call ended");
     });
     Ok(true)
+}
+
+/// What ending a call takes, whether it ran or never got that far.
+struct CallEnding {
+    call_id: String,
+    stop: Arc<AtomicBool>,
+    transport: Arc<IrohTransport>,
+    key: IdentityKey,
+    holder_endpoint_id: String,
+    caller_addr: EndpointAddr,
+    caller_peer_id: String,
+}
+
+impl CallEnding {
+    /// Shuts the call's media down and takes it off the table. A call that
+    /// ended here, not by the caller's stop or newer start, owes the caller a
+    /// stop, or they sit in a call with nobody.
+    async fn finish(self, session: Option<CallSession>) {
+        let ticket = session.as_ref().map(|session| session.own_ticket.clone());
+        if let Some(session) = session {
+            session.shutdown().await;
+        }
+        if !clear_if_current(calls(), &self.caller_peer_id, &self.stop) {
+            return;
+        }
+        let mut stop = LiveControl::new(LiveAction::Stop);
+        stop.call_id = Some(self.call_id);
+        stop.ticket = ticket;
+        let sent = send_control(
+            &self.transport,
+            &self.key,
+            &self.holder_endpoint_id,
+            &self.caller_addr,
+            &self.caller_peer_id,
+            &stop,
+            2,
+        );
+        if let Err(error) = sent.await {
+            tracing::warn!(target: "idfon.voice", error = %error, "hang-up not delivered");
+        }
+    }
 }
 
 /// One running call. The agent runs one call per caller, side by side, keyed
@@ -818,15 +871,6 @@ fn stop_call(calls: &Calls, peer: &str, call_id: &str) -> bool {
     true
 }
 
-/// Stops `peer`'s running call, if any, for their newer start `call_id`: a
-/// re-publish of the same call (same id: the call goes on) or a new one.
-fn replace_call(calls: &Calls, peer: &str, call_id: &str) {
-    if let Some(call) = calls.lock().expect("calls mutex poisoned").remove(peer) {
-        stop_for_newer(&call, call_id);
-        tracing::info!(target: "idfon.voice", peer_id = %peer, same_call = call.call_id == call_id, "call replaced by the caller's newer start");
-    }
-}
-
 /// Stops `call`'s backend loop for a newer start named `call_id`, marking
 /// it continued when the newer start is the same call.
 fn stop_for_newer(call: &CallHandle, call_id: &str) {
@@ -836,15 +880,13 @@ fn stop_for_newer(call: &CallHandle, call_id: &str) {
     call.stop.store(true, Ordering::Relaxed);
 }
 
-/// Records `peer`'s call; returns how many calls are now live.
-fn insert_call(calls: &Calls, peer: &str, call: CallHandle) -> usize {
-    let mut calls = calls.lock().expect("calls mutex poisoned");
-    let call_id = call.call_id.clone();
-    if let Some(older) = calls.insert(peer.to_string(), call) {
-        // A start that raced this one's setup: the newest wins.
-        stop_for_newer(&older, &call_id);
-    }
-    calls.len()
+/// Records `peer`'s call; returns the one they had, for [`stop_for_newer`]: a
+/// peer has one call, and the newest start wins.
+fn insert_call(calls: &Calls, peer: &str, call: CallHandle) -> Option<CallHandle> {
+    calls
+        .lock()
+        .expect("calls mutex poisoned")
+        .insert(peer.to_string(), call)
 }
 
 /// The caller-text sink of `peer`'s own call.
@@ -868,8 +910,11 @@ fn clear_if_current(calls: &Calls, peer: &str, stop: &Arc<AtomicBool>) -> bool {
 pub use idfon_protocol::speech::{speak_text, speak_text_partial, strip_envelopes};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::{future::Future, time::Duration};
+
+    use idfon_protocol::{AckStatus, MessageAck};
 
     #[tokio::test]
     async fn the_engine_hears_each_calls_frames_and_its_end() {
@@ -1015,30 +1060,32 @@ mod tests {
         (call, stop, text_rx)
     }
 
+    /// A start as `handle_call` records it; returns how many calls are live.
+    fn start(calls: &Calls, peer: &str, call: CallHandle) -> usize {
+        let call_id = call.call_id.clone();
+        if let Some(older) = insert_call(calls, peer, call) {
+            stop_for_newer(&older, &call_id);
+        }
+        calls.lock().unwrap().len()
+    }
+
     #[test]
     fn a_re_publish_of_the_same_call_continues_it() {
         let calls = Calls::default();
         let (call, stop, _rx) = handle("a1");
         let continued = Arc::clone(&call.continued);
-        insert_call(&calls, "alice", call);
+        start(&calls, "alice", call);
         // A route change re-publishes the call: same id.
-        replace_call(&calls, "alice", "a1");
+        start(&calls, "alice", handle("a1").0);
         assert!(stop.load(Ordering::Relaxed), "the old backend loop stops");
         assert!(continued.load(Ordering::Relaxed), "but the call goes on");
         // A new call (another id) ends the old one.
         let (call, stop, _rx) = handle("a2");
         let continued = Arc::clone(&call.continued);
-        insert_call(&calls, "alice", call);
-        replace_call(&calls, "alice", "a3");
+        start(&calls, "alice", call);
+        start(&calls, "alice", handle("a3").0);
         assert!(stop.load(Ordering::Relaxed));
         assert!(!continued.load(Ordering::Relaxed));
-        // A raced start under the same id continues the older entry too.
-        let (older, _stop, _rx) = handle("a4");
-        let continued = Arc::clone(&older.continued);
-        insert_call(&calls, "alice", older);
-        let (newer, _stop, _rx) = handle("a4");
-        insert_call(&calls, "alice", newer);
-        assert!(continued.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1046,11 +1093,11 @@ mod tests {
         let calls = Calls::default();
         let (alice, alice_stop, _alice_rx) = handle("a1");
         let (bob, bob_stop, _bob_rx) = handle("b1");
-        assert_eq!(insert_call(&calls, "alice", alice), 1);
-        assert_eq!(insert_call(&calls, "bob", bob), 2, "Bob's call does not end Alice's");
+        assert_eq!(start(&calls, "alice", alice), 1);
+        assert_eq!(start(&calls, "bob", bob), 2, "Bob's call does not end Alice's");
         assert!(!alice_stop.load(Ordering::Relaxed));
         // Bob's newer start replaces only his own call.
-        replace_call(&calls, "bob", "b2");
+        start(&calls, "bob", handle("b2").0);
         assert!(bob_stop.load(Ordering::Relaxed));
         assert!(!alice_stop.load(Ordering::Relaxed));
         assert!(calls.lock().unwrap().contains_key("alice"));
@@ -1060,7 +1107,7 @@ mod tests {
     fn another_contact_cannot_stop_or_speak_into_the_call() {
         let calls = Calls::default();
         let (alice, stop, mut text_rx) = handle("a1");
-        insert_call(&calls, "alice", alice);
+        start(&calls, "alice", alice);
         // Bob's stop, even naming Alice's call id, leaves her call running.
         assert!(!stop_call(&calls, "bob", "a1"));
         assert!(!stop.load(Ordering::Relaxed));
@@ -1078,7 +1125,7 @@ mod tests {
     fn the_caller_stops_the_call_but_not_with_a_stale_id() {
         let calls = Calls::default();
         let (alice, stop, _rx) = handle("a2");
-        insert_call(&calls, "alice", alice);
+        start(&calls, "alice", alice);
         // A stop from Alice's earlier, finished call names its old id.
         assert!(!stop_call(&calls, "alice", "a1"));
         assert!(!stop.load(Ordering::Relaxed));
@@ -1091,7 +1138,7 @@ mod tests {
     fn an_ended_call_leaves_the_entry_unless_it_is_its_own() {
         let calls = Calls::default();
         let (alice, stop, _rx) = handle("a1");
-        insert_call(&calls, "alice", alice);
+        start(&calls, "alice", alice);
         assert!(!clear_if_current(&calls, "alice", &Arc::new(AtomicBool::new(false))));
         assert!(
             calls.lock().unwrap().contains_key("alice"),
@@ -1106,9 +1153,233 @@ mod tests {
         assert!(calls.lock().unwrap().is_empty());
         // After the caller's stop took the entry, the end owes nothing.
         let (again, stop, _rx) = handle("a3");
-        insert_call(&calls, "alice", again);
+        start(&calls, "alice", again);
         assert!(stop_call(&calls, "alice", "a3"));
         assert!(!clear_if_current(&calls, "alice", &stop));
+    }
+
+    /// A backend that only says it ran.
+    struct Quiet(Arc<AtomicBool>);
+
+    impl VoiceBackend for Quiet {
+        fn name(&self) -> &str {
+            "quiet"
+        }
+
+        fn run(&mut self, _media: VoiceMedia) -> BackendFuture<'_> {
+            self.0.store(true, Ordering::Relaxed);
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    struct QuietFactory(Arc<AtomicBool>);
+
+    impl VoiceBackendFactory for QuietFactory {
+        fn kind(&self) -> &str {
+            "quiet"
+        }
+
+        fn create(&self, _params: &Value) -> Result<Box<dyn VoiceBackend>> {
+            Ok(Box::new(Quiet(Arc::clone(&self.0))))
+        }
+    }
+
+    /// An agent and a caller on this machine, whose phone answers what it is
+    /// sent through `answer` (`None`: a message that is no control).
+    pub(crate) struct OneCall {
+        agent: Arc<IrohTransport>,
+        key: IdentityKey,
+        caller: IdentityKey,
+        phone: idfon_core::transport::Node,
+        /// The backend ran.
+        ran: Arc<AtomicBool>,
+    }
+
+    impl OneCall {
+        pub(crate) async fn new<F, Fut>(answer: F) -> Self
+        where
+            F: Fn(Option<LiveControl>) -> Fut + Clone + Send + Sync + 'static,
+            Fut: Future<Output = AckStatus> + Send + 'static,
+        {
+            static SETUP: std::sync::Once = std::sync::Once::new();
+            SETUP.call_once(|| {
+                let records = std::env::temp_dir().join("idfon-voice-agent-tests");
+                std::env::set_var("IDFON_VOICE_RECORDS_DIR", records);
+                idfon_core::relay::set_parameter_override(idfon_core::relay::RelayConfig::disabled());
+            });
+            let (key, caller) = (IdentityKey::generate(), IdentityKey::generate());
+            let agent = IrohTransport::builder().identity(&key).bind().await.expect("agent");
+            let phone = IrohTransport::builder()
+                .identity(&caller)
+                .spawn_with(move |message, _| {
+                    let MessageContent::Text { text } = &message.content;
+                    let answer = answer(LiveControl::decode(text));
+                    async move {
+                        Ok(MessageAck {
+                            message_id: message.message_id,
+                            status: answer.await,
+                        })
+                    }
+                })
+                .await
+                .expect("phone");
+            Self {
+                agent: Arc::new(agent),
+                key,
+                caller,
+                phone,
+                ran: Arc::default(),
+            }
+        }
+
+        /// What a backend gets for this call.
+        pub(crate) fn media(&self, caller: mpsc::Receiver<Vec<i16>>) -> VoiceMedia {
+            let endpoint = self.phone.transport().endpoint();
+            let (out_tx, _) = mpsc::channel(4);
+            let (peer_id, targets) = (self.caller.peer_id(), Targets::default());
+            VoiceMedia {
+                caller,
+                caller_text: mpsc::unbounded_channel().1,
+                deltas: mpsc::unbounded_channel().1,
+                audio: AudioQueue::new(),
+                stop: Arc::default(),
+                profile: parse_audio_profile(None, None).unwrap(),
+                bridge: TurnBridge::new(
+                    "c1".into(),
+                    peer_id.clone(),
+                    endpoint.id().to_string(),
+                    "voice-agent".into(),
+                    None,
+                    Arc::clone(&targets),
+                    out_tx.clone(),
+                ),
+                platform: CallPlatform {
+                    transport: Arc::clone(&self.agent),
+                    key: self.key.clone(),
+                    holder_endpoint_id: self.agent.endpoint().id().to_string(),
+                    caller_addr: endpoint.addr(),
+                    caller_peer_id: peer_id,
+                    targets,
+                    out_tx,
+                },
+            }
+        }
+
+        async fn control(&self, action: LiveAction, call_id: &str) -> Result<bool> {
+            let endpoint = self.phone.transport().endpoint();
+            let mut control = LiveControl::new(action);
+            control.call_id = Some(call_id.into());
+            control.ticket = Some(format!("ilv1:{}/call", "a".repeat(52)));
+            control.return_addr = Some(serde_json::to_string(&endpoint.addr()).unwrap());
+            let (out_tx, _out) = mpsc::channel(4);
+            let ctx = LiveCallContext {
+                text: control.encode(),
+                sender_peer_id: self.caller.peer_id(),
+                sender_endpoint_id: endpoint.id().to_string(),
+                conversation: None,
+                holder_endpoint_id: self.agent.endpoint().id().to_string(),
+                transport: Arc::clone(&self.agent),
+                key: self.key.clone(),
+                targets: Targets::default(),
+                out_tx,
+                // The caller's phone runs STT: no media of theirs to wait for.
+                params: serde_json::json!({
+                    "backend": "quiet",
+                    "voice_route": { "mode": "server-cascade", "stt": "client", "tts": "server" },
+                }),
+            };
+            let factory: Arc<dyn VoiceBackendFactory> = Arc::new(QuietFactory(Arc::clone(&self.ran)));
+            handle_call(ctx, Some(control), HashMap::from([("quiet".to_owned(), factory)])).await
+        }
+
+        fn on_the_table(&self) -> bool {
+            calls().lock().unwrap().contains_key(&self.caller.peer_id())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hang_up_while_the_call_is_set_up_ends_it() {
+        // The phone holds back its answer to the return start: that is the setup.
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate = Arc::clone(&release);
+        let call = OneCall::new(move |control| {
+            seen_tx.send(control.expect("a control").action).unwrap();
+            let gate = Arc::clone(&gate);
+            async move {
+                let _ = gate.acquire().await;
+                AckStatus::Accepted
+            }
+        })
+        .await;
+        let started = async {
+            let started = call.control(LiveAction::Start, "c1").await;
+            assert!(started.expect("start"), "taken, not a text turn");
+        };
+        let hung_up = async {
+            assert_eq!(seen.recv().await, Some(LiveAction::Start));
+            assert!(call.on_the_table());
+            assert!(call.control(LiveAction::Stop, "c1").await.expect("stop"));
+            assert!(!call.on_the_table());
+            release.add_permits(8);
+        };
+        tokio::join!(started, hung_up);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!call.ran.load(Ordering::Relaxed), "the backend never runs");
+        assert!(seen.try_recv().is_err(), "their own hang-up is not sent back to them");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_the_agent_ends_is_ended_for_the_caller() {
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let call = OneCall::new(move |control| {
+            seen_tx.send(control.expect("a control")).unwrap();
+            std::future::ready(AckStatus::Accepted)
+        })
+        .await;
+        assert!(call.control(LiveAction::Start, "c1").await.expect("start"));
+        // The return start, then, as the backend returns at once, the stop.
+        for action in [LiveAction::Start, LiveAction::Stop] {
+            let control = tokio::time::timeout(Duration::from_secs(10), seen.recv()).await;
+            let control = control.expect("in time").expect("a control");
+            assert_eq!((control.action, control.call_id.as_deref()), (action, Some("c1")));
+        }
+        assert!(call.ran.load(Ordering::Relaxed));
+        assert!(!call.on_the_table());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_that_cannot_be_set_up_is_ended_for_the_caller() {
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let call = OneCall::new(move |control| {
+            let control = control.expect("a control");
+            let status = match control.action {
+                LiveAction::Start => AckStatus::Rejected(idfon_protocol::ApiError {
+                    code: idfon_protocol::ErrorCode::InvalidRequest,
+                    message: "no".into(),
+                    retryable: false,
+                    retry_after_ms: None,
+                    next: Vec::new(),
+                }),
+                _ => AckStatus::Accepted,
+            };
+            seen_tx.send(control).unwrap();
+            std::future::ready(status)
+        })
+        .await;
+        call.control(LiveAction::Start, "c1")
+            .await
+            .expect_err("the return start is refused");
+        let stop = loop {
+            let control = tokio::time::timeout(Duration::from_secs(10), seen.recv()).await;
+            let control = control.expect("a stop in time").expect("a control");
+            if control.action == LiveAction::Stop {
+                break control;
+            }
+        };
+        assert_eq!(stop.call_id.as_deref(), Some("c1"));
+        assert!(!call.on_the_table());
+        assert!(!call.ran.load(Ordering::Relaxed));
     }
 
     #[test]

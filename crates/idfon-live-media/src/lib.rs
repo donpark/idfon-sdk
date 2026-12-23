@@ -39,7 +39,10 @@ pub const CHUNK_SAMPLES: usize = 480;
 pub const CHUNK_MS: u64 = 20;
 /// 500 ms at 24 kHz — the caller-input queue bound.
 pub const MAX_INPUT_BUFFER: usize = 12_000;
-const MAX_QUEUE_SAMPLES: usize = 240_000; // ~10 s; drop oldest past this
+/// 5 minutes at 24 kHz; drop oldest past this. A provider synthesizes a reply
+/// several times faster than it plays, so a bound near a reply's length cut
+/// the start off long ones. A barge-in empties the queue ([`AudioQueue::clear`]).
+const MAX_QUEUE_SAMPLES: usize = 5 * 60 * 24_000;
 
 /// Caller audio codec/rate advertised on the invite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,7 +305,8 @@ fn publish_call(
 impl CallSession {
     /// Publish the return leg of call `call_id`, sign the return-leg invite,
     /// and send it to the caller. The `Live` handle is kept alive for the whole call (dropping it
-    /// early kills subscriber sessions). `answer` is the backend's part of the
+    /// early kills subscriber sessions). `stop` ends the leg; the caller of this
+    /// function keeps it too. `answer` is the backend's part of the
     /// return start ([`return_start`]). Only `caller_media` (the endpoint behind the
     /// caller's own ticket, which subscribes from that same session) may
     /// subscribe to the return leg.
@@ -318,6 +322,7 @@ impl CallSession {
         profile: AudioProfile,
         broadcast_name: &str,
         answer: LiveControl,
+        stop: Arc<AtomicBool>,
     ) -> Result<Self> {
         let endpoint = bind_call_endpoint().await?;
         let layout = LiveLayout::default();
@@ -325,7 +330,6 @@ impl CallSession {
         let router = node.mount(Router::builder(endpoint)).spawn();
         let (broadcast_name, broadcast) = publish_call(&node, &layout, broadcast_name, BTreeSet::from([caller_media]))?;
         let audio = AudioQueue::new();
-        let stop = Arc::new(AtomicBool::new(false));
         let publisher = tokio::spawn(publish_audio(broadcast, audio.clone(), Arc::clone(&stop), profile));
         let own_ticket = layout
             .ticket(node.id(), &broadcast_name)
@@ -773,6 +777,26 @@ mod tests {
         // An invalid ticket or address reads as absent, never as a failure.
         assert!(control_ticket(&opus).is_none());
         assert!(control_return_addr(&opus).is_none());
+    }
+
+    #[test]
+    fn a_reply_synthesized_ahead_plays_from_its_start() {
+        // A minute of speech, all of it there before the first frame plays.
+        let queue = AudioQueue::new();
+        let mut frame = [0i16; CHUNK_SAMPLES];
+        for second in 1..=60 {
+            queue.push_samples(&[second; 24_000]);
+        }
+        assert_eq!(queue.fill(&mut frame), 0);
+        assert_eq!(frame, [1; CHUNK_SAMPLES]);
+        assert_eq!(queue.queued_samples(), 60 * 24_000 - CHUNK_SAMPLES);
+        // Bounded all the same: the oldest goes first.
+        for _ in 0..5 {
+            queue.push_samples(&vec![2; 60 * 24_000]);
+        }
+        assert_eq!(queue.queued_samples(), MAX_QUEUE_SAMPLES);
+        queue.clear();
+        assert!(queue.is_empty());
     }
 
     #[test]

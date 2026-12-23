@@ -30,6 +30,15 @@ use std::{
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
+/// `print!`/`println!` for this crate: std's panic when the reader of stdout
+/// is gone (`idfon inbox | head -1`), these end the program quietly.
+macro_rules! print {
+    ($($arg:tt)*) => { $crate::print_out(format_args!($($arg)*)) };
+}
+macro_rules! println {
+    ($($arg:tt)*) => { $crate::print_out(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
 mod card;
 mod mcp_files;
 mod mcp_server;
@@ -316,7 +325,8 @@ enum TagCmd {
 enum CardCmd {
     /// Send a card: `idfon card send bob "Lunch?" --action yes=Yes --action no=No --wait`
     Send(CardSendArgs),
-    /// Wait for the next answer to a card you sent (`--card compose` for + actions)
+    /// Wait for an answer to a card you sent (`--card compose` for + actions).
+    /// With --card, an answer that came before and wasn't printed yet counts
     Wait {
         /// Only answers from this peer
         #[arg(value_name = "PEER")]
@@ -561,20 +571,21 @@ struct SendArgs {
     /// Who to send to: a peer name, alias or id
     #[arg(value_name = "PEER")]
     peer: Option<String>,
-    /// The message text (or use --text)
+    /// The message text (or use --text); with --file, sent right after the file
     #[arg(value_name = "MESSAGE", conflicts_with = "text")]
     message: Option<String>,
     /// The message text
     #[arg(long)]
     text: Option<String>,
-    /// Send FILE (or stdin when FILE is omitted) instead of text; waits for delivery
+    /// Send FILE (or stdin when FILE is omitted); waits for delivery
     #[arg(long, value_name = "FILE", num_args = 0..=1, default_missing_value = "-")]
     file: Option<String>,
-    /// After sending text, wait for the peer's reply and print it
-    #[arg(long)]
+    /// After sending text, wait for the peer's reply and print it (not with
+    /// --file, which waits for delivery)
+    #[arg(long, conflicts_with = "file")]
     wait: bool,
     /// How long --wait waits (default 60s)
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "60s")]
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "60s", conflicts_with = "file")]
     timeout: Duration,
     /// Legacy: use `idfon live publish` / `idfon call`
     #[arg(long, hide = true)]
@@ -596,7 +607,9 @@ struct SendArgs {
     /// Thread into a room (prefer `idfon room send`)
     #[arg(long, hide = true)]
     conversation: Option<String>,
-    #[arg(long = "idempotency-key")]
+    /// Send once per KEY: running it again with the same KEY sends nothing new
+    /// (default: every run sends)
+    #[arg(long = "idempotency-key", value_name = "KEY")]
     idempotency_key: Option<String>,
     /// Holder-issued capability ticket token (see `idfon access ticket`).
     #[arg(long = "capability-ticket")]
@@ -627,7 +640,8 @@ struct RecvArgs {
     /// Save to FILE (default: stdout)
     #[arg(long, short = 'o')]
     out: Option<String>,
-    /// Take a file that already arrived within this window (default 2m)
+    /// Take a file that already arrived within this window: the oldest one you
+    /// haven't saved yet (default 2m)
     #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration, default_value = "2m")]
     since: Duration,
     /// Give up waiting after this long
@@ -636,9 +650,9 @@ struct RecvArgs {
     /// Legacy: use `idfon answer`
     #[arg(long, hide = true)]
     stream: bool,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, value_parser = ux::parse_recording_secs)]
     seconds: Option<u64>,
-    #[arg(long, hide = true)]
+    #[arg(long, hide = true, value_parser = ux::parse_recording_secs)]
     wait: Option<u64>,
     #[arg(long, hide = true)]
     video: bool,
@@ -713,9 +727,9 @@ enum LiveCmd {
         ticket: String,
         #[arg(long, short = 'o')]
         out: Option<String>,
-        /// Stop after this long (default 15s)
-        #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
-        duration: Option<Duration>,
+        /// Stop after this long, 10m at most
+        #[arg(long, value_name = "DURATION", value_parser = ux::parse_recording, default_value = "15s")]
+        duration: Duration,
         #[arg(long)]
         video: bool,
         /// Video rendition: low, mid, high, highest
@@ -749,12 +763,12 @@ struct AnswerArgs {
     /// Record the call to FILE (default: stdout)
     #[arg(long, short = 'o')]
     out: Option<String>,
-    /// Give up if nobody calls within this long
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
-    timeout: Option<Duration>,
-    /// Stop recording after this long
-    #[arg(long, value_name = "DURATION", value_parser = ux::parse_duration)]
-    duration: Option<Duration>,
+    /// Give up if nobody calls within this long, 10m at most
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_recording, default_value = "2m")]
+    timeout: Duration,
+    /// Hang up and stop recording after this long, 10m at most
+    #[arg(long, value_name = "DURATION", value_parser = ux::parse_recording, default_value = "60s")]
+    duration: Duration,
     #[arg(long)]
     video: bool,
     #[arg(long)]
@@ -874,8 +888,8 @@ struct WaitArgs {
 enum OperationCmd {
     /// Fetch operation state
     Get { operation_id: String },
-    /// Wait until an operation is delivered, failed, expired or cancelled; exits
-    /// non-zero if it is still pending after --timeout
+    /// Wait until an operation is delivered; exits non-zero if it failed, expired
+    /// or was cancelled, or is still pending after --timeout
     Wait {
         operation_id: String,
         /// Give up after this long
@@ -907,6 +921,9 @@ enum AccessCmd {
         peer: Option<String>,
         /// Capabilities (default: message.send message.receive)
         capabilities: Vec<String>,
+        /// Accept a capability name idfon doesn't know: another program's own
+        #[arg(long)]
+        custom: bool,
         #[arg(long, hide = true)]
         subject: Option<String>,
         #[arg(long = "capability", hide = true)]
@@ -1035,8 +1052,9 @@ struct GetArgs {
     /// Save to FILE (default: stdout)
     #[arg(long, short = 'o')]
     out: Option<String>,
-    /// Live tickets only: cap the capture window (seconds)
-    #[arg(long)]
+    /// Live tickets only: stop recording after this many seconds (default 15,
+    /// 600 at most)
+    #[arg(long, value_parser = ux::parse_recording_secs)]
     seconds: Option<u64>,
     /// Live tickets only: record encoded video (Annex B .h264) instead of audio
     #[arg(long)]
@@ -1047,6 +1065,22 @@ struct GetArgs {
     /// Live tickets only: forbid relayed connections
     #[arg(long = "no-relay")]
     no_relay: bool,
+}
+
+fn print_out(text: std::fmt::Arguments) {
+    if let Err(error) = io::Write::write_fmt(&mut io::stdout().lock(), text) {
+        eprintln!("idfon: {}", stdout_error(error));
+        std::process::exit(1);
+    }
+}
+
+/// A failed write to stdout. A reader that went away (`| head -1`) has what
+/// it wanted: that ends the program here, quietly and with success.
+fn stdout_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::BrokenPipe {
+        std::process::exit(0);
+    }
+    io::Error::new(error.kind(), format!("cannot write to stdout: {error}"))
 }
 
 fn main() {
@@ -1099,9 +1133,11 @@ fn usage_error(error: clap::Error) -> ! {
 }
 
 /// The daemon's failure envelope as an error: `main` reports it once (see
-/// [`report`]); its hint comes from [`hint_for`].
+/// [`report`]); its hint comes from [`hint_for`]. The value is what there is
+/// to show all the same, such as the operation of a send that failed: `--json`
+/// prints it as `result`, next to `error`.
 #[derive(Debug)]
-struct Failure(Response);
+struct Failure(Response, Option<Value>);
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1164,7 +1200,7 @@ fn print_result(result: Value) -> io::Result<()> {
 fn report(error: &io::Error) {
     let daemon = error.get_ref().and_then(|inner| inner.downcast_ref::<Failure>());
     let mut envelope = match daemon {
-        Some(Failure(response)) => response.clone(),
+        Some(Failure(response, _)) => response.clone(),
         None => {
             let code = match error.kind() {
                 io::ErrorKind::TimedOut => ErrorCode::Timeout,
@@ -1184,7 +1220,11 @@ fn report(error: &io::Error) {
                 error.next.push(hint.clone());
             }
         }
-        let _ = print_envelope(&envelope);
+        let mut envelope = serde_json::to_value(envelope).unwrap_or_default();
+        if let Some(Failure(_, Some(result))) = daemon {
+            envelope["result"] = result.clone();
+        }
+        println!("{envelope}");
     } else {
         eprintln!("idfon: {error}");
         if let Some(hint) = hint {
@@ -1244,7 +1284,9 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Contact(ContactCmd::Export { peer, direct, out }) => {
             cmd_contact_export(socket, identity, peer.as_deref(), direct, out.as_deref(), json)
         }
-        Command::Contact(ContactCmd::Import { file }) => cmd_contact_import(socket, identity, file.as_deref(), json),
+        Command::Contact(ContactCmd::Import { file }) => {
+            cmd_contact_import(socket, identity, file.as_deref(), None, json)
+        }
         Command::Contact(ContactCmd::Invite) => cmd_contact_invite(socket, identity, json),
         Command::Put(args) => cmd_put(
             socket,
@@ -1305,8 +1347,8 @@ fn run(cli: Cli) -> io::Result<()> {
                 let answer = AnswerArgs {
                     from: args.from,
                     out: args.out,
-                    timeout: args.wait.map(Duration::from_secs),
-                    duration: args.seconds.map(Duration::from_secs),
+                    timeout: Duration::from_secs(args.wait.unwrap_or(120)),
+                    duration: Duration::from_secs(args.seconds.unwrap_or(60)),
                     video: args.video,
                     quality: args.quality,
                     no_relay: args.no_relay,
@@ -1364,16 +1406,31 @@ fn run(cli: Cli) -> io::Result<()> {
                 .as_deref()
                 .map(|peer| ux::resolve_peer(socket, identity, peer))
                 .transpose()?;
+            let peers = ux::all_peers(socket, identity);
+            let from = target
+                .as_ref()
+                .map_or(Answerer::Anyone, |peer| Answerer::Peer(peer, &peers));
             let baseline = ux::latest_cursor(socket, identity);
-            print_answer(
-                socket,
-                identity,
-                target.as_ref(),
-                card.as_deref(),
-                baseline,
-                timeout,
-                json,
-            )
+            // An answer can come before this command runs. The compose card
+            // is different: it stands in the chat, and only its next tap is
+            // of interest.
+            let earlier = match card.as_deref() {
+                Some(id) if id != "compose" => {
+                    let events = ux::message_events(socket, identity, None)?;
+                    let taken = ux::Taken::load(socket, identity);
+                    events
+                        .into_iter()
+                        .find(|event| is_answer(event, &from, Some(id)) && !taken.has(event))
+                }
+                _ => None,
+            };
+            let event = match earlier {
+                Some(event) => Some(event),
+                None => ux::wait_message(socket, identity, baseline, timeout, |event| {
+                    is_answer(event, &from, card.as_deref())
+                })?,
+            };
+            print_answer(socket, identity, target.as_ref(), card.as_deref(), event, timeout, json)
         }
         Command::Tag(TagCmd::List) => {
             let response = call(socket, &rpc::TagList {}, identity, cli.stdin_json)?;
@@ -1536,7 +1593,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 || input.to_ascii_lowercase().ends_with(".vcf")
                 || std::fs::read_to_string(input).is_ok_and(|text| text.contains("BEGIN:VCARD"));
             if is_card {
-                return cmd_contact_import(socket, identity, Some(input), json);
+                return cmd_contact_import(socket, identity, Some(input), name, json);
             }
             let params = if is_add_link(input) {
                 let link = idfon_protocol::vcf::add_link_from_str(input).map_err(io::Error::other)?;
@@ -1719,46 +1776,26 @@ fn run(cli: Cli) -> io::Result<()> {
                 endpoint_ids,
                 device_class,
             } => {
-                let key = idempotency_key.unwrap_or_else(|| {
-                    format!(
-                        "idfon-room-{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .expect("clock before epoch")
-                            .as_nanos()
-                    )
-                });
-                {
-                    let room_ref = room.clone();
-                    let response = call(
-                        socket,
-                        &rpc::RoomSend {
-                            room: ux::resolve_room(socket, identity, &room)?,
-                            text: message.or(text).unwrap_or_default(),
-                            idempotency_key: key,
-                            capability_ticket,
-                            retries,
-                            delivery: Some(delivery_policy(&delivery, endpoint_ids, device_class)),
-                        },
-                        identity,
-                        cli.stdin_json,
-                    )?;
-                    if json || !response.ok {
-                        return finish(response, json);
-                    }
-                    let result = ux::ok_result(response)?;
-                    let failures = result["failures"].as_array().map_or(0, Vec::len);
-                    println!(
-                        "sent to {room_ref} ({} delivered{})",
-                        result["operation_ids"].as_array().map_or(0, Vec::len),
-                        if failures > 0 {
-                            format!(", {failures} failed")
-                        } else {
-                            String::new()
-                        }
-                    );
-                    Ok(())
+                let params = rpc::RoomSend {
+                    room: ux::resolve_room(socket, identity, &room)?,
+                    text: message.or(text).unwrap_or_default(),
+                    idempotency_key: idempotency_key.unwrap_or_else(|| unique("idfon-room")),
+                    capability_ticket,
+                    retries,
+                    delivery: Some(delivery_policy(&delivery, endpoint_ids, device_class)),
+                };
+                let response = call(socket, &params, identity, cli.stdin_json)?;
+                let result = match &response.body {
+                    ResponseBody::Success { result, .. } => result.clone(),
+                    ResponseBody::Failure { .. } => return finish(response, json),
+                };
+                let peers = ux::all_peers(socket, identity);
+                let line = room_sent(&room, &result, &peers)?;
+                if json {
+                    return finish(response, json);
                 }
+                println!("{line}");
+                Ok(())
             }
             RoomCmd::Leave { room } => finish(call(socket, &rpc::RoomLeave { room }, identity, cli.stdin_json)?, json),
             RoomCmd::Call { command } => {
@@ -1931,17 +1968,25 @@ fn run(cli: Cli) -> io::Result<()> {
         Command::Access(AccessCmd::Grant {
             peer,
             capabilities,
+            custom,
             subject,
             capability_flag,
         }) => {
             let reference = peer
                 .or(subject)
                 .ok_or_else(|| io::Error::other("usage: idfon access grant PEER [CAPABILITY...]"))?;
-            let key = ux::peer_key(socket, identity, &reference)?;
             let mut capabilities: Vec<String> = capabilities.into_iter().chain(capability_flag).collect();
             if capabilities.is_empty() {
                 capabilities = vec!["message.send".into(), "message.receive".into()];
             }
+            if !custom {
+                // Before the first grant: all of them, or none.
+                capabilities
+                    .iter()
+                    .try_for_each(|name| known_capability(name))
+                    .map_err(io::Error::other)?;
+            }
+            let key = ux::peer_key(socket, identity, &reference)?;
             let mut grants = Vec::new();
             for capability in &capabilities {
                 let response = call(
@@ -2188,7 +2233,7 @@ fn run(cli: Cli) -> io::Result<()> {
                 socket,
                 &ticket,
                 out.as_ref(),
-                duration.map(ux::ceil_secs),
+                Some(ux::ceil_secs(duration)),
                 video,
                 quality.as_deref(),
                 !no_relay,
@@ -2274,7 +2319,15 @@ fn cmd_contact_export(
 }
 
 /// Imports every idfon card in a vCard file as a peer (`peer.add` per card).
-fn cmd_contact_import(socket: &str, identity: Option<&str>, file: Option<&str>, json: bool) -> io::Result<()> {
+/// `name`: what to call the contact instead of what the card says
+/// (`peer add carol.vcf --name Carol`).
+fn cmd_contact_import(
+    socket: &str,
+    identity: Option<&str>,
+    file: Option<&str>,
+    name: Option<String>,
+    json: bool,
+) -> io::Result<()> {
     let text = match file {
         None | Some("-") => {
             String::from_utf8(read_stdin()?).map_err(|_| io::Error::other("stdin is not a vCard (not UTF-8)"))?
@@ -2284,8 +2337,15 @@ fn cmd_contact_import(socket: &str, identity: Option<&str>, file: Option<&str>, 
     // One envelope for the whole file under --json: `peer` is the first
     // contact added (as for a single `peer add`), `peers` all of them.
     let mut added = Vec::new();
-    for link in vcard_add_links(&text).map_err(io::Error::other)? {
-        let name = link.contact.label.clone();
+    let links = vcard_add_links(&text).map_err(io::Error::other)?;
+    if name.is_some() && links.len() > 1 {
+        return Err(io::Error::other(format!(
+            "that vCard holds {} contacts; add them without --name, then `idfon peer update PEER --name NAME`",
+            links.len()
+        )));
+    }
+    for link in links {
+        let name = name.clone().or_else(|| link.contact.label.clone());
         let params = rpc::PeerAdd {
             contact_ticket: Some(link.contact),
             name,
@@ -2598,14 +2658,20 @@ fn cmd_operation_wait(
         let payload = encode_json(&request).map_err(io::Error::other)?;
         let round = Instant::now();
         let response = read_json(&mut client, &payload)?;
-        let status = match &response.body {
-            ResponseBody::Success { result, .. } => {
-                result["operation"]["status"].as_str().unwrap_or_default().to_owned()
-            }
+        let operation = match &response.body {
+            ResponseBody::Success { result, .. } => result["operation"].clone(),
             ResponseBody::Failure { .. } => return finish(response, json),
         };
-        if matches!(status.as_str(), "delivered" | "failed" | "expired" | "cancelled") {
-            return finish(response, json);
+        let status = operation["status"].as_str().unwrap_or_default().to_owned();
+        match status.as_str() {
+            "delivered" => return finish(response, json),
+            "failed" | "expired" | "cancelled" => {
+                return Err(undelivered(
+                    &format!("operation {operation_id} was not delivered"),
+                    operation,
+                ))
+            }
+            _ => {}
         }
         if Instant::now() >= deadline {
             return Err(timed_out(format!(
@@ -2619,6 +2685,156 @@ fn cmd_operation_wait(
             std::thread::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())));
         }
     }
+}
+
+/// The operation behind a send, as it stands now.
+fn operation_of(socket: &str, identity: Option<&str>, operation_id: &str) -> io::Result<Value> {
+    let params = rpc::OperationGet {
+        operation_id: operation_id.to_owned(),
+        timeout_ms: None,
+    };
+    Ok(ux::ok_result(call_plain(socket, &params, identity)?)?["operation"].take())
+}
+
+/// The error for a send that ended without arriving: `what`, then why
+/// (idfon-core `Operation::failure`). `--json` keeps the operation.
+fn undelivered(what: &str, operation: Value) -> io::Error {
+    let (code, why) = match (operation["status"].as_str(), operation["failure"].as_str()) {
+        (Some("cancelled"), _) => (ErrorCode::Cancelled, "it was cancelled"),
+        (_, Some("refused")) => (
+            ErrorCode::Unauthorized,
+            "their device refused it (they may have blocked you); ask them to add you",
+        ),
+        (_, Some("peer_gone")) => (ErrorCode::InvalidRequest, "the contact was deleted"),
+        (_, Some("too_old")) => (ErrorCode::PeerOffline, "they didn't come online in time"),
+        _ => (
+            ErrorCode::PeerOffline,
+            "their device could not be reached; send it again once they are online",
+        ),
+    };
+    failure_with(code, format!("{what}: {why}"), json!({"operation": operation}))
+}
+
+/// Waits for the message `keep` accepts, an answer to the send
+/// `operation_id`. A send that ends undelivered ends the wait: no answer can
+/// come. `None` is a delivered one nobody answered in time.
+fn wait_reply(
+    socket: &str,
+    identity: Option<&str>,
+    peer: &str,
+    operation_id: &str,
+    baseline: Option<String>,
+    timeout: Duration,
+    keep: impl Fn(&Value) -> bool,
+) -> io::Result<Option<Value>> {
+    let deadline = Instant::now() + timeout;
+    let mut delivered = false;
+    loop {
+        // Look at the send every second until it has arrived.
+        let left = deadline.saturating_duration_since(Instant::now());
+        let round = if delivered {
+            left
+        } else {
+            left.min(Duration::from_secs(1))
+        };
+        if let Some(event) = ux::wait_message(socket, identity, baseline.clone(), round, &keep)? {
+            return Ok(Some(event));
+        }
+        if !delivered {
+            let operation = operation_of(socket, identity, operation_id)?;
+            match operation["status"].as_str().unwrap_or_default() {
+                "delivered" => delivered = true,
+                "failed" | "expired" | "cancelled" => {
+                    return Err(undelivered(&format!("not delivered to {peer}"), operation))
+                }
+                status if Instant::now() >= deadline => {
+                    return Err(timed_out(format!(
+                        "not delivered to {peer} within {} (still {status}); \
+                         `idfon operation wait {operation_id}` keeps waiting",
+                        ux::human_duration(timeout)
+                    )))
+                }
+                _ => {}
+            }
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+    }
+}
+
+/// What `room send` did, in a line: the daemon has queued the message, one
+/// operation per member (a large group's goes out as one). Queued for nobody
+/// is an error.
+fn room_sent(room: &str, result: &Value, peers: &[idfon_protocol::Peer]) -> io::Result<String> {
+    let list = |key: &str| result[key].as_array().cloned().unwrap_or_default();
+    let operations: Vec<String> = list("operation_ids")
+        .iter()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect();
+    let failures: Vec<String> = list("failures")
+        .iter()
+        .map(|failure| {
+            let name = ux::sender_name(peers, failure["peer"].as_str().unwrap_or("?"));
+            format!("{name} ({})", failure["message"].as_str().unwrap_or("failed"))
+        })
+        .collect();
+    if operations.is_empty() {
+        let code = serde_json::from_value(result["failures"][0]["code"].clone()).unwrap_or(ErrorCode::InvalidRequest);
+        let why = if failures.is_empty() {
+            "it has no other members".to_owned()
+        } else {
+            failures.join(", ")
+        };
+        return Err(failure_with(code, format!("not sent to {room}: {why}"), result.clone()));
+    }
+    let who = match operations.len() {
+        _ if result["transport"] == "gossip" => room.to_owned(),
+        1 => format!("1 member of {room}"),
+        count => format!("{count} members of {room}"),
+    };
+    let mut line = format!("queued for {who} ({})", operations.join(", "));
+    if !failures.is_empty() {
+        line.push_str(&format!("; not for {}", failures.join(", ")));
+    }
+    Ok(line)
+}
+
+/// The capabilities idfon checks. idfon-core exports the first group as
+/// constants, and only names the rest where it uses them. Its daemon keeps a
+/// grant for any name (docs/protocol.md), so a typo there would look granted.
+const CAPABILITIES: &[idfon_protocol::Capability] = {
+    use idfon_protocol::Capability;
+    &[
+        Capability::MessageSend,
+        Capability::MessageReceive,
+        Capability::VoiceMessageSend,
+        Capability::VoiceMessageReceive,
+        Capability::VoiceSpeak,
+        Capability::LiveAudioPublish,
+        Capability::LiveAudioSubscribe,
+        Capability::RecordingFetch,
+        Capability::RecordingRetain,
+        Capability::McpTransport,
+        Capability::RelayUse,
+        Capability(std::borrow::Cow::Borrowed("live.video.publish")),
+        Capability(std::borrow::Cow::Borrowed("resource.read")),
+        Capability(std::borrow::Cow::Borrowed("screen.read")),
+        Capability(std::borrow::Cow::Borrowed("screen.point")),
+        Capability(std::borrow::Cow::Borrowed("agent.receive")),
+    ]
+};
+
+fn known_capability(name: &str) -> Result<(), String> {
+    if CAPABILITIES.iter().any(|known| known.0 == name) {
+        return Ok(());
+    }
+    let known: Vec<&str> = CAPABILITIES.iter().map(|known| known.0.as_ref()).collect();
+    Err(format!(
+        "idfon has no capability {name:?}, so nothing was granted; it knows {} \
+         (--custom grants another program's own)",
+        known.join(", ")
+    ))
 }
 
 /// Prints a successful response (the envelope with `--json`, human text
@@ -2688,7 +2904,7 @@ fn cmd_fetch(
             (None, Ok(text)) => result["text"] = json!(text),
             (out, body) => {
                 let body = body.map_or_else(|error| error.into_bytes(), String::into_bytes);
-                let file = out.cloned().unwrap_or_else(|| out_path(None, "fetch", "bin"));
+                let file = out_path(out, "fetch", "bin")?;
                 std::fs::write(&file, &body).map_err(|error| cannot("write", &file, error))?;
                 result["out"] = json!(file);
             }
@@ -2697,7 +2913,7 @@ fn cmd_fetch(
     }
     match out {
         Some(file) => std::fs::write(file, &body).map_err(|error| cannot("write", file, error))?,
-        None => io::stdout().write_all(&body)?,
+        None => io::stdout().write_all(&body).map_err(stdout_error)?,
     }
     Ok(())
 }
@@ -2853,7 +3069,7 @@ fn hint_for(method: &str, code: &ErrorCode, message: &str) -> Option<String> {
         ErrorCode::PeerOffline => "the contact isn't reachable right now; `idfon peer status PEER` shows their \
              connection, or try again later"
             .into(),
-        ErrorCode::CursorTooOld => "that cursor is older than the kept history; run it again without --after".into(),
+        ErrorCode::CursorTooOld => "that cursor is not in the kept history; run it again without --after".into(),
         _ => return None,
     })
 }
@@ -2877,21 +3093,14 @@ fn delivery_policy(mode: &str, endpoint_ids: Vec<String>, device_class: Option<S
     }
 }
 
-/// `--out`, or a fresh temp file `idfon-<tag>-<nanos>.<ext>`.
-fn out_path(out: Option<&String>, tag: &str, ext: &str) -> String {
-    match out {
-        Some(path) => path.clone(),
-        None => std::env::temp_dir()
-            .join(format!(
-                "idfon-{tag}-{}.{ext}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("clock before epoch")
-                    .as_nanos()
-            ))
-            .display()
-            .to_string(),
-    }
+/// `--out` as an absolute path (the daemon, which writes some of these files,
+/// runs in another folder), or a fresh temp file `idfon-<tag>-<nanos>.<ext>`.
+fn out_path(out: Option<&String>, tag: &str, ext: &str) -> io::Result<String> {
+    let path = match out {
+        Some(path) => std::path::absolute(path).map_err(|error| cannot("write", path, error))?,
+        None => env::temp_dir().join(format!("{}.{ext}", unique(&format!("idfon-{tag}")))),
+    };
+    Ok(path.display().to_string())
 }
 
 fn cmd_doctor(socket: &str, identity: Option<&str>, json: bool, stdin_json: bool) -> io::Result<()> {
@@ -2971,6 +3180,10 @@ fn cmd_events(
     let mut response = read_json(&mut client, &payload)?;
     if follow {
         loop {
+            // Such as an --after the daemon doesn't know.
+            if !response.ok {
+                return finish(response, json);
+            }
             print_events(&response)?;
             response = client
                 .next_response()
@@ -3031,13 +3244,7 @@ fn print_human(response: &Response) {
 const CHUNK: usize = 200_000;
 
 fn generated_resource_id() -> String {
-    format!(
-        "data-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock before epoch")
-            .as_nanos()
-    )
+    unique("data")
 }
 
 /// On macOS with Idfon.app installed, the app hosts the default profile's
@@ -3193,6 +3400,10 @@ fn start_daemon(socket: &str) -> io::Result<Client> {
                         .unwrap_or_else(|_| Stdio::null());
                     let mut command = StdCommand::new(&daemon);
                     command.args(&location);
+                    // A group of its own: Ctrl-C on the command that started
+                    // the daemon must not take it down for everyone else.
+                    #[cfg(unix)]
+                    std::os::unix::process::CommandExt::process_group(&mut command, 0);
                     let mut relay = RELAY_ARGS.get().into_iter().flatten();
                     while let Some(arg) = relay.next() {
                         // The daemon outlives this command, and `ps` shows its
@@ -3370,7 +3581,38 @@ fn result_usize(response: &Response, key: &str) -> usize {
 
 /// A failed daemon response as the error `main` reports (message and hint).
 fn request_error(response: &Response) -> io::Error {
-    io::Error::other(Failure(response.clone()))
+    io::Error::other(Failure(response.clone(), None))
+}
+
+/// A failure the CLI found in an answer that succeeded, with that answer.
+fn failure_with(code: ErrorCode, message: String, result: Value) -> io::Error {
+    let mut envelope = failure_envelope(&command_name(), code, message);
+    if let ResponseBody::Failure { error, .. } = &mut envelope.body {
+        error.retryable = error.code == ErrorCode::PeerOffline;
+    }
+    io::Error::other(Failure(envelope, Some(result)))
+}
+
+/// `error` with `prefix` before its message, its code kept.
+fn prefixed(prefix: &str, error: io::Error) -> io::Error {
+    let kind = error.kind();
+    match error.downcast::<Failure>() {
+        Ok(Failure(mut response, result)) => {
+            if let ResponseBody::Failure { error, .. } = &mut response.body {
+                error.message = format!("{prefix}{}", error.message);
+            }
+            io::Error::other(Failure(response, result))
+        }
+        Err(error) => io::Error::new(kind, format!("{prefix}{error}")),
+    }
+}
+
+/// `<prefix>-<nanoseconds>`: a name nothing else uses.
+fn unique(prefix: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock before epoch");
+    format!("{prefix}-{}", now.as_nanos())
 }
 
 fn cmd_put(
@@ -3393,7 +3635,10 @@ fn cmd_put(
 /// `idfon get TICKET`: streams the blob to stdout (or --out FILE) in chunks.
 /// With `--json` and no --out it goes to a temp file the envelope names.
 fn cmd_get(socket: &str, ticket: &str, out: Option<&String>, json: bool, identity: Option<&str>) -> io::Result<()> {
-    let spill = (json && out.is_none()).then(|| out_path(None, "get", "bin"));
+    let spill = match out {
+        None if json => Some(out_path(None, "get", "bin")?),
+        _ => None,
+    };
     let out = out.or(spill.as_ref());
     let bytes = fetch_to(socket, ticket, out, identity)?;
     if json {
@@ -3403,17 +3648,14 @@ fn cmd_get(socket: &str, ticket: &str, out: Option<&String>, json: bool, identit
 }
 
 /// Streams the blob to stdout or a file in slices; returns bytes written.
+/// The file is made, or emptied, when the first slice is here: a ticket that
+/// doesn't download leaves what `out` held.
 fn fetch_to(socket: &str, ticket: &str, out: Option<&String>, identity: Option<&str>) -> io::Result<usize> {
     let resource_id = generated_resource_id();
-    let mut writer: Box<dyn std::io::Write> = match out {
-        Some(path) => Box::new(std::io::BufWriter::new(
-            std::fs::File::create(path).map_err(|error| cannot("write", path, error))?,
-        )),
-        None => Box::new(std::io::stdout().lock()),
-    };
+    let mut writer: Option<Box<dyn std::io::Write>> = None;
     let named = |error: io::Error| match out {
         Some(path) => cannot("write", path, error),
-        None => error,
+        None => stdout_error(error),
     };
     let mut offset = 0usize;
     loop {
@@ -3437,29 +3679,27 @@ fn fetch_to(socket: &str, ticket: &str, out: Option<&String>, identity: Option<&
             ),
             _ => return Err(io::Error::other("unexpected response")),
         };
+        let writer = match &mut writer {
+            Some(writer) => writer,
+            None => writer.insert(match out {
+                Some(path) => Box::new(io::BufWriter::new(std::fs::File::create(path).map_err(named)?)),
+                None => Box::new(io::stdout().lock()),
+            }),
+        };
         writer.write_all(&bytes).map_err(named)?;
         offset += bytes.len();
         if offset >= total_size {
-            break;
+            writer.flush().map_err(named)?;
+            return Ok(offset);
         }
         if bytes.is_empty() {
             return Err(io::Error::other("fetch stalled: empty chunk"));
         }
     }
-    writer.flush().map_err(named)?;
-    Ok(offset)
 }
 
 fn cmd_card_send(socket: &str, args: &CardSendArgs, json: bool, identity: Option<&str>) -> io::Result<()> {
-    let id = args.id.clone().unwrap_or_else(|| {
-        format!(
-            "card-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock before epoch")
-                .as_nanos()
-        )
-    });
+    let id = args.id.clone().unwrap_or_else(|| unique("card"));
     let mut actions = Vec::new();
     for spec in &args.actions {
         let (action, title) = card::split_pair(spec).map_err(io::Error::other)?;
@@ -3510,25 +3750,47 @@ fn cmd_card_send(socket: &str, args: &CardSendArgs, json: bool, identity: Option
     if !response.ok {
         return Err(request_error(&response));
     }
+    let operation_id = result_str(&response, "operation_id");
     if !args.wait {
         if json {
             return print_result(json!({
                 "card": id,
                 "peer": target.name,
-                "operation_id": result_str(&response, "operation_id"),
+                "operation_id": operation_id,
+                "status": "queued",
             }));
         }
-        println!("sent card {id} to {}", target.name);
+        println!(
+            "queued card {id} for {}; {}",
+            target.name,
+            delivery_check(&operation_id)
+        );
         return Ok(());
     }
-    print_answer(socket, identity, Some(&target), Some(&id), baseline, args.timeout, json)
+    let peers = ux::all_peers(socket, identity);
+    let event = wait_reply(
+        socket,
+        identity,
+        &target.name,
+        &operation_id,
+        baseline,
+        args.timeout,
+        |event| is_answer(event, &Answerer::Peer(&target, &peers), Some(&id)),
+    )?;
+    print_answer(socket, identity, Some(&target), Some(&id), event, args.timeout, json)
+}
+
+/// Said with a send that is only queued.
+fn delivery_check(operation_id: &str) -> String {
+    format!("`idfon operation wait {operation_id}` waits until it is delivered")
 }
 
 /// Whose answer to a card counts.
 enum Answerer<'a> {
     Anyone,
-    /// The contact: its id, or any endpoint it is known by.
-    Peer(&'a idfon_protocol::Peer),
+    /// The contact: its id, or any endpoint it is known by that isn't the id
+    /// of another of these contacts.
+    Peer(&'a idfon_protocol::Peer, &'a [idfon_protocol::Peer]),
     /// The holder of this id's key: a message's `peer_id` is its signer.
     Id(&'a str),
 }
@@ -3537,48 +3799,34 @@ impl Answerer<'_> {
     fn is(&self, sender: &str) -> bool {
         match self {
             Self::Anyone => true,
-            Self::Peer(peer) => ux::peer_matches(peer, sender),
+            Self::Peer(peer, peers) => ux::peer_matches(peers, peer, sender),
             Self::Id(id) => *id == sender,
         }
     }
 }
 
-/// Waits for an `IDFON-UI-ACTION/1` from `from` to `card_id` (any card if
-/// `None`); returns the sender id and the answer.
-fn wait_answer(
-    socket: &str,
-    identity: Option<&str>,
-    from: Answerer,
-    card_id: Option<&str>,
-    baseline: Option<String>,
-    timeout: Duration,
-) -> io::Result<Option<(String, card::Answer)>> {
-    let event = ux::wait_message(socket, identity, baseline, timeout, |event| {
-        let data = &event["data"];
-        let from_target = from.is(data["peer_id"].as_str().unwrap_or(""));
-        let answer = card::parse_answer(data["text"].as_str().unwrap_or(""));
-        from_target && answer.is_some_and(|answer| card_id.is_none_or(|id| answer.card == id))
-    })?;
-    Ok(event.map(|event| {
-        let peer = event["data"]["peer_id"].as_str().unwrap_or_default().to_owned();
-        let answer = card::parse_answer(event["data"]["text"].as_str().unwrap_or("")).expect("matched an answer");
-        (peer, answer)
-    }))
+/// Whether a message is an `IDFON-UI-ACTION/1` from `from` to `card_id` (any
+/// card if `None`).
+fn is_answer(event: &Value, from: &Answerer, card_id: Option<&str>) -> bool {
+    let data = &event["data"];
+    from.is(data["peer_id"].as_str().unwrap_or(""))
+        && card::parse_answer(data["text"].as_str().unwrap_or(""))
+            .is_some_and(|answer| card_id.is_none_or(|id| answer.card == id))
 }
 
-/// Wait for an `IDFON-UI-ACTION/1` and print it: `bob chose yes` plus one
+/// Prints the answer [`is_answer`] found: `bob chose yes` plus one
 /// `field=value` line per typed field (`--json`: card, action, values, peer).
+/// `None` is the error for no answer in time.
 fn print_answer(
     socket: &str,
     identity: Option<&str>,
     target: Option<&idfon_protocol::Peer>,
     card_id: Option<&str>,
-    baseline: Option<String>,
+    event: Option<Value>,
     timeout: Duration,
     json: bool,
 ) -> io::Result<()> {
-    let from = target.map_or(Answerer::Anyone, Answerer::Peer);
-    let Some((peer, answer)) = wait_answer(socket, identity, from, card_id, baseline, timeout)? else {
+    let Some(event) = event else {
         let keep_waiting = match (target, card_id) {
             (Some(peer), Some(card)) => format!("; keep waiting with `idfon card wait {} --card {card}`", peer.name),
             _ => String::new(),
@@ -3588,6 +3836,10 @@ fn print_answer(
             ux::human_duration(timeout)
         )));
     };
+    let answer = card::parse_answer(event["data"]["text"].as_str().unwrap_or("")).expect("matched an answer");
+    let peer = event["data"]["peer_id"].as_str().unwrap_or_default().to_owned();
+    // `card wait` won't give it again.
+    ux::Taken::load(socket, identity).add(&event);
     if json {
         return print_result(
             json!({"peer": peer, "card": answer.card, "action": answer.action, "values": answer.values}),
@@ -3730,13 +3982,7 @@ fn not_allowed(answer: &AskAnswer, name: &str, timeout: Duration) -> io::Error {
 }
 
 fn ask_peer(socket: &str, identity: Option<&str>, target: &idfon_protocol::Peer, ask: &Ask) -> io::Result<AskAnswer> {
-    let id = format!(
-        "ask-{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock before epoch")
-            .as_nanos()
-    );
+    let id = unique("ask");
     // `kind: "ask"`: the phone shows it as a notification with Allow/Deny
     // that answers from the lock screen (idfon-core docs/chat-envelopes.md).
     let mut body = json!({
@@ -3782,12 +4028,16 @@ fn ask_peer(socket: &str, identity: Option<&str>, target: &idfon_protocol::Peer,
             ux::human_duration(ask.timeout)
         );
     }
+    let peers = ux::all_peers(socket, identity);
     let from = if ask.exact {
         Answerer::Id(&target.id)
     } else {
-        Answerer::Peer(target)
+        Answerer::Peer(target, &peers)
     };
-    let answer = wait_answer(socket, identity, from, Some(&id), baseline, ask.timeout)?;
+    let answer = ux::wait_message(socket, identity, baseline, ask.timeout, |event| {
+        is_answer(event, &from, Some(&id))
+    })?
+    .and_then(|event| card::parse_answer(event["data"]["text"].as_str().unwrap_or("")));
     if answer.is_none() {
         // A card their phone never got is called off, so it can't turn up
         // later asking for an answer nobody waits for; one it got is marked
@@ -3820,7 +4070,7 @@ fn ask_peer(socket: &str, identity: Option<&str>, target: &idfon_protocol::Peer,
         }
     }
     Ok(match answer {
-        Some((_, answer)) if answer.action == "allow" => AskAnswer::Allowed { card: id, rang },
+        Some(answer) if answer.action == "allow" => AskAnswer::Allowed { card: id, rang },
         Some(_) => AskAnswer::Denied,
         None => AskAnswer::None { rang },
     })
@@ -3904,101 +4154,102 @@ fn send_payload(
 ) -> io::Result<()> {
     if let Some(file) = &args.file {
         let file = if file == "-" { None } else { Some(file) };
-        cmd_send_data(socket, peer, file, args.retries, json, identity)
+        return cmd_send_data(socket, args, peer, file, json, identity);
+    }
+    let Some(text) = args.message.clone().or_else(|| args.text.clone()) else {
+        return Err(io::Error::other(
+            "nothing to send: give a MESSAGE (`idfon send bob \"hi\"`) or --file FILE",
+        ));
+    };
+    // Per-invocation key by default: unique across the daemon's persisted
+    // operations, so retries (handled within one operation) stay
+    // exactly-once. Pass --idempotency-key only for deliberate
+    // cross-invocation dedup of the same message.
+    let key = args.idempotency_key.clone().unwrap_or_else(|| unique("idfon-text"));
+    // Resolve and take the reply baseline before sending: a fast reply
+    // must not land before the cursor we wait from.
+    let reply_from = if args.wait {
+        Some((
+            ux::resolve_peer(socket, identity, peer)?,
+            ux::latest_cursor(socket, identity),
+        ))
     } else {
-        // Per-invocation key by default: unique across the daemon's
-        // persisted operations, so retries (handled within one
-        // operation) stay exactly-once. Pass --idempotency-key only
-        // for deliberate cross-invocation dedup of the same message.
-        let key = args.idempotency_key.clone().unwrap_or_else(|| {
-            format!(
-                "idfon-text-{}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("clock before epoch")
-                    .as_nanos()
-            )
-        });
-        let Some(text) = args.message.clone().or_else(|| args.text.clone()) else {
-            return Err(io::Error::other(
-                "nothing to send: give a MESSAGE (`idfon send bob \"hi\"`) or --file FILE",
-            ));
-        };
-        // Resolve and take the reply baseline before sending: a fast reply
-        // must not land before the cursor we wait from.
-        let reply_from = if args.wait {
-            Some((
-                ux::resolve_peer(socket, identity, peer)?,
-                ux::latest_cursor(socket, identity),
-            ))
-        } else {
-            None
-        };
-        let params = rpc::MessageSend {
-            peer: peer.to_owned(),
-            text: Some(text),
-            idempotency_key: key,
-            conversation: args.conversation.clone(),
-            context: args.context.clone(),
-            capability_ticket: args.capability_ticket.clone(),
-            retries: args.retries,
-            delivery: Some(delivery_policy(
-                &args.delivery,
-                args.endpoint_ids.clone(),
-                args.device_class.clone(),
-            )),
-            durable: false,
-        };
-        let response = call(socket, &params, identity, stdin_json)?;
-        let Some((target, baseline)) = reply_from else {
-            if json || !response.ok {
-                return finish(response, json);
-            }
-            println!("sent to {peer} ({})", result_str(&response, "operation_id"));
-            return Ok(());
-        };
-        if !response.ok {
-            return Err(request_error(&response));
+        None
+    };
+    let response = call(socket, &message_for(args, peer, text, key), identity, stdin_json)?;
+    let Some((target, baseline)) = reply_from else {
+        if json || !response.ok {
+            return finish(response, json);
         }
+        // The daemon delivers it from here; whether it arrived is not known
+        // yet, and an offline contact's may never.
         let operation_id = result_str(&response, "operation_id");
-        let reply = ux::wait_message(socket, identity, baseline, args.timeout, |event| {
-            let data = &event["data"];
-            ux::peer_matches(&target, data["peer_id"].as_str().unwrap_or(""))
-                && data["conversation"].is_null()
-                && !data["text"].as_str().unwrap_or("").starts_with("IDFON-")
-        })?;
-        match reply {
-            Some(event) if json => print_result(json!({
-                "operation_id": operation_id,
-                "from": target.name,
-                "text": event["data"]["text"],
-                "reply": event,
-            }))?,
-            Some(event) => println!(
-                "{}: {}",
-                target.name,
-                event["data"]["text"].as_str().unwrap_or_default()
-            ),
-            None => {
-                return Err(timed_out(format!(
-                    "sent, but no reply from {peer} within {}; a later reply shows in \
-                     `idfon inbox --from {peer} --new`",
-                    ux::human_duration(args.timeout)
-                )))
-            }
+        println!("queued for {peer} ({operation_id}); {}", delivery_check(&operation_id));
+        return Ok(());
+    };
+    if !response.ok {
+        return Err(request_error(&response));
+    }
+    let operation_id = result_str(&response, "operation_id");
+    let peers = ux::all_peers(socket, identity);
+    let reply = wait_reply(socket, identity, peer, &operation_id, baseline, args.timeout, |event| {
+        let data = &event["data"];
+        ux::peer_matches(&peers, &target, data["peer_id"].as_str().unwrap_or(""))
+            && data["conversation"].is_null()
+            && !data["text"].as_str().unwrap_or("").starts_with("IDFON-")
+    })?;
+    match reply {
+        Some(event) if json => print_result(json!({
+            "operation_id": operation_id,
+            "from": target.name,
+            "text": event["data"]["text"],
+            "reply": event,
+        }))?,
+        Some(event) => println!(
+            "{}: {}",
+            target.name,
+            event["data"]["text"].as_str().unwrap_or_default()
+        ),
+        None => {
+            return Err(timed_out(format!(
+                "delivered, but no reply from {peer} within {}; a later reply shows in \
+                 `idfon inbox --from {peer} --new`",
+                ux::human_duration(args.timeout)
+            )))
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// One message to `peer` with `send`'s flags, which a text, a file and the
+/// file's caption share.
+fn message_for(args: &SendArgs, peer: &str, text: String, idempotency_key: String) -> rpc::MessageSend {
+    rpc::MessageSend {
+        peer: peer.to_owned(),
+        text: Some(text),
+        idempotency_key,
+        conversation: args.conversation.clone(),
+        context: args.context.clone(),
+        capability_ticket: args.capability_ticket.clone(),
+        retries: args.retries,
+        delivery: Some(delivery_policy(
+            &args.delivery,
+            args.endpoint_ids.clone(),
+            args.device_class.clone(),
+        )),
+        durable: false,
     }
 }
 
-/// `idfon send PEER --file FILE`: stores stdin/FILE as a blob, then signals
-/// the ticket to the peer through the message path (IDFON-FILE/1 envelope)
-/// and waits until the peer acknowledges delivery.
+/// `idfon send PEER --file FILE ["caption"]`: stores stdin/FILE as a blob,
+/// signals the ticket to the peer through the message path (IDFON-FILE/1
+/// envelope) and waits until the peer acknowledges delivery; then the same
+/// for the caption, a message of its own.
 fn cmd_send_data(
     socket: &str,
+    args: &SendArgs,
     peer: &str,
     file: Option<&String>,
-    retries: Option<u64>,
     json: bool,
     identity: Option<&str>,
 ) -> io::Result<()> {
@@ -4007,26 +4258,47 @@ fn cmd_send_data(
     let size = result_usize(&response, "size_bytes");
     let name = file.and_then(|file| Path::new(file).file_name()?.to_str());
     let text = ux::file_envelope(&ticket, name, size);
-    // Keyed by the content and name: stable across retries, unique across
-    // files. Not by the ticket, which carries every address of this endpoint
-    // and can pass the 512 bytes a receiver takes in a key (idfon-core
-    // `MAX_MESSAGE_FIELD_BYTES`): the message was then refused.
-    let content_hash = result_str(&response, "content_hash");
-    let content = if content_hash.is_empty() {
-        &ticket
-    } else {
-        &content_hash
-    };
-    // Apps name a message by its key up to the first `:`.
-    let idempotency_key = format!("idfon-file-{content}-{}", name.unwrap_or_default()).replace(':', "_");
-    let params = rpc::MessageSend {
-        peer: peer.to_owned(),
-        text: Some(text),
-        idempotency_key,
-        retries,
-        ..Default::default()
-    };
-    let response = call_plain(socket, &params, identity)?;
+    // Its own key per run, like a text: the same file can be sent again, and
+    // a send that failed can be repeated. Short (a receiver takes 512 bytes)
+    // and without a `:` (apps name a message by its key up to the first one).
+    let key = args.idempotency_key.clone().unwrap_or_else(|| unique("idfon-file"));
+    let caption = args.message.as_ref().or(args.text.as_ref());
+    let caption = caption
+        .filter(|caption| !caption.is_empty())
+        .map(|caption| message_for(args, peer, caption.clone(), format!("caption-{key}")));
+    let operation_id = deliver(socket, identity, &message_for(args, peer, text, key))?;
+    let caption_id = caption
+        .map(|caption| deliver(socket, identity, &caption))
+        .transpose()
+        .map_err(|error| prefixed("the file was delivered, but not its message: ", error))?;
+    if json {
+        let mut result = json!({
+            "blob_ticket": ticket,
+            "operation_id": operation_id,
+            "size_bytes": size,
+            "status": "delivered",
+        });
+        if let Some(id) = caption_id {
+            result["message_operation_id"] = json!(id);
+        }
+        return print_result(result);
+    }
+    println!(
+        "sent {} to {peer} ({size} bytes, delivered){}",
+        file.map_or("stdin", String::as_str),
+        if caption_id.is_some() {
+            ", then your message"
+        } else {
+            ""
+        }
+    );
+    Ok(())
+}
+
+/// Sends a message and waits until the peer has it; returns its operation id.
+/// The daemon ends a send that can't arrive within its deadline.
+fn deliver(socket: &str, identity: Option<&str>, message: &rpc::MessageSend) -> io::Result<String> {
+    let response = call_plain(socket, message, identity)?;
     if !response.ok {
         return Err(request_error(&response));
     }
@@ -4036,42 +4308,20 @@ fn cmd_send_data(
             operation_id: operation_id.clone(),
             timeout_ms: None,
         };
-        let response = call_plain(socket, &params, identity)?;
-        let status = match &response.body {
-            ResponseBody::Success { result, .. } => result
-                .get("operation")
-                .and_then(|operation| operation.get("status"))
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            _ => String::new(),
-        };
-        match status.as_str() {
-            "delivered" => break,
+        let operation = ux::ok_result(call_plain(socket, &params, identity)?)?["operation"].take();
+        match operation["status"].as_str().unwrap_or_default() {
+            "delivered" => return Ok(operation_id),
             "failed" | "expired" | "cancelled" => {
-                return Err(io::Error::other(format!("send-data {status}")));
+                return Err(undelivered(&format!("not delivered to {}", message.peer), operation))
             }
-            _ => std::thread::sleep(std::time::Duration::from_millis(200)),
+            _ => std::thread::sleep(Duration::from_millis(200)),
         }
     }
-    if json {
-        print_result(json!({
-            "blob_ticket": ticket,
-            "operation_id": operation_id,
-            "size_bytes": size,
-            "status": "delivered",
-        }))?;
-    } else {
-        println!(
-            "sent {} to {peer} ({size} bytes, delivered)",
-            file.map_or("stdin", String::as_str)
-        );
-    }
-    Ok(())
 }
 
 /// `idfon recv`: saves a file a peer sent (an `IDFON-FILE/1` message). Takes
-/// the newest one that arrived within `since`, else waits for the next.
+/// the oldest one that arrived within `since` and no `recv` saved before,
+/// else waits for the next.
 fn cmd_recv(
     socket: &str,
     out: Option<&String>,
@@ -4084,10 +4334,11 @@ fn cmd_recv(
     let from = from
         .map(|reference| ux::resolve_peer(socket, identity, reference))
         .transpose()?;
+    let peers = ux::all_peers(socket, identity);
     let is_file = |event: &Value| {
         let data = &event["data"];
         from.as_ref()
-            .is_none_or(|peer| ux::peer_matches(peer, data["peer_id"].as_str().unwrap_or("")))
+            .is_none_or(|peer| ux::peer_matches(&peers, peer, data["peer_id"].as_str().unwrap_or("")))
             && ux::data_envelope(data["text"].as_str().unwrap_or("")).is_some()
     };
     let cutoff = ux::unix_now().saturating_sub(since.as_secs());
@@ -4095,19 +4346,24 @@ fn cmd_recv(
         Value::String(text) => text.parse().unwrap_or(0),
         other => other.as_u64().unwrap_or(0),
     };
-    let recent = ux::message_events(socket, identity, None)?
-        .into_iter()
-        .rev()
-        .find(|event| is_file(event) && timestamp(event) >= cutoff);
-    let event = match recent {
+    let taken = ux::Taken::load(socket, identity);
+    let mut events = ux::message_events(socket, identity, None)?;
+    // Wait from the end of this list, not from a later look at the newest
+    // cursor: a file arriving in between was passed over.
+    let after = match events.last().and_then(|event| event["cursor"].as_str()) {
+        Some(cursor) => Some(cursor.to_owned()),
+        None => ux::latest_cursor(socket, identity),
+    };
+    events.retain(|event| is_file(event) && timestamp(event) >= cutoff && !taken.has(event));
+    let event = match events.into_iter().next() {
         Some(event) => event,
         None => {
-            let after = ux::latest_cursor(socket, identity);
             eprintln!("waiting up to {} for a file...", ux::human_duration(timeout));
             ux::wait_message(socket, identity, after, timeout, is_file)?.ok_or_else(|| {
                 timed_out(format!(
-                    "no file arrived within {}{}; once it is sent, run recv again (it takes a \
-                     file that arrived in the last {})",
+                    "no new file arrived within {}{}; once it is sent, run recv again (it takes a \
+                     file that arrived in the last {}, each once: `idfon inbox --json` has the \
+                     tickets, and `idfon get TICKET` saves one again)",
                     ux::human_duration(timeout),
                     from.as_ref()
                         .map(|peer| format!(" from {}", peer.name))
@@ -4120,7 +4376,10 @@ fn cmd_recv(
     let data = &event["data"];
     let (ticket, declared_size) = ux::data_envelope(data["text"].as_str().unwrap_or("")).expect("filtered to files");
     // With --json, stdout carries the envelope: no --out saves to a temp file.
-    let spill = (json && out.is_none()).then(|| out_path(None, "recv", "bin"));
+    let spill = match out {
+        None if json => Some(out_path(None, "recv", "bin")?),
+        _ => None,
+    };
     let out = out.or(spill.as_ref());
     let written = fetch_to(socket, &ticket, out, identity)?;
     if let Some(size) = declared_size {
@@ -4130,6 +4389,7 @@ fn cmd_recv(
             )));
         }
     }
+    taken.add(&event);
     let peers = ux::all_peers(socket, identity);
     let sender = ux::sender_name(&peers, data["peer_id"].as_str().unwrap_or(""));
     if json {
@@ -4144,13 +4404,7 @@ fn cmd_recv(
 
 /// Copies stdin to a temp file the daemon can open; returns its path.
 fn spool_stdin() -> io::Result<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!(
-        "idfon-stream-{}.wav",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock before epoch")
-            .as_nanos()
-    ));
+    let path = env::temp_dir().join(format!("{}.wav", unique("idfon-stream")));
     let data = read_stdin()?;
     std::fs::write(&path, data).map_err(|error| cannot("write", &path.display().to_string(), error))?;
     Ok(path)
@@ -4209,7 +4463,7 @@ fn cmd_listen(
     let ext = if video { "h264" } else { "wav" };
     let params = rpc::LiveSubscribe {
         ticket: ticket.to_owned(),
-        out: out_path(out, "listen", ext),
+        out: out_path(out, "listen", ext)?,
         video,
         relay,
         quality: quality.map(str::to_owned),
@@ -4232,8 +4486,7 @@ fn cmd_listen(
         return print_envelope(&response);
     }
     if out.is_none() {
-        std::io::copy(&mut std::fs::File::open(&written_path)?, &mut std::io::stdout().lock())?;
-        let _ = std::fs::remove_file(&written_path);
+        copy_out(&written_path)?;
     }
     if video {
         eprintln!(
@@ -4252,6 +4505,15 @@ fn cmd_listen(
     Ok(())
 }
 
+/// Prints a temp file the daemon wrote, and removes it.
+fn copy_out(path: &str) -> io::Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    // Gone from the folder first: a reader that stops early ends the program.
+    let _ = std::fs::remove_file(path);
+    io::copy(&mut file, &mut io::stdout().lock()).map_err(stdout_error)?;
+    Ok(())
+}
+
 /// `idfon answer`: waits for an inbound 1:1 call and records it to --out
 /// (default: a temp file copied to stdout). With --video, records the
 /// selected rendition's encoded H.264 (Annex B).
@@ -4260,12 +4522,12 @@ fn cmd_answer(socket: &str, args: &AnswerArgs, json: bool, identity: Option<&str
     let ext = if args.video { "h264" } else { "wav" };
     let params = rpc::LiveAnswer {
         peer: args.from.clone(),
-        out: out_path(out, "answer", ext),
+        out: out_path(out, "answer", ext)?,
         video: args.video,
         relay: !args.no_relay,
         quality: args.quality.clone(),
-        seconds: args.duration.map(ux::ceil_secs),
-        wait: args.timeout.map(ux::ceil_secs),
+        seconds: Some(ux::ceil_secs(args.duration)),
+        wait: Some(ux::ceil_secs(args.timeout)),
     };
     let response = call_plain(socket, &params, identity)?;
     if !response.ok {
@@ -4284,8 +4546,7 @@ fn cmd_answer(socket: &str, args: &AnswerArgs, json: bool, identity: Option<&str
         return print_envelope(&response);
     }
     if out.is_none() {
-        std::io::copy(&mut std::fs::File::open(&written_path)?, &mut std::io::stdout().lock())?;
-        let _ = std::fs::remove_file(&written_path);
+        copy_out(&written_path)?;
     }
     eprintln!(
         "answer: wrote {} ({})",
@@ -4319,6 +4580,180 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("idfon").chain(args.iter().copied()))
+    }
+
+    /// A caption goes with the file; what a file send can't do is refused
+    /// instead of dropped.
+    #[test]
+    fn send_file_takes_a_caption_and_refuses_a_wait() {
+        let send = |args: &[&str]| match parse(args).map(|cli| cli.command) {
+            Ok(Command::Send(args)) => args,
+            Ok(_) => panic!("{args:?} is not send"),
+            Err(error) => panic!("{args:?}: {error}"),
+        };
+        for args in [
+            ["send", "bob", "the plan", "--file", "a.pdf"],
+            ["send", "bob", "--file", "a.pdf", "the plan"],
+        ] {
+            let sent = send(&args);
+            assert_eq!(sent.message.as_deref(), Some("the plan"));
+            assert_eq!(sent.file.as_deref(), Some("a.pdf"));
+        }
+        assert_eq!(send(&["send", "bob", "--file"]).file.as_deref(), Some("-"), "stdin");
+        for flag in [&["--wait"][..], &["--timeout", "5s"], &["--context", "x"]] {
+            let args = [&["send", "bob", "--file", "a.pdf"], flag].concat();
+            assert!(parse(&args).is_err(), "{args:?}");
+        }
+        send(&["send", "bob", "hi", "--wait", "--timeout", "5s"]);
+        send(&["send", "bob", "--stream", "--file", "a.wav"]);
+        // What the flags ask for reaches the file's message and the caption's.
+        let args = send(&[
+            "send",
+            "bob",
+            "hi",
+            "--file",
+            "a.pdf",
+            "--retries",
+            "2",
+            "--delivery",
+            "one",
+        ]);
+        let message = message_for(&args, "bob", "hi".into(), "k".into());
+        assert_eq!(message.retries, Some(2));
+        assert_eq!(serde_json::to_value(message.delivery).unwrap()["mode"], "one");
+    }
+
+    /// The daemon cuts a recording or a wait for a call at 10 minutes; asking
+    /// for more is an error, and the help says so.
+    #[test]
+    fn recordings_over_the_limit_are_refused() {
+        for args in [
+            &["answer", "--duration"][..],
+            &["answer", "--timeout"],
+            &["live", "watch", "ilv1:x", "--duration"],
+        ] {
+            assert!(parse(&[args, &["10m"]].concat()).is_ok(), "{args:?}");
+            let error = parse(&[args, &["11m"]].concat()).err().expect("over the limit");
+            assert!(error.to_string().contains("10m at most"), "{error}");
+        }
+        assert!(parse(&["get", "ilv1:x", "--seconds", "600"]).is_ok());
+        assert!(parse(&["get", "ilv1:x", "--seconds", "601"]).is_err());
+        let Ok(Command::Answer(answer)) = parse(&["answer"]).map(|cli| cli.command) else {
+            panic!("not answer");
+        };
+        assert_eq!((answer.timeout.as_secs(), answer.duration.as_secs()), (120, 60));
+        let mut command = Cli::command();
+        let help = command
+            .find_subcommand_mut("answer")
+            .map(|answer| answer.render_help().to_string())
+            .unwrap();
+        for text in ["10m at most", "[default: 2m]", "[default: 60s]"] {
+            assert!(help.contains(text), "{text}: {help}");
+        }
+    }
+
+    /// The daemon writes the file and runs in another folder.
+    #[test]
+    fn out_is_handed_over_as_an_absolute_path() {
+        let here = env::current_dir().unwrap();
+        assert_eq!(
+            Path::new(&out_path(Some(&"rec/a.wav".into()), "answer", "wav").unwrap()),
+            here.join("rec/a.wav")
+        );
+        assert_eq!(
+            out_path(Some(&"/tmp/a.wav".into()), "answer", "wav").unwrap(),
+            "/tmp/a.wav"
+        );
+        assert!(Path::new(&out_path(None, "answer", "wav").unwrap()).is_absolute());
+    }
+
+    #[test]
+    fn a_misspelt_capability_is_refused_with_the_known_ones() {
+        for known in [
+            "message.receive",
+            "live.video.publish",
+            "mcp.transport",
+            "agent.receive",
+        ] {
+            known_capability(known).unwrap();
+        }
+        let refused = known_capability("message.recieve").unwrap_err();
+        assert!(
+            refused.contains("message.receive") && refused.contains("--custom"),
+            "{refused}"
+        );
+    }
+
+    fn failure(error: &io::Error) -> (ErrorCode, String, bool, Option<Value>) {
+        let Some(Failure(response, result)) = error.get_ref().and_then(|inner| inner.downcast_ref()) else {
+            panic!("{error} has no envelope");
+        };
+        let ResponseBody::Failure { error, .. } = &response.body else {
+            panic!("not a failure");
+        };
+        (
+            error.code.clone(),
+            error.message.clone(),
+            error.retryable,
+            result.clone(),
+        )
+    }
+
+    #[test]
+    fn a_send_that_did_not_arrive_says_why_and_keeps_the_operation() {
+        let ended = |status: &str, reason: Value| {
+            let operation = json!({"id": "op_1", "status": status, "failure": reason});
+            failure(&undelivered("not delivered to bob", operation))
+        };
+        let (code, message, retryable, result) = ended("failed", json!("unreachable"));
+        assert_eq!((code, retryable), (ErrorCode::PeerOffline, true));
+        assert!(message.starts_with("not delivered to bob: "), "{message}");
+        assert_eq!(result.unwrap()["operation"]["id"], "op_1");
+        let (code, message, retryable, _) = ended("failed", json!("refused"));
+        assert_eq!((code, retryable), (ErrorCode::Unauthorized, false), "{message}");
+        assert_eq!(ended("cancelled", Value::Null).0, ErrorCode::Cancelled);
+        assert_eq!(ended("expired", json!("too_old")).0, ErrorCode::PeerOffline);
+        // The prefix keeps the code and the operation.
+        let error = undelivered("not delivered to bob", json!({"id": "op_2", "status": "failed"}));
+        let (code, message, _, result) = failure(&prefixed("the file was delivered, but ", error));
+        assert_eq!(code, ErrorCode::PeerOffline);
+        assert!(
+            message.starts_with("the file was delivered, but not delivered"),
+            "{message}"
+        );
+        assert_eq!(result.unwrap()["operation"]["id"], "op_2");
+    }
+
+    #[test]
+    fn a_room_send_says_who_it_is_queued_for() {
+        let peer = |name: &str, id: &str| -> idfon_protocol::Peer {
+            serde_json::from_value(json!({
+                "id": id, "identity": "default", "name": name, "endpoint_id": id, "aliases": [], "created_at": "0", "updated_at": "0"
+            }))
+            .unwrap()
+        };
+        let peers = [peer("bob", "bb"), peer("carol", "cc")];
+        let refused = json!([{"peer": "cc", "code": "capability_denied", "message": "no grant"}]);
+        assert_eq!(
+            room_sent(
+                "team",
+                &json!({"operation_ids": ["op_1", "op_2"], "failures": []}),
+                &peers
+            )
+            .unwrap(),
+            "queued for 2 members of team (op_1, op_2)"
+        );
+        assert_eq!(
+            room_sent("team", &json!({"operation_ids": ["op_1"], "failures": refused}), &peers).unwrap(),
+            "queued for 1 member of team (op_1); not for carol (no grant)"
+        );
+        let nobody = room_sent("team", &json!({"operation_ids": [], "failures": refused}), &peers).unwrap_err();
+        let (code, message, _, result) = failure(&nobody);
+        assert_eq!(code, ErrorCode::CapabilityDenied);
+        assert_eq!(message, "not sent to team: carol (no grant)");
+        assert_eq!(result.unwrap()["failures"], refused);
+        let empty = room_sent("team", &json!({"operation_ids": [], "failures": []}), &peers).unwrap_err();
+        assert!(empty.to_string().contains("no other members"), "{empty}");
     }
 
     /// `contact invite`, with the global `--identity` on either side; the
@@ -4411,10 +4846,10 @@ mod tests {
             "id": "aa", "identity": "default", "name": "phone", "endpoint_id": "bb", "aliases": [], "created_at": "0", "updated_at": "0"
         }))
         .unwrap();
-        assert!(Answerer::Peer(&peer).is("aa") && Answerer::Peer(&peer).is("bb"));
+        assert!(Answerer::Peer(&peer, &[]).is("aa") && Answerer::Peer(&peer, &[]).is("bb"));
         assert!(Answerer::Id(&peer.id).is("aa"));
         assert!(!Answerer::Id(&peer.id).is("bb"));
-        assert!(Answerer::Anyone.is("cc") && !Answerer::Peer(&peer).is("cc"));
+        assert!(Answerer::Anyone.is("cc") && !Answerer::Peer(&peer, &[]).is("cc"));
     }
 
     #[test]

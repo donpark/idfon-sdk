@@ -25,7 +25,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use eve_idfon::{records, IpcFrame, ReplyTarget};
 use futures_util::{SinkExt, StreamExt};
 use idfon_core::transport::MessageTransport;
-use idfon_live_media::{rand_suffix, AudioProfile};
+use idfon_live_media::rand_suffix;
 use idfon_protocol::{CallSpeaker, CallTranscript, MessageContent};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
@@ -34,6 +34,8 @@ use tokio_websockets::{ClientBuilder, Message};
 use crate::{BackendFuture, CallPlatform, VoiceBackend, VoiceBackendFactory, VoiceMedia};
 
 const SESSION_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+/// The connection to the provider, then its answer to `session.start`: each.
+const SESSION_START_TIMEOUT: Duration = Duration::from_secs(15);
 // Transcript streaming: a new turn starts on a speaker switch or a pause this
 // long; snapshots are sent at most this often so a turn is a few messages, not
 // one per delta.
@@ -63,8 +65,9 @@ pub struct GptLiveConfig {
     pub source: String,
     /// Template for a delegated request. `{said}` is the caller transcript.
     pub delegation_request: String,
-    /// One spoken-turn cap in seconds.
-    pub reply_max_seconds: u64,
+    /// Ends the call, with a stop to the caller, after this many seconds: a
+    /// cost cap for a holder anyone may call. Absent or 0: no limit.
+    pub call_max_seconds: Option<u64>,
     /// Offer the model client delegation (deep work handed to the agent behind
     /// the holder). Off for a holder with no agent attached, e.g. the App
     /// Review demo, where a delegated request would go unanswered.
@@ -94,7 +97,7 @@ impl Default for GptLiveConfig {
             broadcast: "idfon-live-agent".into(),
             source: "gpt-live-delegation".into(),
             delegation_request: "[live voice call] The caller said: \"{said}\". Build what they asked for now; if it is something to look at (an explanation, report, diagram, chart, or web page), publish it with add_artifact and keep the spoken reply brief.".into(),
-            reply_max_seconds: 120,
+            call_max_seconds: None,
             delegation: true,
             pipeline: Value::Null,
         }
@@ -118,6 +121,12 @@ impl GptLiveConfig {
             }
         }
         config
+    }
+
+    fn call_limit(&self) -> Option<Duration> {
+        self.call_max_seconds
+            .filter(|limit| *limit > 0)
+            .map(Duration::from_secs)
     }
 }
 
@@ -158,6 +167,7 @@ impl VoiceBackend for GptLiveBackend {
 impl GptLiveBackend {
     async fn run_loop(&mut self, media: VoiceMedia) -> Result<()> {
         let config = self.config.clone();
+        let started = Instant::now();
         let api_key = std::env::var(&config.api_key_env)
             .ok()
             .filter(|key| !key.is_empty())
@@ -166,7 +176,6 @@ impl GptLiveBackend {
             caller,
             audio,
             stop,
-            profile,
             platform,
             bridge,
             ..
@@ -236,7 +245,11 @@ impl GptLiveBackend {
             });
         }
 
-        let ws = connect_live(&api_key, &config).await?;
+        let ws = tokio::select! {
+            ws = connect_live(&api_key, &config) => ws?,
+            // They hung up before the provider answered.
+            () = call_over(&stop, None) => return Ok(()),
+        };
         let (mut ws_tx, mut ws_rx) = ws.split();
         tracing::info!(target: "idfon.voice", peer_id = %caller_peer_id, "GPT-Live session ready");
 
@@ -407,16 +420,12 @@ impl GptLiveBackend {
         // Caller audio → WS; on hangup, cancel the pump and close GPT-Live cleanly.
         let pacer_stop = Arc::clone(&stop);
         let pacer_finalized = Arc::clone(&session_finalized);
-        let reply_max_seconds = config.reply_max_seconds;
+        let limit = config.call_limit().map(|limit| started + limit);
         let mut pacer = tokio::spawn(async move {
             let pump_stop = Arc::clone(&pacer_stop);
             let result = tokio::select! {
-                _ = async {
-                    while !pacer_stop.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                } => Ok(()),
-                result = pump_caller_audio(caller, &mut ws_tx, pump_stop, profile, reply_max_seconds, commentary_rx, Arc::clone(&delegated_spoken)) => result,
+                () = call_over(&pacer_stop, limit) => Ok(()),
+                result = pump_caller_audio(caller, &mut ws_tx, pump_stop, commentary_rx, Arc::clone(&delegated_spoken)) => result,
             };
             if let Err(error) = result {
                 tracing::warn!(target: "idfon.voice", error = %error, "caller audio ended");
@@ -596,6 +605,17 @@ fn session_instructions(config: &GptLiveConfig) -> String {
     }
 }
 
+/// Returns when the call is over: stopped, or at its time limit.
+async fn call_over(stop: &AtomicBool, limit: Option<Instant>) {
+    while !stop.load(Ordering::Relaxed) {
+        if limit.is_some_and(|limit| Instant::now() >= limit) {
+            tracing::info!(target: "idfon.voice", "call_max_seconds reached; ending the call");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Opens the live session for one call.
 async fn connect_live(
     api_key: &str,
@@ -608,7 +628,10 @@ async fn connect_live(
             format!("Bearer {api_key}").parse().context("header value")?,
         )
         .context("auth header")?;
-    let (mut ws, _response) = builder.connect().await.context("connect live session")?;
+    let (mut ws, _response) = tokio::time::timeout(SESSION_START_TIMEOUT, builder.connect())
+        .await
+        .context("live session connect timed out")?
+        .context("connect live session")?;
     let mut audio = json!({ "format": { "type": "audio/pcm", "rate": 24_000 } });
     if let Some(voice) = &config.voice {
         audio["voice"] = json!(voice);
@@ -628,7 +651,7 @@ async fn connect_live(
     ))
     .await
     .context("send session.start")?;
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(SESSION_START_TIMEOUT, async {
         while let Some(message) = ws.next().await {
             let message = message.context("read live startup event")?;
             let Some(text) = message.as_text() else {
@@ -656,8 +679,6 @@ async fn pump_caller_audio<S>(
     mut frames: mpsc::Receiver<Vec<i16>>,
     ws_tx: &mut S,
     stop: Arc<AtomicBool>,
-    profile: AudioProfile,
-    reply_max_seconds: u64,
     mut commentary_rx: mpsc::UnboundedReceiver<(String, String)>,
     // carried-state: scope=call, ends=the live session ends and drops it
     delegated_spoken: Arc<Mutex<VecDeque<String>>>,
@@ -666,9 +687,7 @@ where
     S: futures_util::Sink<Message> + Unpin + Send,
     S::Error: std::fmt::Display,
 {
-    let rate = profile.sample_rate.max(1) as u64;
     let mut chunks = 0u64;
-    let mut sent_samples = 0u64;
     loop {
         tokio::select! {
             item = frames.recv() => {
@@ -682,11 +701,9 @@ where
                     .await
                     .map_err(|error| anyhow!("GPT-Live send: {error}"))?;
                 chunks += 1;
-                sent_samples += pcm.len() as u64;
                 if chunks == 1 || chunks.is_multiple_of(50) {
                     tracing::debug!(target: "idfon.voice", chunks, "caller audio appended");
                 }
-                if sent_samples >= reply_max_seconds.max(1) * rate { break; }
             }
             Some((delegation_id, content)) = commentary_rx.recv() => {
                 note_delegated_spoken(&delegated_spoken, &content);
@@ -767,16 +784,85 @@ mod tests {
             "live_url": "wss://example.test/live",
             "api_key_env": "OTHER_KEY",
             "voice": "verse",
-            "reply_max_seconds": 30,
+            "call_max_seconds": 30,
+            // A key this version no longer knows is no error.
+            "reply_max_seconds": 120,
         }));
         assert_eq!(overridden.model, "vendor/other");
         assert_eq!(overridden.live_url, "wss://example.test/live");
         assert_eq!(overridden.api_key_env, "OTHER_KEY");
         assert_eq!(overridden.voice.as_deref(), Some("verse"));
-        assert_eq!(overridden.reply_max_seconds, 30);
+        assert_eq!(overridden.call_limit(), Some(Duration::from_secs(30)));
+        assert_eq!(defaults.call_limit(), None, "no limit unless asked for");
+        let zero = GptLiveConfig::from_params(&serde_json::json!({ "call_max_seconds": 0 }));
+        assert_eq!(zero.call_limit(), None);
         assert!(overridden.delegation);
         let standalone = GptLiveConfig::from_params(&serde_json::json!({ "delegation": false }));
         assert!(!standalone.delegation);
+    }
+
+    #[tokio::test]
+    async fn the_caller_is_heard_for_as_long_as_the_call_lasts() {
+        // 10 minutes of 20 ms frames, then their leg ends.
+        const FRAMES: usize = 10 * 60 * 50;
+        let (tx, frames) = mpsc::channel(FRAMES);
+        for _ in 0..FRAMES {
+            tx.try_send(vec![0; idfon_live_media::CHUNK_SAMPLES]).unwrap();
+        }
+        drop(tx);
+        let sent = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&sent);
+        let mut ws = Box::pin(futures_util::sink::unfold((), move |(), _message: Message| {
+            count.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok::<_, std::convert::Infallible>(()))
+        }));
+        let (_commentary, commentary_rx) = mpsc::unbounded_channel();
+        pump_caller_audio(frames, &mut ws, Arc::default(), commentary_rx, Arc::default())
+            .await
+            .expect("pump");
+        assert_eq!(sent.load(Ordering::Relaxed), FRAMES as u64);
+    }
+
+    #[tokio::test]
+    async fn a_call_is_over_at_its_limit_or_its_stop_and_not_before() {
+        let stop = AtomicBool::new(false);
+        let soon = Duration::from_millis(200);
+        let wait = |limit| tokio::time::timeout(soon * 2, call_over(&stop, limit));
+        wait(None).await.expect_err("no limit");
+        let started = Instant::now();
+        wait(Some(started + soon)).await.expect("the limit ends it");
+        assert!(started.elapsed() >= soon);
+        stop.store(true, Ordering::Relaxed);
+        wait(None).await.expect("the stop ends it");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hang_up_while_the_provider_does_not_answer_ends_the_call() {
+        // Takes the connection and never says a word.
+        let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = GptLiveConfig {
+            live_url: format!("ws://{}/live", provider.local_addr().unwrap()),
+            // Any variable that is set: the key is never checked here.
+            api_key_env: "PATH".into(),
+            ..GptLiveConfig::default()
+        };
+        let call = crate::tests::OneCall::new(|_| std::future::ready(idfon_protocol::AckStatus::Accepted)).await;
+        let (_caller, frames) = mpsc::channel(1);
+        let media = call.media(frames);
+        let stop = Arc::clone(&media.stop);
+        let mut backend = GptLiveBackend { config };
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            let hang_up = async {
+                let _open = provider.accept().await.unwrap();
+                stop.store(true, Ordering::Relaxed);
+                std::future::pending::<()>().await
+            };
+            tokio::select! {
+                result = backend.run_loop(media) => result,
+                () = hang_up => unreachable!(),
+            }
+        });
+        ended.await.expect("ends at once").expect("not an error");
     }
 
     #[test]

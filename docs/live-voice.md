@@ -65,9 +65,13 @@ capability-keyed live-call seam (`crates/eve-idfon/src/live.rs`:
 vendor; a build that wants live calls links the backend into the voice-agent
 runner (`eve-idfon-voice --features gpt-live`). Provider values — endpoint,
 model, credential env
-name, persona/instructions, broadcast id, delegation tag, turn cap — come from
+name, persona/instructions, broadcast id, delegation tag, time limit — come from
 the channel's `live` metadata (`agents/gpt-live-1/live.json`, forwarded by
 `serve --live-config`; the same block rides in the Eve extension config).
+A call lasts until someone hangs up. `call_max_seconds` ends it, with a stop to
+the caller, after that long: set it on a holder that anyone may call, where each
+minute costs. (`reply_max_seconds` is gone: it was meant for one spoken turn,
+but cut the caller off after that many seconds of the call.)
 
 ## Building
 

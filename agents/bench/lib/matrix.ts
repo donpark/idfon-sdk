@@ -63,7 +63,7 @@ export async function messageRttMs(
   const { ms, value } = await timed(async () => {
     const { stdout } = await idfon(["--json", "send", peer, "--text", `BENCH-PING ${tag}`], { socket });
     const result = JSON.parse(stdout).result;
-    // Still pending after --timeout exits non-zero: a stall.
+    // Not delivered, or still pending after --timeout, exits non-zero: a stall.
     const waited = await idfon(
       ["--json", "operation", "wait", String(result.operation_id), "--timeout", "30s"],
       { socket, timeoutMs: 45_000 },
