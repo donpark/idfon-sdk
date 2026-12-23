@@ -106,6 +106,7 @@ fn find_daemon_binary() -> Option<PathBuf> {
   idfon live publish song.wav --loop     broadcast audio, print a live ticket
   idfon call bob --file song.wav         1:1 call;  idfon answer  to take one
   idfon access ticket bob --expires 30d  let bob message you
+  idfon access list                      who may do what;  idfon access revoke  takes it back
   idfon rpc peer.list                    any daemon method, raw JSON
 
 Peers are named by name, alias or id everywhere. Add --json for machine output."
@@ -175,7 +176,7 @@ enum Command {
     Call(CallArgs),
     /// Answer the next incoming 1:1 call and record it
     Answer(AnswerArgs),
-    /// Who may message you: check, grant, or hand out tickets
+    /// Who may do what: list it, grant or revoke it, hand out tickets
     #[command(subcommand)]
     Access(AccessCmd),
     /// Contact requests: messages from people who added you but aren't your contacts
@@ -949,6 +950,15 @@ enum OperationCmd {
 
 #[derive(Subcommand)]
 enum AccessCmd {
+    /// Show who may do what: everyone, or `access list bob`
+    ///
+    /// message.receive: they may message you. message.send: you may message them. "in GROUP":
+    /// there only. "taken back": revoked, so a ticket or a group doesn't give it either. A ticket
+    /// you gave out that nobody has used yet is not listed: idfon keeps no record of those.
+    List {
+        /// Peer name, alias, id or endpoint id, or a 64-hex key
+        peer: Option<String>,
+    },
     /// Check a capability for a peer: `access check bob message.send`
     Check {
         /// Peer name, alias, id or endpoint id, or a 64-hex key
@@ -975,6 +985,17 @@ enum AccessCmd {
         subject: Option<String>,
         #[arg(long = "capability", hide = true)]
         capability_flag: Option<String>,
+    },
+    /// Take a capability back: `access revoke bob message.receive`
+    ///
+    /// It ends in groups you share too, and tickets you gave them for it stop working. `access
+    /// grant` gives it again. It holds on this device; your other devices keep what they have.
+    Revoke {
+        /// Peer name, alias, id or endpoint id, or a 64-hex key
+        peer: String,
+        /// Capabilities, as `idfon access list` shows them
+        #[arg(required = true, value_name = "CAPABILITY")]
+        capabilities: Vec<String>,
     },
     /// Make a ticket that lets PEER message you: `access ticket bob --expires 30d`
     Ticket(TicketArgs),
@@ -1022,8 +1043,9 @@ enum McpCmd {
         #[arg(long, value_name = "PEER")]
         to: String,
     },
-    /// Run idfon as an MCP server over stdio: every command is a tool
-    /// (`peer add` is `peer_add`); add to a client as `idfon mcp server`
+    /// Run idfon as an MCP server over stdio: commands are tools (`peer list`
+    /// is `peer_list`), except those that change who may reach you or
+    /// idfon's settings; add to a client as `idfon mcp server`
     Server,
     /// Set the local MCP server that inbound idfon/mcp/1 streams are spliced
     /// to (persisted; `IDFON_MCP_COMMAND` still overrides per process). Pass
@@ -2195,6 +2217,77 @@ fn run(mut cli: Cli) -> io::Result<()> {
             }
             Ok(())
         }
+        Command::Access(AccessCmd::List { peer }) => {
+            let key = peer
+                .as_deref()
+                .map(|reference| ux::peer_key(socket, identity, reference))
+                .transpose()?;
+            let response = call(socket, &rpc::AccessList { peer: key }, identity, cli.stdin_json)?;
+            if json || !response.ok {
+                return finish(response, json);
+            }
+            let lines = ux::access_lines(&ux::ok_result(response)?, ux::unix_now());
+            if lines.is_empty() {
+                match &peer {
+                    Some(reference) => println!("nothing was granted to {} yet", ux::peer_text(reference)),
+                    None => println!("nothing was granted to anyone yet"),
+                }
+            }
+            for line in lines {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        Command::Access(AccessCmd::Revoke { peer, capabilities }) => {
+            let key = ux::peer_key(socket, identity, &peer)?;
+            // Before the first: a mistyped name would say "revoked" and
+            // leave the right one standing.
+            let unknown: Vec<&String> = capabilities
+                .iter()
+                .filter(|name| known_capability(name).is_err())
+                .collect();
+            if !unknown.is_empty() {
+                let list = access_of(socket, identity, &key)?;
+                let held = |name: &str| {
+                    ["grants", "revoked"].iter().any(|part| {
+                        list[*part]
+                            .as_array()
+                            .is_some_and(|rows| rows.iter().any(|row| row["capability"] == name))
+                    })
+                };
+                if let Some(name) = unknown.into_iter().find(|name| !held(name)) {
+                    return Err(io::Error::other(format!(
+                        "{peer} has no capability {name:?}, so nothing was revoked; `idfon access list {peer}` \
+                         shows what they have"
+                    )));
+                }
+            }
+            let mut revoked = Vec::new();
+            for capability in &capabilities {
+                let request = rpc::AccessRevoke {
+                    peer: key.clone(),
+                    capability: capability.clone(),
+                };
+                let result = ux::ok_result(call(socket, &request, identity, cli.stdin_json)?)?;
+                let granted = result["granted"] == true;
+                if !json {
+                    println!(
+                        "revoked {capability} for {}{}",
+                        ux::peer_text(&peer),
+                        if granted {
+                            ""
+                        } else {
+                            " (they didn't have it; no ticket or group gives it now)"
+                        }
+                    );
+                }
+                revoked.push(json!({"capability": capability, "granted": granted}));
+            }
+            if json {
+                return print_result(json!({"peer": peer, "revoked": revoked}));
+            }
+            Ok(())
+        }
         Command::Mcp(McpCmd::Server) => {
             let mut globals = Vec::new();
             if let Some(profile) = &cli.profile {
@@ -2235,8 +2328,21 @@ fn run(mut cli: Cli) -> io::Result<()> {
                 .ok_or_else(|| io::Error::other("usage: idfon access ticket PEER [--expires 30d]"))?;
             let capability = args.capability.unwrap_or_else(|| "message.receive".into());
             note_unknown_capability(&capability);
+            let peer = ux::peer_key(socket, identity, &reference)?;
+            // Revoked beats every ticket: this one would do nothing.
+            let revoked = access_of(socket, identity, &peer).is_ok_and(|list| {
+                list["revoked"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["capability"] == capability.as_str()))
+            });
+            if revoked {
+                eprintln!(
+                    "note: you revoked {capability} for {reference}, so this ticket does nothing until \
+                     `idfon access grant {reference} {capability}`"
+                );
+            }
             let params = rpc::AccessTicket {
-                peer: ux::peer_key(socket, identity, &reference)?,
+                peer,
                 capabilities: vec![capability],
                 expires_at: args.expires,
                 conversation: args.conversation,
@@ -3065,6 +3171,14 @@ fn known_capability(name: &str) -> Result<(), String> {
          (--custom grants another program's own)",
         capability_names()
     ))
+}
+
+/// What one person may do, and what was taken back from them (`access.list`).
+fn access_of(socket: &str, identity: Option<&str>, key: &str) -> io::Result<Value> {
+    let request = rpc::AccessList {
+        peer: Some(key.to_owned()),
+    };
+    ux::ok_result(call(socket, &request, identity, false)?)
 }
 
 fn capability_names() -> String {

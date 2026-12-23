@@ -529,6 +529,80 @@ pub fn human_duration(duration: Duration) -> String {
     out
 }
 
+/// `access list` as text, one line for each person and place: `bob
+/// message.receive, message.send`. The id stands in for a name, and beside
+/// one that two people have.
+pub fn access_lines(list: &Value, now: u64) -> Vec<String> {
+    let text = |row: &Value, key: &str| row[key].as_str().map(str::to_owned);
+    let rows = |part: &str| list[part].as_array().cloned().unwrap_or_default();
+    let (grants, revoked) = (rows("grants"), rows("revoked"));
+    let shared = |name: &str, id: &str| {
+        grants
+            .iter()
+            .chain(&revoked)
+            .any(|row| row["name"] == name && row["subject"] != id)
+    };
+    let who = |row: &Value| {
+        let id = text(row, "subject").unwrap_or_else(|| "?".into());
+        let mut who = match text(row, "name") {
+            Some(name) if shared(&name, &id) => format!("{}  {id}", peer_text(&name)),
+            Some(name) => peer_text(&name),
+            None => peer_text(&id),
+        };
+        if let Some(identity) = text(row, "identity").filter(|identity| identity != "default") {
+            who.push_str(&format!(" (your {identity} card)"));
+        }
+        if row["blocked"] == true {
+            who.push_str(" (blocked)");
+        }
+        who
+    };
+    let until = |row: &Value, key: &str| text(row, key).and_then(|value| value.parse::<u64>().ok());
+    // (person, where, when) and the capabilities that share them, in order.
+    let mut lines: Vec<(String, Vec<String>)> = Vec::new();
+    let mut add = |line: String, capability: Option<String>| {
+        let capability = capability.unwrap_or_else(|| "?".into());
+        match lines.iter_mut().find(|(other, _)| *other == line) {
+            Some((_, capabilities)) => capabilities.push(capability),
+            None => lines.push((line, vec![capability])),
+        }
+    };
+    for row in &grants {
+        let place = match (text(row, "room_name"), text(row, "conversation")) {
+            (Some(name), _) => format!(" in {}:", peer_text(&name)),
+            (None, Some(room)) => format!(" in {}:", peer_text(&room)),
+            _ => String::new(),
+        };
+        let starts = until(row, "active_at").map(|at| format!(" in {}", days(at.saturating_sub(now))));
+        let ends = until(row, "expires_at").map(|at| format!(" for {} more", days(at.saturating_sub(now))));
+        let when = format!("{}{}", starts.unwrap_or_default(), ends.unwrap_or_default());
+        add(format!("{}\0{place}\0{when}", who(row)), text(row, "capability"));
+    }
+    for row in &revoked {
+        add(format!("{}\0\0 taken back", who(row)), text(row, "capability"));
+    }
+    lines
+        .into_iter()
+        .map(|(line, capabilities)| {
+            let mut parts = line.split('\0');
+            let mut part = || parts.next().unwrap_or_default();
+            let (who, place, when) = (part(), part(), part());
+            format!("{who} {place} {}{when}", capabilities.join(", "))
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// A time left, to the day once it is days: `29d`, `3h20m`.
+fn days(secs: u64) -> String {
+    if secs >= 2 * 86_400 {
+        format!("{}d", secs / 86_400)
+    } else {
+        human_duration(Duration::from_secs(if secs >= 60 { secs / 60 * 60 } else { secs }))
+    }
+}
+
 /// Seconds since the epoch.
 pub fn unix_now() -> u64 {
     SystemTime::now()
@@ -859,6 +933,45 @@ pub(crate) mod tests {
         assert_eq!(kept.ids.len(), TAKEN_KEPT);
         assert!(!kept.has(&event("old-0")) && kept.has(&event("old-1")) && kept.has(&event("newest")));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rights_read_one_line_per_person_and_place() {
+        use serde_json::json;
+        let now = 1_000_000;
+        let grant = |name: &str, id: &str, capability: &str, more: Value| {
+            let mut row = json!({"identity": "default", "subject": id, "capability": capability});
+            if !name.is_empty() {
+                row["name"] = name.into();
+            }
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            row
+        };
+        let list = json!({
+            "grants": [
+                grant("Bob", "b", "message.receive", json!({})),
+                grant("Bob", "b", "message.send", json!({})),
+                grant("Bob", "b", "screen.read", json!({"expires_at": (now + 7265).to_string()})),
+                grant("Bob", "b", "message.receive", json!({"conversation": "r_1", "room_name": "Crew"})),
+                grant("Cy", "c1", "message.send", json!({"blocked": true})),
+                grant("Cy", "c2", "message.send", json!({"identity": "anonymous"})),
+                grant("", "dddd", "resource.read", json!({"expires_at": (now + 30 * 86_400).to_string()})),
+            ],
+            "revoked": [grant("Bob", "b", "mcp.transport", json!({}))],
+        });
+        assert_eq!(
+            access_lines(&list, now),
+            [
+                "Bob  message.receive, message.send",
+                "Bob  screen.read for 2h1m more",
+                "Bob  in Crew: message.receive",
+                "Cy  c1 (blocked)  message.send",
+                "Cy  c2 (your anonymous card)  message.send",
+                "dddd  resource.read for 30d more",
+                "Bob  mcp.transport taken back",
+            ]
+        );
+        assert!(access_lines(&json!({"grants": [], "revoked": []}), now).is_empty());
     }
 
     #[test]

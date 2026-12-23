@@ -33,9 +33,6 @@ pub enum Rule {
     Publish,
     /// Is written.
     Save,
-    /// Is read on this computer only; nothing of it leaves or is printed. The
-    /// argument may be something else than a file (`peer add` takes a link).
-    Read,
 }
 
 /// Every tool argument that names a local file. An argument missing here
@@ -52,10 +49,6 @@ pub const FILE_ARGS: &[(&str, &str, Rule)] = &[
     ("answer", "out", Rule::Save),
     ("contact_export", "out", Rule::Save),
     ("fetch", "out", Rule::Save),
-    // Adds the contacts in a vCard: a file without one is an error that
-    // doesn't quote it.
-    ("contact_import", "file", Rule::Read),
-    ("peer_add", "input", Rule::Read),
 ];
 
 /// No answer in this long is a no.
@@ -166,10 +159,6 @@ impl<P: People> Files<P> {
                 Some(_) => return Err(format!("{name} must be a path")),
             };
             let path = match rule {
-                Rule::Read => match self.card(&raw) {
-                    Some(path) => path,
-                    None => continue,
-                },
                 // Stdin, which a tool call doesn't have.
                 _ if raw.is_empty() || raw == "-" => return Err("no data on stdin; pass a file's path".into()),
                 Rule::Save => {
@@ -215,15 +204,6 @@ impl<P: People> Files<P> {
     /// `raw` as an absolute path: relative ones are in the folder.
     fn absolute(&self, raw: &str) -> Result<PathBuf, String> {
         Ok(self.root()?.join(expand(raw, self.home.as_deref())))
-    }
-
-    /// The contact card in the folder that `raw` names, such as the one
-    /// `contact_export` just saved. Anything else `raw` can be stays as given.
-    fn card(&self, raw: &str) -> Option<PathBuf> {
-        let path = self.absolute(raw).ok().filter(|path| path.is_file())?;
-        let is_card = raw.to_ascii_lowercase().ends_with(".vcf")
-            || fs::read_to_string(&path).is_ok_and(|text| text.contains("BEGIN:VCARD"));
-        is_card.then_some(path)
     }
 
     /// A file to share: its real path (links and `..` resolved) and size.
@@ -290,7 +270,7 @@ impl<P: People> Files<P> {
                         .into(),
                 ))
             }
-            // Contacts can be renamed and replaced by a tool call; an id can't.
+            // A name can go to another contact; an id can't.
             Some(peer) if !is_id(peer) => {
                 return Err(refused(format!(
                     "`ask.peer` names a contact instead of holding its id. The user can run `idfon config set \
@@ -500,28 +480,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.base);
         }
-    }
-
-    /// `contact_export` saves `carol.vcf` in the folder; the import that
-    /// names it the same way must find it there.
-    #[test]
-    fn a_card_in_the_folder_is_found_by_its_name() {
-        let setup = Setup::new(None, false);
-        let card = "BEGIN:VCARD\nFN:Carol\nEND:VCARD\n";
-        fs::write(setup.dir().join("carol.vcf"), card).unwrap();
-        fs::write(setup.dir().join("dave"), card).unwrap();
-        fs::write(setup.dir().join("bob"), "not a card").unwrap();
-        for (tool, arg) in [("contact_import", "file"), ("peer_add", "input")] {
-            for name in ["carol.vcf", "dave"] {
-                let checked = setup.check(tool, json!({ arg: name })).unwrap();
-                assert_eq!(checked[arg], json!(setup.dir().join(name)), "{tool}");
-            }
-            // A link, an id, a path elsewhere: as given, and nobody is asked.
-            for other in ["bob", "idfon://add/eyJ2IjoxfQ", BOB, "/tmp/other.vcf", "missing.vcf"] {
-                assert_eq!(setup.check(tool, json!({ arg: other })).unwrap()[arg], other, "{tool}");
-            }
-        }
-        assert!(setup.asked().is_empty());
     }
 
     #[test]

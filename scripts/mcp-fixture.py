@@ -370,9 +370,7 @@ def check_files(call, binary, socket, phone_socket, files_dir, outside):
     assert not is_error, text
     # A phone that can't get the question, or send its answer: how to fix it.
     for capability in ("message.send", "message.receive"):
-        shown = json.loads(cli(binary, socket, "peer", "show", "phone", "--json"))
-        params = {"subject": shown["result"]["peer"]["id"], "capability": capability}
-        cli(binary, socket, "rpc", "access.revoke", json.dumps(params))
+        cli(binary, socket, "access", "revoke", "phone", capability)
         is_error, text = call("send", {"peer": "bob", "file": outside})
         assert is_error and "nobody was asked" in text and "idfon access grant" in text, text
         cli(binary, socket, "access", "grant", "phone")
@@ -383,15 +381,11 @@ def check_files(call, binary, socket, phone_socket, files_dir, outside):
     assert not is_error, text
     assert len(seen) == 2 and all(outside in card["subtitle"] for card in seen.values()), seen
     # Another contact given the phone's name can't answer for it.
-    for name, arguments in (
-        ("peer_update", {"ref": "phone", "name": "old-phone"}),
-        ("peer_update", {"ref": "bob", "name": "phone"}),
-    ):
-        is_error, text = call(name, arguments)
-        assert not is_error, text
+    cli(binary, socket, "peer", "update", "phone", "--name", "old-phone")
+    cli(binary, socket, "peer", "update", "bob", "--name", "phone")
     is_error, text = with_answer("deny", "put", {"file": outside})
     assert is_error and "denied by old-phone" in text, text
-    call("peer_update", {"ref": "phone", "name": "bob"})
+    cli(binary, socket, "peer", "update", "phone", "--name", "bob")
 
     # Saves: in the folder, on a new name.
     is_error, ticket = call("put", {"file": "blob.txt"})
@@ -406,15 +400,8 @@ def check_files(call, binary, socket, phone_socket, files_dir, outside):
     is_error, text = call("get", {"ticket": ticket, "out": outside})
     assert is_error and "saved only in" in text, text
     assert open(outside).read() == before, "a refused save left the file alone"
-    # A card saved in the folder is read back by the same name.
     is_error, text = call("contact_export", {"peer": "carol", "out": "carol.vcf"})
     assert not is_error, text
-    for name, arguments in (
-        ("contact_import", {"file": "carol.vcf"}),
-        ("peer_add", {"input": "carol.vcf", "name": "carol"}),
-    ):
-        is_error, text = call(name, arguments)
-        assert not is_error, (name, text)
 
 
 def children(pid):
@@ -467,10 +454,15 @@ def run_server_drive(binary, socket, phone_socket, files_dir, outside):
 
         listing = request({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         tools = {tool["name"]: tool for tool in listing["result"]["tools"]}
-        for name in ("send", "inbox", "peer_list", "put", "card_send", "ask", "request_accept"):
+        for name in ("send", "inbox", "peer_list", "put", "card_send", "ask", "access_list"):
             assert name in tools, (name, sorted(tools))
-        for name in ("shutdown", "mcp_server"):
+        # Who can reach the user is theirs to change: asked for anyway, it
+        # doesn't run, and the answer names the command.
+        for name in ("peer_add", "request_accept", "access_grant", "access_revoke", "room_add", "rpc", "shutdown"):
             assert name not in tools, name
+            params = {"name": name, "arguments": {}}
+            refused = request({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params})
+            assert "only the user runs" in refused["error"]["message"], refused
         assert "follow" not in tools["inbox"]["inputSchema"]["properties"], tools["inbox"]
 
         # Conformance: missing required `_meta` -> -32602; wrong version -> -32022.

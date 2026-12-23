@@ -190,6 +190,22 @@ echo "$S" | jq -e '.ok == false and (.error.message | contains("message.receive"
 S=$(Q "$A" access check --subject "$B_PID" --capability message.receive --json)
 echo "$S" | jq -e '.result.allowed == false' >/dev/null
 echo "PASS: access grant refuses a misspelt capability, naming the known ones"
+# Who may do what, and taking it back.
+Q "$A" access grant bob screen.read --json >/dev/null
+Q "$A" access list bob | grep -q '^bob  .*message\.send.*screen\.read'
+S=$(Q "$A" access list --json)
+echo "$S" | jq -e '[.result.grants[] | select(.name == "bob") | .capability] | index("screen.read") != null' >/dev/null
+Q "$A" access revoke bob screen.read | grep -q '^revoked screen\.read for bob$'
+S=$(Q "$A" access check bob screen.read --json)
+echo "$S" | jq -e '.result.allowed == false' >/dev/null
+Q "$A" access list bob | grep -q '^bob  screen\.read taken back$'
+echo "PASS: access list and revoke"
+S=$(Q "$A" access revoke bob messge.send --json || true)
+echo "$S" | jq -e '.ok == false and (.error.message | contains("messge.send"))' >/dev/null
+echo "PASS: access revoke refuses a misspelt capability"
+Q "$A" access revoke bob resource.read | grep -q "didn't have it"
+Q "$A" access ticket bob --capability resource.read 2>&1 >/dev/null | grep -q 'you revoked resource.read for bob'
+echo "PASS: a ticket for something revoked says it does nothing"
 # Grants resolve PEER to a saved peer and key on its peer id, which is what the
 # daemon's checks look up.
 S=$(Q "$A" access grant bob vendor.by.name --custom --json)

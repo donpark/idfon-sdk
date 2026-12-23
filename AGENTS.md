@@ -36,20 +36,20 @@ From the security review of 2026-11-26 (idfon-home
 fetched pages) reaches models through every agent and tool here, so treat any
 model-chosen value as attacker-chosen.
 
-- **A new CLI command is an MCP tool automatically.** `idfon mcp server`
-  generates its tools from the clap definitions. Before adding a command,
-  decide whether a prompt-injected model may run it: a command that
-  reconfigures the daemon, grants capabilities, serves or publishes local
-  files, writes to a caller-chosen path, or sends stored tokens goes in
-  `EXCLUDED` in `crates/idfon-cli/src/mcp_server.rs` (or waits for an
-  out-of-model approval). `rpc`, `config set`/`unset`, `provider`, `gateway`
-  `contact invite` (a link that adds whoever opens it as a contact), `room add`,
-  `room remove`, `peer block` and both `unblock`s are excluded,
-  and `REFUSED_CAPABILITIES` keeps `mcp.transport` out of
-  `access grant`/`ticket`: together they once handed a peer `sh -c`. Tests:
-  `every_command_is_a_tool_except_the_excluded`,
-  `tools_cannot_grant_mcp_transport`; never delete an entry from their lists to
-  make a test pass.
+- **AI tools are an approved list.** `idfon mcp server` offers the commands in
+  `TOOLS` (`crates/idfon-cli/src/mcp_server.rs`) and nothing else, so a new
+  command is no tool until it is added there. Add one only if a
+  prompt-injected model may run it: it reads, or it speaks to people who are
+  contacts already. Never one that changes who may reach the user or whom a
+  name reaches (contacts, devices, requests, blocks, groups, grants, tickets,
+  invites), reconfigures the daemon, writes to a caller-chosen path or sends
+  stored tokens: `rpc mcp.configure` with a grant of `mcp.transport` once
+  handed a peer `sh -c`, and `peer add` then `send` sent anything to anyone. A
+  new *flag* on a listed command is offered at once: ask the same of it. Tests:
+  `every_command_is_a_tool_or_left_out_on_purpose` (fails until a new command
+  is in one of its two lists), `a_new_command_is_not_a_tool`,
+  `tools_cannot_change_who_may_reach_you`; never move a name between their
+  lists to make a test pass.
 - **A tool call reaches files only through `mcp_files`.** `idfon mcp server`
   shares files from one folder (`mcp.files_dir`) and asks the user's phone
   about any other; it saves only in that folder, never over a file; `publish`

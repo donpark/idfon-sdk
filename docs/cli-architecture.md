@@ -86,16 +86,17 @@ The CLI is judged by how easily an agent uses it from the skill alone
   `skills/idfon/SKILL.md` as built into this version (`include_str!`), so an
   installed CLI never disagrees with its guide.
 - **`idfon mcp server`** speaks MCP over stdio (`2026-07-28`, and the older
-  `initialize` handshake). Tools are generated from the clap definitions, so
-  every command is one (`peer add` → `peer_add`, flags → arguments) and the
-  MCP surface cannot fall behind the CLI. A call runs the same binary and
-  returns its output; `mcp …`, `shutdown`, `skill` and `--follow` are left out
-  (they block or are the server itself), and so are `rpc`, `config set`/`unset`,
-  `provider` and `gateway`, which reconfigure the daemon, and `contact invite`,
-  whose link makes whoever opens it a contact. Tool calls also
-  cannot grant or ticket `mcp.transport`. Peer text reaches the model through
-  the tools, so any call may be a prompt injection; these stay terminal-only.
-  The skill is the server's instructions. Code:
+  `initialize` handshake). The commands on its list (`TOOLS`) are tools,
+  generated from the clap definitions (`card send` → `card_send`, flags →
+  arguments); a new command is none until it is added. A call runs the same
+  binary and returns its output. Peer text reaches the model through the
+  tools, so any call may be a prompt injection: the list has what reads and
+  what speaks to existing contacts. What changes who may reach the user
+  (contacts, requests, blocks, groups, grants, tickets, invites) or the daemon
+  (`rpc`, `config set`/`unset`, `provider`, `gateway`, `mcp …`, `shutdown`)
+  stays terminal-only, and asking for it is an error that names the command
+  the user can run. `--follow` is left out (it blocks). The skill is the
+  server's instructions. Code:
   `crates/idfon-cli/src/mcp_server.rs`.
 - **Files under `idfon mcp server`** (`crates/idfon-cli/src/mcp_files.rs`):
   tools get one folder, `mcp.files_dir` (default `~/idfon-files`; relative
@@ -106,13 +107,12 @@ The CLI is judged by how easily an agent uses it from the skill alone
   | share a file (`send`, `put`, `call`, `live_publish`) | goes | asks |
   | save one (`get`, `recv`, `answer`, `live_watch`, `fetch`, `contact_export`) | on a new name only | refused |
   | `publish` | asks | asks |
-  | read a contact card (`contact_import`, `peer_add`) | by its name | as given |
 
   "Asks" is an `idfon ask` card to `ask.peer` with the real path, the size and
   the recipient: one Allow is for one call; deny, no answer in 2 minutes or no
   `ask.peer` is a no. The approver must be set by id (`config set ask.peer
-  NAME` saves the id), because a tool call can rename contacts, and only an
-  answer signed by that id counts. `publish` has no `url` or `token` here.
+  NAME` saves the id), because another contact can be given its name, and only
+  an answer signed by that id counts. `publish` has no `url` or `token` here.
   `FILE_ARGS` holds each argument's rule; a new file argument without one
   fails `every_file_argument_has_a_rule`. An agent with a shell can run the CLI
   itself: these limits are for the server's tools only. (With `json: true` and
