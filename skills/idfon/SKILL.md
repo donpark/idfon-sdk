@@ -147,5 +147,6 @@ that helps (with `--json`: `error.message` and `error.next`). Common ones:
 - `idfon rpc METHOD '{json}'` calls any daemon method directly.
 - `idfon config show | set KEY VALUE | unset KEY` manage settings (env var wins over `~/.idfon/config.toml`); `--profile NAME` runs a separate daemon.
 - `idfon skill` prints this guide for the installed version. `idfon mcp server`
-  runs idfon as an MCP server: each command is a tool (`peer add` → `peer_add`).
+  runs idfon as an MCP server: each command is a tool (`peer add` → `peer_add`),
+  except those that change settings, who is in a group, or who is blocked.
 - `idfon <command> --help` lists every flag.
