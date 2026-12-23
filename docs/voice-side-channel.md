@@ -322,6 +322,15 @@ to the cascade.
   observable. This is well inside the N1 budget; the voice hops, not this
   resolver, dominate end-to-end.
 
+> **Removed 2026-12-23.** Parts of the phases below were built and never used
+> by an app or an agent: the stub engine and its offline gate (P1),
+> `ListenSession` (P2), the model registry, `voice.speak` authorizer,
+> deterministic director, audit log and `VoiceService` (P3), the arbiter,
+> barge-in modes and counters, and the pending-approval exemption (P5), and the
+> listening-test bar (P7). They are in the git history before that date. What
+> runs is the provider seam, streaming, `is_cancellable`, `EchoSuppressor`, and
+> the cascade in `crates/idfon-voice-agent/src/cascade.rs`.
+
 ### P1 implementation
 
 - **Seam** (`crates/idfon-voice`, no engine deps): `VoiceEngine` is a stateless
@@ -331,13 +340,6 @@ to the cascade.
   `SttSession` returns `Partial`/`Final` events; `Endpointer` reports
   `SpeechStarted`/`SpeechEnded`. `AudioFormat`/`PcmChunk`/WAV wrapping are
   provider-neutral.
-- **Stub** (`StubVoiceEngine`): deterministic and offline — STT transcribes
-  nothing, TTS emits silence whose length tracks the text, and the endpointer
-  uses the same energy gate the call path already uses. For tests and the
-  offline gate only; never a production default.
-- **Offline gate**: `scripts/voice-pipeline-check.sh` runs
-  `cargo run --offline -p idfon-voice --example pipeline` (text → PCM → WAV)
-  and validates the WAV. No network, no credentials.
 
 ### P2 implementation
 
@@ -476,9 +478,8 @@ to the cascade.
 - **Native G2P** (`idfon-voice/src/g2p.rs`): `normalize_for_speech` turns
   written numbers into spoken English cardinals/decimals (`42` → `forty-two`,
   `3.14` → `three point one four`) before TTS, so the bundled default voice has
-  no LGPL `num2words` dependency. It is applied in `synthesize_to_wav` and
-  `VoiceService::speak_turn` (the audit keeps the original agent text), and
-  `scripts/voice-pipeline-check.sh` asserts the normalization.
+  no LGPL `num2words` dependency. The cascade applies it
+  before speech.
 - **Rust seam bridge** (`idfon-voice/src/apple_ffi.rs` +
   `crates/iroh-c-ffi/src/voice.rs` + `ios/Idfon/OnDeviceVoiceBridge.swift`):
   the app registers its Swift engine's C functions with `idfon_voice_set_bindings`,
@@ -947,9 +948,8 @@ Tracked on GitHub: epic **#17**, phases **#18–#25** (`donpark/idfon-legacy`).
   dropped spoken readback; Eve overhead measured (§P0 implementation). This is
   decision #1.
 - **P1 — provider seam.** **Implemented** (2026-10-01): `crates/idfon-voice`
-  defines `VoiceEngine` (STT + TTS + endpointing sessions) with a
-  deterministic `StubVoiceEngine`; `scripts/voice-pipeline-check.sh` runs the
-  text → PCM → WAV gate offline (§P1 implementation).
+  defines `VoiceEngine` (STT + TTS + endpointing sessions)
+  (§P1 implementation).
 - **P2 — listen.** **Implemented** (2026-10-01): `ListenSession` maps caller
   audio to replaceable partials and a final-once turn event with one
   authoritative endpointer (client or service); the holder gates voice to 1:1
@@ -974,7 +974,7 @@ Tracked on GitHub: epic **#17**, phases **#18–#25** (`donpark/idfon-legacy`).
   loop's F6 wiring (`cascade.rs`). macOS AEC is opt-in (`IDFON_MACOS_AEC=1`) and verified with AirPods Pro.
 - **P6 — on-device.** **Apple-native path implemented + verified** (2026-10-01):
   `AVSpeechSynthesizer`/`SFSpeechRecognizer` on-device round trip verified on an
-  iPhone 16; native G2P landed and is covered by the pipeline check. MLX model
+  iPhone 16; native G2P landed. MLX model
   engines and remote fallback remain optional/deferred.
 - **P7 — optional engines.** **Done** (2026-10-01): stay on cascade STT/TTS
   (no full-duplex engine now); the LLM/AFM director stays deferred until

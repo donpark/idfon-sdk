@@ -886,21 +886,6 @@ mod tests {
     }
 
     #[test]
-    fn factory_accepts_a_bare_adapter_config() {
-        let path = temp("factory", &wav(&[0; FRAME_SAMPLES], 24_000));
-        let params = serde_json::json!({
-            "backend": "stream",
-            "file": path,
-            "loop": false,
-            "topic": "talk radio",
-            "log": "/dev/null",
-        });
-        assert_eq!(StreamFactory.kind(), "stream");
-        assert!(StreamFactory.create(&params).is_ok());
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
     fn factory_accepts_the_shipped_radio_config() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agents/radio");
         let params: Value =

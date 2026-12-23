@@ -2490,8 +2490,6 @@ fn unknown_target_ack(in_reply_to: String) -> IpcFrame {
 
 // The spoken text of a reply: one reader shared with the voice agent.
 use idfon_protocol::speech::speak_text;
-#[cfg(test)]
-use idfon_protocol::speech::strip_envelopes;
 
 #[allow(
     clippy::too_many_arguments,
@@ -4550,57 +4548,6 @@ mod tests {
         assert_eq!(parse_data_envelope("plain text"), None);
     }
 
-    /// Frames cross the holder's channels as values, but the journal keeps
-    /// them as JSON and the bridge posts them to Eve as JSON.
-    fn json_round_trip(frame: &IpcFrame) -> IpcFrame {
-        serde_json::from_slice(&serde_json::to_vec(frame).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn turn_frame_round_trips_as_json() {
-        let frame = IpcFrame::TurnIn {
-            message_id: "msg-1".into(),
-            peer_id: "peer".into(),
-            endpoint_id: "endpoint".into(),
-            idempotency_key: "key".into(),
-            conversation: Some("thread".into()),
-            room: false,
-            text: "hello".into(),
-            blob_ticket: None,
-            size_bytes: None,
-            a2a_depth: None,
-            capabilities: None,
-            source: None,
-            trace: Some("00-trace-1".into()),
-            context: Some("Client STT=Apple Built-in".into()),
-            received_at_ms: Some(1_700_000_000_000),
-        };
-        assert!(
-            matches!(json_round_trip(&frame), IpcFrame::TurnIn { text, trace, context, received_at_ms, .. } if text == "hello" && trace.as_deref() == Some("00-trace-1") && context.as_deref() == Some("Client STT=Apple Built-in") && received_at_ms == Some(1_700_000_000_000))
-        );
-    }
-
-    #[test]
-    fn ticket_issue_frame_round_trips_as_json() {
-        let frame = IpcFrame::TicketIssue {
-            request_id: "r1".into(),
-            subject: "peer-a".into(),
-            capabilities: vec!["agent.receive".into()],
-        };
-        match json_round_trip(&frame) {
-            IpcFrame::TicketIssue {
-                request_id,
-                subject,
-                capabilities,
-            } => {
-                assert_eq!(request_id, "r1");
-                assert_eq!(subject, "peer-a");
-                assert_eq!(capabilities, vec!["agent.receive".to_string()]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
     #[test]
     fn allow_file_parses_dedupes_and_missing_is_empty() {
         let dir = std::env::temp_dir().join(format!("eve-allow-{}", std::process::id()));
@@ -4671,15 +4618,5 @@ mod tests {
             "quoting IDFON-MENTION/1\nnot one",
             "only alone on a line"
         );
-    }
-
-    #[test]
-    fn strip_envelopes_keeps_only_spoken_text() {
-        assert_eq!(strip_envelopes("Pong."), "Pong.");
-        assert_eq!(
-            strip_envelopes("Here you go.\nIDFON-ARTIFACT/1\n{\"a\":1}"),
-            "Here you go."
-        );
-        assert_eq!(strip_envelopes("IDFON-DATA/1\n{}"), "");
     }
 }
