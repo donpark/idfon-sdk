@@ -148,12 +148,18 @@ The channel-local address maps a conversation to a durable session:
 
 - **address** = the sender's verified `peer_id`, optionally scoped by a
   `conversation` token for multiple threads per peer. Peers share a session
-  only in a room whose roster (`IDFON-GROUP/1`) lists the sender and the agent
-  (`extension/session-address.ts`); without the roster each gets their own.
-  An invite is not a turn, except the one that adds the agent, which reads "I
-  added you to the group "Trip" (2 other members)."; renames, photos and new
-  members only update the roster. A member the invite doesn't mention stays
-  until its `removed` names them (`crates/eve-idfon/src/rooms.rs`).
+  only in a group both the sender and the agent are in
+  (`extension/session-address.ts`); anywhere else each gets their own.
+- **Groups**: the holder keeps its own copy of the state each group's members
+  share (`IDFON-GROUP/2`, idfon-core `docs/protocol.md` "Groups";
+  `crates/eve-idfon/src/rooms.rs`), saved in `<home>/groups/`. Whoever may
+  write to the agent (a ticket it issued) may add it to a group; from then on
+  anyone in the group changes it. A state is not a turn, except the one that
+  adds the agent, which reads "I added you to the group "Trip" (2 other
+  members)."; renames, photos and new members are not. A message in the group
+  from someone who is out is refused for good, and from someone the state
+  does not name for now; the agent's reply to someone taken out meanwhile is
+  dropped. When a member's copy differs, the holder sends its own.
 - One peer (or peer+conversation) ↔ one Eve `sessionId`, persisted by the
   channel so follow-ups resume the same durable conversation.
 - `turnPolicy` (Eve's `steer`/`queue`) decides what happens when a message

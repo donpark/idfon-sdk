@@ -1,103 +1,206 @@
-//! Room membership: the voice 1:1 gate (P2, epic #17) and which room reply
-//! targets the holder keeps (journal.rs).
+//! Who is in a group, and so who the agent hears and answers in it.
 //!
-//! Voice is **1:1 only**. `conversation` alone cannot decide this: a threaded
-//! 1:1 also sets it (`docs/chatrooms.md`), so the holder decides by
-//! **membership**: a conversation with two or more other members is a room.
+//! A **group** (`r_` and 32 hex digits) has a state its members share, an
+//! `IDFON-GROUP/2` message (idfon-core `docs/protocol.md` "Groups"). The
+//! holder has no daemon, so it keeps its own copy of each group it is in
+//! ([`idfon_core::group`]), merges what members send, and saves it in its
+//! home (`groups/<id>.json`). [`RoomRegistry::judge`] is the gate every
+//! message in a group passes, and the only place a copy changes.
 //!
-//! The authority is the room's roster as its members announce it: the
-//! `IDFON-GROUP/1` invite (idfon-core `docs/chat-envelopes.md`) that a
-//! member's app sends 1:1 to every member, the agent included, whenever the
-//! group is created or changes. The agent has no daemon, so there is no
-//! `room.get` to read and nothing to poll: a roster is refreshed when an
-//! invite arrives, accepted for a known room only from a current member, and
-//! saved in the holder's home (`rooms.json`) so a restart keeps it. Time never
-//! trims a roster: a member stays until an invite takes them out
-//! ([`GroupInvite::removed`]).
+//! **Who is believed.** About a group the holder is in: whoever is in it, by
+//! the holder's own copy. About one it is not in: whoever the holder admits,
+//! i.e. the message carries a capability ticket the holder issued (to the
+//! sender, or its public one) and passes the allow list. An app asks its
+//! contact list here; a holder has none, and its ticket is what makes someone
+//! a contact of the agent. So anyone who may write to the agent may add it to
+//! a group, and nobody else.
 //!
-//! Fallback, for a room whose invite the holder never got (made before this
-//! build, or by a client that sends none): distinct senders seen, each for
-//! [`MEMBER_IDLE`] after their last message. With a roster, a sender it does
-//! not list still counts while recent (the roster may be behind), so the
-//! gate errs toward "room".
+//! Every other conversation (an open topic, a thread in a 1:1 chat) has no
+//! state and no gate. Voice is **1:1 only**, and a threaded 1:1 sets
+//! `conversation` too, so there a second recent sender makes it a room.
 
 use std::{
-    collections::{BTreeSet, HashMap},
-    fs::OpenOptions,
+    collections::HashMap,
+    fs::{DirBuilder, OpenOptions},
     io::Write,
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use idfon_core::group::{ceiling, GroupState};
 use serde::{Deserialize, Serialize};
 
-/// How long a sender seen in a room without a roster counts as a member
-/// after their last message.
+/// How long a sender seen in a conversation that is no group counts as being
+/// in it after their last message.
 pub const MEMBER_IDLE: Duration = crate::journal::MAX_TARGET_AGE;
-/// Rosters kept; past it the one heard from longest ago is dropped (its
-/// room falls back to senders seen).
-pub const MAX_ROOMS: usize = 1024;
-/// The largest roster accepted; a larger invite is ignored.
-pub const MAX_ROSTER: usize = 1024;
-const ROSTERS_FILE: &str = "rooms.json";
-const ROSTERS_VERSION: u32 = 1;
-const GROUP_HEADER: &str = "IDFON-GROUP/1";
+/// The groups the holder is in, and their size as JSON: in all, and for each
+/// person who brought it into them, so nobody can push out someone else's.
+/// Past either, the group heard from longest ago is dropped; a message in it
+/// brings it back ([`Verdict::answer`]).
+const MAX_GROUPS: usize = 512;
+const MAX_BYTES: usize = 128 * 1024 * 1024;
+const MAX_GROUPS_PER_ADDER: usize = 32;
+const MAX_BYTES_PER_ADDER: usize = 16 * 1024 * 1024;
+/// The groups the holder is out of whose last word on it is kept.
+const MAX_LEFT: usize = 256;
+/// A state goes to one sender about one group at most this often.
+const ANSWER_EVERY: Duration = Duration::from_secs(60);
+/// The groups one sender is answered about within [`ANSWER_EVERY`], and
+/// whose last answer is remembered; and the senders.
+const MAX_ANSWERS_PER_SENDER: usize = 32;
+const MAX_ANSWERED: usize = 1024;
+/// A digest is 16 hex digits; more of a sender's is not kept.
+const DIGEST_CHARS: usize = 16;
 
-/// A room's members as its latest accepted invite listed them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Roster {
-    /// Every member but the holder.
-    members: BTreeSet<String>,
-    /// Whether the invite listed the holder (false: it was removed).
-    listed: bool,
-    /// When the invite arrived (Unix ms): the eviction order past
-    /// [`MAX_ROOMS`].
+const GROUPS_DIR: &str = "groups";
+const FILE_VERSION: u32 = 1;
+
+/// The holder's copy of a group; once out of it, only the fact it went out
+/// by, which an older state must not undo ([`GroupState::only`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Group {
+    version: u32,
+    state: GroupState,
+    /// Whose state brought the holder in.
+    from: String,
+    /// When a member was last heard here (Unix ms): what is dropped first.
     at_ms: u64,
+    /// Of `state`, as are `bytes`.
+    #[serde(skip)]
+    digest: String,
+    #[serde(skip)]
+    bytes: usize,
 }
 
-#[derive(Serialize, Deserialize)]
-struct RostersFile {
-    version: u32,
-    rooms: HashMap<String, Roster>,
+impl Group {
+    fn new(state: GroupState, from: String, at_ms: u64) -> Self {
+        Self {
+            version: FILE_VERSION,
+            digest: state.digest(),
+            bytes: serde_json::to_vec(&state).map_or(0, |json| json.len()),
+            state,
+            from,
+            at_ms,
+        }
+    }
+
+    /// Whether the holder is in it (out of it, the state names nobody in).
+    fn held(&self) -> bool {
+        self.state.members().next().is_some()
+    }
+}
+
+/// The last answer to one sender about one group.
+struct Answer {
+    at: Instant,
+    ours: String,
+    theirs: String,
 }
 
 #[derive(Default)]
-struct Rosters {
+struct Groups {
     /// Where they are saved; `None` keeps them in memory (tests).
-    path: Option<PathBuf>,
-    rooms: HashMap<String, Roster>,
+    dir: Option<PathBuf>,
+    all: HashMap<String, Group>,
+    /// By sender, then group.
+    // carried-state: scope=peer, ends=an answer that did not arrive or a dropped group forgets its entry; past MAX_ANSWERS_PER_SENDER or MAX_ANSWERED the oldest goes
+    answered: HashMap<String, HashMap<String, Answer>>,
 }
 
-impl Rosters {
-    /// Drops the rosters heard from longest ago past [`MAX_ROOMS`].
-    fn evict(&mut self) -> usize {
-        let mut evicted = 0;
-        while self.rooms.len() > MAX_ROOMS {
-            let Some(oldest) = self
-                .rooms
-                .iter()
-                .min_by_key(|(_, roster)| roster.at_ms)
-                .map(|(id, _)| id.clone())
-            else {
-                break;
-            };
-            self.rooms.remove(&oldest);
-            evicted += 1;
+/// What a sender's message in a group says about it.
+pub struct Said<'a> {
+    pub group: &'a str,
+    pub sender: &'a str,
+    /// The state, when the message is one.
+    pub state: Option<&'a GroupState>,
+    /// The digest of the sender's copy, from the envelope.
+    pub digest: Option<&'a str>,
+    /// The holder admits the sender ("Who is believed" above).
+    pub admitted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// The sender is out of the group: for good.
+    Out,
+    /// The sender, or the group, is not known yet: they may try again.
+    NotYet,
+}
+
+/// What a message in a group gets.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Verdict {
+    pub refused: Option<Refusal>,
+    /// The holder was added by this message: what the agent is told of it.
+    pub joined: Option<String>,
+    /// A state to send the sender, as message text: the holder's copy when
+    /// theirs differs, the fact it is out by when theirs still has it in, or
+    /// an empty one that asks for theirs.
+    pub answer: Option<String>,
+}
+
+impl Verdict {
+    fn refused(refusal: Refusal, answer: Option<String>) -> Self {
+        Self {
+            refused: Some(refusal),
+            joined: None,
+            answer,
         }
-        evicted
+    }
+}
+
+/// `r_` and 32 lowercase hex digits. Safe as a file name.
+pub fn is_group(conversation: &str) -> bool {
+    conversation
+        .strip_prefix("r_")
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// A copy that says nothing yet.
+fn empty(group: &str) -> GroupState {
+    GroupState {
+        id: group.into(),
+        ..GroupState::default()
+    }
+}
+
+/// The turn for being added to a group, in the sender's words: the message
+/// it stands for. `None` when nobody said so: a room from before group state.
+fn joined_note(state: &GroupState, me: &str, sender: &str) -> Option<String> {
+    let by = state.people.get(me)?.stamp.by.as_str();
+    let added = match by {
+        "" => return None,
+        by if by == sender => "I added you to",
+        _ => "You were added to",
+    };
+    let name = state.name.v.as_deref().unwrap_or_default();
+    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
+    let group = if name.is_empty() {
+        "a group".into()
+    } else {
+        format!("the group \"{name}\"")
+    };
+    let members = match state.members().count() - 1 {
+        1 => "1 other member".into(),
+        others => format!("{others} other members"),
+    };
+    Some(format!("{added} {group} ({members})."))
+}
+
+impl Groups {
+    fn file(&self, group: &str) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| dir.join(format!("{group}.json")))
     }
 
-    fn save(&self) {
-        let Some(path) = &self.path else { return };
-        let file = RostersFile {
-            version: ROSTERS_VERSION,
-            rooms: self.rooms.clone(),
+    fn save(&self, group: &str) {
+        let (Some(path), Some(saved)) = (self.file(group), self.all.get(group)) else {
+            return;
         };
         let temp = path.with_extension("tmp");
-        let written = serde_json::to_vec(&file)
+        let written = serde_json::to_vec(saved)
             .map_err(std::io::Error::other)
             .and_then(|bytes| {
                 let mut out = OpenOptions::new()
@@ -111,74 +214,78 @@ impl Rosters {
             })
             .and_then(|()| std::fs::rename(&temp, path));
         if let Err(error) = written {
-            // Only costs the change until the room's next invite.
-            tracing::warn!(target: "idfon.holder", error = %error, "room rosters not saved");
+            // After a restart the next message in it brings the change back.
+            tracing::warn!(target: "idfon.holder", error = %error, "group not saved");
         }
     }
-}
 
-/// What an `IDFON-GROUP/1` invite did.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Invite {
-    /// The room's roster now says what the invite does.
-    Applied {
-        members: usize,
-        listed: bool,
-        /// The invite put the holder in the room: what the agent is told of it.
-        joined: Option<String>,
-    },
-    /// Ignored: a known room changes only by a current member's invite.
-    NotAMember,
-    /// Ignored: its room id is not the conversation it came in.
-    WrongRoom,
-    /// Ignored: more than [`MAX_ROSTER`] members.
-    TooLarge,
-}
-
-#[derive(Deserialize)]
-struct GroupInvite {
-    id: String,
-    #[serde(default)]
-    name: String,
-    members: Vec<InviteMember>,
-    /// Who was taken out. A member in neither list stays: the sender's app
-    /// could not tell. Without it (an app from before 2026-12-23) a member
-    /// left out of the list was removed.
-    removed: Option<Vec<String>>,
-}
-
-#[derive(Deserialize)]
-struct InviteMember {
-    id: String,
-}
-
-/// An `IDFON-GROUP/1` envelope's room id, name and member ids; the rest of
-/// the payload (members' names, addresses, photo) is not read.
-fn parse_invite(text: &str) -> Option<GroupInvite> {
-    let mut lines = text.lines();
-    if lines.next()?.trim_end() != GROUP_HEADER {
-        return None;
+    /// Keeps to the bounds after `from` brought the holder into a group.
+    fn trim(&mut self, from: &str) {
+        self.drop_oldest(MAX_LEFT, usize::MAX, |group| !group.held());
+        self.drop_oldest(MAX_GROUPS_PER_ADDER, MAX_BYTES_PER_ADDER, |group| {
+            group.held() && group.from == from
+        });
+        self.drop_oldest(MAX_GROUPS, MAX_BYTES, Group::held);
     }
-    let payload = lines.find_map(|line| line.trim_end().strip_prefix("payload="))?;
-    serde_json::from_slice(&BASE64.decode(payload).ok()?).ok()
-}
 
-/// The turn for an invite that added the agent to a room, in the sender's
-/// words: the message it stands for.
-fn joined_note(name: &str, others: usize) -> String {
-    let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
-    let name: String = name.chars().filter(|c| !c.is_control()).take(80).collect();
-    let group = if name.is_empty() {
-        "a group".into()
-    } else {
-        format!("the group \"{name}\"")
-    };
-    let members = if others == 1 {
-        "1 other member".into()
-    } else {
-        format!("{others} other members")
-    };
-    format!("I added you to {group} ({members}).")
+    fn drop_oldest(&mut self, most: usize, most_bytes: usize, which: impl Fn(&Group) -> bool) {
+        loop {
+            let of = || self.all.iter().filter(|(_, group)| which(group));
+            if of().count() <= most && of().map(|(_, group)| group.bytes).sum::<usize>() <= most_bytes {
+                return;
+            }
+            let Some(id) = of().min_by_key(|(_, group)| group.at_ms).map(|(id, _)| id.clone()) else {
+                return;
+            };
+            tracing::warn!(target: "idfon.holder", group = %id, "too many groups; the one heard from longest ago dropped");
+            self.all.remove(&id);
+            for answers in self.answered.values_mut() {
+                answers.remove(&id);
+            }
+            if let Some(path) = self.file(&id) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// The holder's state of `group` for `sender`, whose copy has the digest
+    /// `theirs`: at most once in [`ANSWER_EVERY`], and never twice for the
+    /// same two copies. Two sides that can't agree (a clock far off) would
+    /// answer each other for ever.
+    fn answer(&mut self, group: &str, sender: &str, theirs: &str, now: Instant) -> Option<String> {
+        let known = self.all.get(group);
+        let ours = known.map_or_else(|| empty(group).digest(), |known| known.digest.clone());
+        let theirs: String = theirs.chars().take(DIGEST_CHARS).collect();
+        let recent = |answer: &Answer| now.saturating_duration_since(answer.at) < ANSWER_EVERY;
+        if let Some(answers) = self.answered.get(sender) {
+            let again = answers
+                .get(group)
+                .is_some_and(|last| recent(last) || (last.ours == ours && last.theirs == theirs));
+            if again || answers.values().filter(|last| recent(last)).count() >= MAX_ANSWERS_PER_SENDER {
+                return None;
+            }
+        }
+        let text = known
+            .map_or_else(|| empty(group).encode(), |known| known.state.encode())
+            .inspect_err(
+                |error| tracing::warn!(target: "idfon.holder", group = %group, error = %error, "group state not sent"),
+            )
+            .ok()?;
+        if !self.answered.contains_key(sender) && self.answered.len() >= MAX_ANSWERED {
+            let last = |answers: &HashMap<String, Answer>| answers.values().map(|answer| answer.at).max();
+            let oldest = self.answered.iter().min_by_key(|(_, answers)| last(answers));
+            let oldest = oldest.map(|(peer, _)| peer.clone())?;
+            self.answered.remove(&oldest);
+        }
+        let answers = self.answered.entry(sender.into()).or_default();
+        if !answers.contains_key(group) && answers.len() >= MAX_ANSWERS_PER_SENDER {
+            let oldest = answers.iter().min_by_key(|(_, answer)| answer.at);
+            let oldest = oldest.map(|(id, _)| id.clone())?;
+            answers.remove(&oldest);
+        }
+        answers.insert(group.into(), Answer { at: now, ours, theirs });
+        Some(text)
+    }
 }
 
 fn wall_ms() -> u64 {
@@ -187,128 +294,168 @@ fn wall_ms() -> u64 {
         .map_or(0, |since| since.as_millis() as u64)
 }
 
-/// Room rosters from invites, and the senders seen per conversation.
+/// The holder's groups, and the senders seen in every other conversation.
 #[derive(Default)]
 pub struct RoomRegistry {
     // carried-state: scope=room, ends=a sender stops counting MEMBER_IDLE after their last message; observe drops idle senders and empty conversations
     members: Mutex<HashMap<String, HashMap<String, Instant>>>,
-    // carried-state: scope=room, ends=the room's next IDFON-GROUP/1 invite from a current member replaces it; past MAX_ROOMS the roster heard from longest ago is dropped; saved with a version in rooms.json
-    rosters: Mutex<Rosters>,
+    // carried-state: scope=room, ends=once the holder is out only the fact it went out by stays (the newest MAX_LEFT); past the bounds the group heard from longest ago is dropped; saved with a version in groups/
+    groups: Mutex<Groups>,
 }
 
 impl RoomRegistry {
-    fn rosters(&self) -> MutexGuard<'_, Rosters> {
-        self.rosters.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn groups(&self) -> MutexGuard<'_, Groups> {
+        self.groups.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn senders(&self) -> MutexGuard<'_, HashMap<String, HashMap<String, Instant>>> {
         self.members.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Loads the rosters saved in `home` and saves there from now on. A
-    /// file that does not parse, or that another build wrote, is not
-    /// trusted: every room falls back to senders seen until its next invite.
-    pub fn load(&self, home: &Path) {
-        let path = home.join(ROSTERS_FILE);
-        let mut rosters = self.rosters();
-        rosters.path = Some(path.clone());
-        let Ok(bytes) = std::fs::read(&path) else {
+    /// Loads the groups saved in `home` for the holder `me`, and saves there
+    /// from now on. A file that does not parse, that another build wrote or
+    /// that is another identity's (a new holder key) is deleted: the next
+    /// message in that group brings its state.
+    pub fn load(&self, home: &Path, me: &str) {
+        // The member lists of builds before IDFON-GROUP/2. They hold ids
+        // only: as a state they would tell others nothing of how to reach
+        // anyone. The next message in each group brings its state too.
+        let _ = std::fs::remove_file(home.join("rooms.json"));
+        let dir = home.join(GROUPS_DIR);
+        if let Err(error) = DirBuilder::new().recursive(true).mode(0o700).create(&dir) {
+            tracing::warn!(target: "idfon.holder", error = %error, "no folder for groups; they are not saved");
             return;
-        };
-        let (rooms, mut dropped) = match serde_json::from_slice::<RostersFile>(&bytes) {
-            Ok(file) if file.version == ROSTERS_VERSION => {
-                let total = file.rooms.len();
-                let rooms: HashMap<String, Roster> = file
-                    .rooms
-                    .into_iter()
-                    .filter(|(id, roster)| !id.is_empty() && roster.members.len() <= MAX_ROSTER)
-                    .collect();
-                let dropped = total - rooms.len();
-                (rooms, dropped)
-            }
-            Ok(file) => {
-                tracing::warn!(target: "idfon.holder", version = file.version, "room rosters from another build ignored");
-                (HashMap::new(), 0)
-            }
-            Err(error) => {
-                tracing::warn!(target: "idfon.holder", error = %error, "room rosters unreadable; dropped");
-                (HashMap::new(), 1)
-            }
-        };
-        rosters.rooms = rooms;
-        dropped += rosters.evict();
-        tracing::info!(target: "idfon.holder", rooms = rosters.rooms.len(), dropped, "room rosters loaded");
-        if dropped > 0 {
-            rosters.save();
         }
-    }
-
-    /// Reads `text` as an `IDFON-GROUP/1` invite from `sender`, which came
-    /// in `conversation`; `own` is the holder's peer id. `None`: not an
-    /// invite.
-    pub fn apply_invite(&self, conversation: Option<&str>, sender: &str, own: &str, text: &str) -> Option<Invite> {
-        let invite = parse_invite(text)?;
-        Some(self.apply_at(conversation, sender, own, invite, wall_ms()))
-    }
-
-    fn apply_at(
-        &self,
-        conversation: Option<&str>,
-        sender: &str,
-        own: &str,
-        invite: GroupInvite,
-        now_ms: u64,
-    ) -> Invite {
-        // Sent scoped to the room (`conversation` = the room id).
-        if invite.id.is_empty() || conversation != Some(invite.id.as_str()) {
-            return Invite::WrongRoom;
-        }
-        if invite.members.len() > MAX_ROSTER {
-            return Invite::TooLarge;
-        }
-        let mut rosters = self.rosters();
-        // A change only from a current member (chat-envelopes.md); a new room
-        // from anyone the holder admitted.
-        let known = rosters.rooms.get(&invite.id);
-        if known.is_some_and(|known| !known.members.contains(sender)) {
-            return Invite::NotAMember;
-        }
-        let mut listed = invite.members.iter().any(|member| member.id == own);
-        let mut members: BTreeSet<String> = invite
-            .members
+        let mut groups = self.groups();
+        for path in std::fs::read_dir(&dir)
             .into_iter()
-            .map(|member| member.id)
-            .filter(|id| !id.is_empty() && id != own)
-            .collect();
-        if let (Some(removed), Some(known)) = (invite.removed, known) {
-            // A sender who leaves sends the list without themselves.
-            let kept = |id: &str| id != sender && !removed.iter().any(|gone| gone == id);
-            listed = listed || (known.listed && kept(own));
-            members.extend(known.members.iter().filter(|id| kept(id)).cloned());
-            if members.len() > MAX_ROSTER {
-                return Invite::TooLarge;
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+        {
+            let id = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
+            if !is_group(id) || path.extension().is_none_or(|kind| kind != "json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let saved = serde_json::from_slice::<Group>(&bytes).ok().filter(|saved| {
+                saved.version == FILE_VERSION && saved.state.id == id && saved.state.people.contains_key(me)
+            });
+            match saved {
+                Some(saved) => {
+                    let group = Group::new(saved.state, saved.from, saved.at_ms);
+                    groups.all.insert(id.to_owned(), group);
+                }
+                None => {
+                    tracing::warn!(target: "idfon.holder", group = %id, "saved group not usable; dropped");
+                    let _ = std::fs::remove_file(&path);
+                }
             }
         }
-        let joins = listed && !known.is_some_and(|known| known.listed);
-        let applied = Invite::Applied {
-            members: members.len(),
-            listed,
-            joined: joins.then(|| joined_note(&invite.name, members.len())),
-        };
-        rosters.rooms.insert(
-            invite.id,
-            Roster {
-                members,
-                listed,
-                at_ms: now_ms,
-            },
-        );
-        rosters.evict();
-        rosters.save();
-        applied
+        groups.dir = Some(dir);
+        groups.trim("");
+        tracing::info!(target: "idfon.holder", groups = groups.all.len(), "groups loaded");
     }
 
-    /// Record `sender` in `conversation`; returns whether it is now a room.
+    /// Whether a message in a group gets in, and what it changes there. `me`
+    /// is the holder's peer id.
+    pub fn judge(&self, me: &str, said: &Said<'_>) -> Verdict {
+        self.judge_at(me, said, Instant::now(), wall_ms())
+    }
+
+    fn judge_at(&self, me: &str, said: &Said<'_>, now: Instant, now_ms: u64) -> Verdict {
+        let (group, sender) = (said.group, said.sender);
+        let mut groups = self.groups();
+        let known = groups.all.get(group).map(|known| &known.state);
+        let was_in = known.is_some_and(|state| state.is_in(me));
+        let digest = said.digest.unwrap_or_default();
+        if let Some(state) = known.filter(|_| was_in) {
+            if state.is_out(sender) {
+                return Verdict::refused(Refusal::Out, None);
+            }
+            if !state.is_in(sender) {
+                return Verdict::refused(Refusal::NotYet, groups.answer(group, sender, digest, now));
+            }
+        } else if !said.admitted {
+            return Verdict::refused(Refusal::NotYet, None);
+        }
+        let Some(theirs) = said.state else {
+            if !was_in {
+                return Verdict::refused(Refusal::NotYet, groups.answer(group, sender, digest, now));
+            }
+            let Some(known) = groups.all.get_mut(group) else {
+                return Verdict::default();
+            };
+            known.at_ms = now_ms;
+            let differs = said.digest.is_some_and(|digest| digest != known.digest);
+            return Verdict {
+                answer: differs.then(|| groups.answer(group, sender, digest, now)).flatten(),
+                ..Verdict::default()
+            };
+        };
+
+        let mut next = known.cloned().unwrap_or_else(|| empty(group));
+        next.merge(theirs, ceiling(now_ms / 1000));
+        // Added by someone who is out, unheard: leave. Whoever still has the
+        // holder in hears it as the answer to their next message.
+        if was_in && next.disowned(me, theirs) {
+            next.take_out(me, me);
+        }
+        let is_in = next.is_in(me);
+        if !is_in {
+            let Some(fact) = next.people.remove(me).filter(|_| known.is_some()) else {
+                // About a group the holder never was in.
+                return Verdict::default();
+            };
+            next = GroupState::only(group, me, fact);
+        }
+        let joined = (is_in && !was_in).then(|| joined_note(&next, me, sender)).flatten();
+        if known != Some(&next) {
+            let from = match groups.all.get(group) {
+                Some(known) if was_in => known.from.clone(),
+                _ => sender.to_owned(),
+            };
+            groups.all.insert(group.into(), Group::new(next, from, now_ms));
+            groups.save(group);
+            groups.trim(sender);
+        }
+        let theirs_digest = theirs.digest();
+        let differs = if is_in {
+            groups.all.get(group).is_some_and(|ours| ours.digest != theirs_digest)
+        } else {
+            theirs.is_in(me)
+        };
+        Verdict {
+            refused: None,
+            joined,
+            answer: differs
+                .then(|| groups.answer(group, sender, &theirs_digest, now))
+                .flatten(),
+        }
+    }
+
+    /// An answer that did not arrive: the next message may bring it again.
+    pub fn unanswered(&self, group: &str, sender: &str) {
+        let mut groups = self.groups();
+        if let Some(answers) = groups.answered.get_mut(sender) {
+            answers.remove(group);
+            if answers.is_empty() {
+                groups.answered.remove(sender);
+            }
+        }
+    }
+
+    /// The digest of the holder's copy, for the envelope of a message in
+    /// `conversation`. `None`: not a group.
+    pub fn digest(&self, conversation: Option<&str>) -> Option<String> {
+        let group = conversation.filter(|id| is_group(id))?;
+        let groups = self.groups();
+        let known = groups.all.get(group);
+        Some(known.map_or_else(|| empty(group).digest(), |known| known.digest.clone()))
+    }
+
+    /// Record `sender` in `conversation`, which is no group; returns whether
+    /// it is now a room.
     pub fn observe(&self, conversation: &str, sender: &str) -> bool {
         self.observe_at(conversation, sender, Instant::now())
     }
@@ -340,41 +487,39 @@ impl RoomRegistry {
         let Some(conversation) = conversation.filter(|id| !id.is_empty()) else {
             return false;
         };
-        let rosters = self.rosters();
-        let listed = rosters.rooms.get(conversation).map(|roster| &roster.members);
+        if let Some(group) = self.groups().all.get(conversation) {
+            return group.state.members().count() > 2;
+        }
         let senders = self.senders();
         let recent = senders
             .get(conversation)
             .into_iter()
             .flatten()
-            .filter(|(_, last)| now.saturating_duration_since(**last) < MEMBER_IDLE)
-            .map(|(peer, _)| peer);
-        match listed {
-            Some(listed) => listed.len() + recent.filter(|peer| !listed.contains(*peer)).count() >= 2,
-            None => recent.count() >= 2,
-        }
+            .filter(|(_, last)| now.saturating_duration_since(**last) < MEMBER_IDLE);
+        recent.count() >= 2
     }
 
-    /// Whether `conversation` is a room whose roster lists both `peer` and
-    /// the holder. Only a roster proves it: anyone can write under any
+    /// Whether `conversation` is a group with both `peer` and the holder in
+    /// it. Only a group's state proves it: anyone can write under any other
     /// `conversation`, so a sender merely seen in one is not a member.
     pub fn is_member(&self, conversation: &str, peer: &str) -> bool {
-        self.rosters()
-            .rooms
+        self.groups()
+            .all
             .get(conversation)
-            .is_some_and(|roster| roster.listed && roster.members.contains(peer))
+            .is_some_and(|group| group.state.is_in(peer))
     }
 
-    /// Whether `peer`'s latest reply target in `conversation` outlives
-    /// `journal::MAX_TARGET_AGE`: a room's reply goes to every member's
-    /// latest turn, however long ago they wrote. With a roster, while it
-    /// lists the holder and `peer`; without one, yes (nobody said they left;
-    /// a later turn of theirs, the target cap or a roster ends it).
+    /// Whether what `peer` asked in `conversation` may still be answered
+    /// there, and their latest reply target outlives
+    /// `journal::MAX_TARGET_AGE` (a group's reply goes to every member's
+    /// latest turn, however long ago they wrote): in a group while both are
+    /// in it; anywhere else yes (nobody said they left; a later turn of
+    /// theirs or the target cap ends it).
     pub fn holds_target(&self, conversation: &str, peer: &str) -> bool {
-        match self.rosters().rooms.get(conversation) {
-            Some(roster) => roster.listed && roster.members.contains(peer),
-            None => true,
-        }
+        self.groups()
+            .all
+            .get(conversation)
+            .is_none_or(|group| group.state.is_in(peer))
     }
 }
 
@@ -392,35 +537,88 @@ pub fn holds_target(conversation: &str, peer: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use idfon_core::group::Card;
+
     use super::*;
 
-    fn invite(room: &str, members: &[&str]) -> String {
-        let members: Vec<_> = members
-            .iter()
-            .map(|id| serde_json::json!({"id": id, "name": "x"}))
-            .collect();
-        let payload = serde_json::json!({"id": room, "name": "Weekend", "kind": "group", "members": members});
-        format!("{GROUP_HEADER}\npayload={}", BASE64.encode(payload.to_string()))
+    const ROOM: &str = "r_00000000000000000000000000000001";
+    const ME: &str = "agent";
+
+    /// A group `by` made with `others`, as their own copy.
+    fn made(id: &str, by: &str, others: &[&str]) -> GroupState {
+        let mut state = empty(id);
+        state.set_name(by, Some("Weekend".into())).unwrap();
+        for member in [by].iter().chain(others) {
+            state.put_in(by, member, Card::default()).unwrap();
+        }
+        state
     }
 
-    /// An invite is a contact's word: whatever it holds, it is read or not,
-    /// and the note it makes is one short line.
+    impl RoomRegistry {
+        /// `sender`, whom the holder admits, sends their copy.
+        fn state(&self, sender: &str, state: &GroupState) -> Verdict {
+            self.judge(
+                ME,
+                &Said {
+                    group: &state.id,
+                    sender,
+                    state: Some(state),
+                    digest: None,
+                    admitted: true,
+                },
+            )
+        }
+
+        /// `sender` writes in the group, their copy at `digest`.
+        fn text_at(&self, sender: &str, digest: Option<&str>, now: Instant) -> Verdict {
+            let said = Said {
+                group: ROOM,
+                sender,
+                state: None,
+                digest,
+                admitted: true,
+            };
+            self.judge_at(ME, &said, now, wall_ms())
+        }
+
+        fn text(&self, sender: &str) -> Verdict {
+            self.text_at(sender, None, Instant::now())
+        }
+
+        fn who(&self, group: &str, of: &[&str]) -> Vec<bool> {
+            of.iter().map(|peer| self.is_member(group, peer)).collect()
+        }
+    }
+
+    fn sent(verdict: &Verdict) -> GroupState {
+        GroupState::decode(verdict.answer.as_deref().expect("an answer")).expect("a state")
+    }
+
+    /// What a contact sends is theirs to choose: whatever a state holds, it
+    /// is read or not, and the note it makes is one short line.
     #[test]
-    fn stress_an_invite() {
-        let payload = r#"{"id":"r","name":"Weekend","kind":"group","members":[{"id":"a","name":"x"},{"id":"b"}],"removed":["c"]}"#;
-        let check = |json: &str| {
-            let text = format!("{GROUP_HEADER}\npayload={}", BASE64.encode(json));
-            let Some(invite) = parse_invite(&text) else { return };
-            let note = joined_note(&invite.name, invite.members.len());
+    fn stress_a_state() {
+        use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+        let payload = serde_json::to_string(&made(ROOM, "a", &["b", ME])).unwrap();
+        let read = |text: &str| {
+            let Some(state) = GroupState::decode(text) else { return };
+            let registry = RoomRegistry::default();
+            let verdict = registry.state("a", &state);
+            let note = verdict.joined.unwrap_or_default();
             assert!(!note.contains(char::is_control) && note.chars().count() < 160, "{note}");
-            RoomRegistry::default().apply_invite(Some(&invite.id), "a", "me", &text);
+            registry.state("a", &state);
         };
-        idfon_stress::text("holder_invite", &[payload], check);
-        idfon_stress::large("holder_invite", &["[", "{\"a\":", "\"", "{\"id\":\"a\"},"], check);
-        let sample = invite("r", &["a"]);
-        idfon_stress::text("holder_invite_text", &[&sample], |text| {
-            parse_invite(text);
-        });
+        let check = |json: &str| {
+            read(&format!(
+                "{}\npayload={}",
+                idfon_core::group::HEADER,
+                BASE64.encode(json)
+            ))
+        };
+        idfon_stress::text("holder_group_state", &[&payload], check);
+        idfon_stress::large("holder_group_state", &["[", "{\"a\":", "\"", "{\"id\":\"a\"},"], check);
+        let sample = made(ROOM, "a", &["b", ME]).encode().unwrap();
+        idfon_stress::text("holder_group_state_text", &[&sample], read);
     }
 
     fn temp_home(name: &str) -> PathBuf {
@@ -457,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn without_a_roster_a_sender_who_went_quiet_stops_counting() {
+    fn a_sender_who_went_quiet_stops_counting() {
         let registry = RoomRegistry::default();
         let start = Instant::now();
         assert!(!registry.observe_at("room", "peer-a", start));
@@ -474,217 +672,330 @@ mod tests {
     }
 
     #[test]
-    fn a_roster_member_counts_and_keeps_their_target_however_long_they_are_silent() {
+    fn a_member_counts_and_keeps_their_target_however_long_they_are_silent() {
         let registry = RoomRegistry::default();
         let start = Instant::now();
-        let applied = registry.apply_invite(
-            Some("room"),
-            "peer-a",
-            "agent",
-            &invite("room", &["peer-a", "peer-b", "agent"]),
-        );
+        let verdict = registry.state("a", &made(ROOM, "a", &["b", ME]));
         assert_eq!(
-            applied,
-            Some(Invite::Applied {
-                members: 2,
-                listed: true,
-                joined: Some("I added you to the group \"Weekend\" (2 other members).".into()),
-            })
+            verdict.joined.as_deref(),
+            Some("I added you to the group \"Weekend\" (2 other members).")
         );
-        // peer-b never wrote: still a room, and a month later too.
-        assert!(registry.is_room_at(Some("room"), start));
-        assert!(registry.observe_at("room", "peer-a", start));
-        assert!(registry.is_room_at(Some("room"), start + MEMBER_IDLE * 4));
-        assert!(registry.holds_target("room", "peer-b"));
-        // A sender the roster does not list counts while recent (the roster
-        // may be behind) but has no held target.
-        assert!(!registry.holds_target("room", "peer-x"));
-        // Without a roster every member's latest target is held.
-        assert!(registry.holds_target("unknown-room", "peer-x"));
-        // Not an invite: nothing to apply.
-        assert_eq!(registry.apply_invite(Some("room"), "peer-a", "agent", "hello"), None);
+        assert_eq!((verdict.refused, verdict.answer), (None, None));
+        // b never wrote: still a room, a month later too.
+        assert!(registry.is_room_at(Some(ROOM), start + MEMBER_IDLE * 4));
+        assert!(registry.holds_target(ROOM, "b"));
+        assert!(!registry.holds_target(ROOM, "x"));
+        // Anywhere without a state every sender's latest target is held.
+        assert!(registry.holds_target("thread", "x"));
     }
 
+    /// WARNING: Regression Zone. A change used to be the whole group as its
+    /// sender saw it, and whoever was heard last decided: holders that got
+    /// the same two in a different order kept different groups, and a late
+    /// one put back someone taken out.
     #[test]
-    fn only_a_current_member_changes_a_roster_and_a_removed_member_lets_go() {
-        let registry = RoomRegistry::default();
-        let own = "agent";
-        let first = invite("room", &["peer-a", "peer-b", own]);
-        assert!(matches!(
-            registry.apply_invite(Some("room"), "peer-a", own, &first),
-            Some(Invite::Applied { .. })
-        ));
-        // Scoped to another conversation, or from a non-member: ignored.
-        let forged = invite("room", &["peer-x", own]);
-        assert_eq!(
-            registry.apply_invite(Some("other"), "peer-a", own, &forged),
-            Some(Invite::WrongRoom)
-        );
-        assert_eq!(
-            registry.apply_invite(Some("room"), "peer-x", own, &forged),
-            Some(Invite::NotAMember)
-        );
-        assert!(registry.holds_target("room", "peer-b"));
-        // peer-a removes peer-b: the room is 1:1 now and peer-b's target ages.
-        let second = invite("room", &["peer-a", own]);
-        assert_eq!(
-            registry.apply_invite(Some("room"), "peer-a", own, &second),
-            Some(Invite::Applied {
-                members: 1,
-                listed: true,
-                joined: None,
-            })
-        );
-        assert!(!registry.is_room(Some("room")));
-        assert!(!registry.holds_target("room", "peer-b"));
-        // The agent removed: no target in the room is held.
-        let third = invite("room", &["peer-a", "peer-c"]);
-        assert_eq!(
-            registry.apply_invite(Some("room"), "peer-a", own, &third),
-            Some(Invite::Applied {
-                members: 2,
-                listed: false,
-                joined: None,
-            })
-        );
-        assert!(!registry.holds_target("room", "peer-a"));
-        assert!(!registry.is_member("room", "peer-a"));
-    }
-
-    #[test]
-    fn a_member_the_invite_does_not_mention_stays() {
-        let registry = RoomRegistry::default();
-        let send = |from: &str, members: &[&str], removed: &[&str]| {
-            let members: Vec<_> = members.iter().map(|id| serde_json::json!({"id": id})).collect();
-            let payload = serde_json::json!({"id": "room", "members": members, "removed": removed});
-            let text = format!("{GROUP_HEADER}\npayload={}", BASE64.encode(payload.to_string()));
-            registry.apply_invite(Some("room"), from, "agent", &text)
-        };
-        let applied = |members, listed| {
-            Some(Invite::Applied {
-                members,
-                listed,
-                joined: None,
-            })
-        };
-        // Being added is what the agent hears of; a change to the room is not.
-        let added = |members: usize| {
-            let count = if members == 1 {
-                "1 other member".into()
-            } else {
-                format!("{members} other members")
-            };
-            Some(Invite::Applied {
-                members,
-                listed: true,
-                joined: Some(format!("I added you to a group ({count}).")),
-            })
-        };
-        assert_eq!(send("a", &["a", "b", "c", "agent"], &[]), added(3));
-        // b's app knows neither c nor the agent, and renames the group.
-        assert_eq!(send("b", &["a", "b"], &[]), applied(3, true));
-        assert!(registry.is_member("room", "c"));
-        // Taken out by name.
-        assert_eq!(send("a", &["a", "b", "agent"], &["c"]), applied(2, true));
-        assert!(!registry.is_member("room", "c"));
-        // b leaves: their own list is without them.
-        assert_eq!(send("b", &["a", "agent"], &[]), applied(1, true));
-        assert!(!registry.is_member("room", "b"));
-        // The agent taken out, then put back.
-        assert_eq!(send("a", &["a"], &["agent"]), applied(1, false));
-        assert!(!registry.is_member("room", "a"));
-        assert_eq!(send("a", &["a"], &[]), applied(1, false));
-        assert_eq!(send("a", &["a", "agent"], &[]), added(1));
-        assert!(registry.is_member("room", "a"));
-    }
-
-    /// WARNING: Regression Zone. An invite is the whole group as its sender
-    /// saw it, with nothing that says which of two is newer. One member
-    /// takes someone out while another, who hasn't heard, makes a change of
-    /// their own: whoever is heard last decides, so two holders that got the
-    /// same two invites in a different order keep different groups, and a
-    /// late invite puts back someone taken out. Expected to fail until
-    /// changes carry an order every device agrees on (fix/group-membership,
-    /// DESIGN.md).
-    #[test]
-    #[ignore = "expected to fail: two changes to a group at once end differently by arrival order"]
     fn two_changes_at_once_end_the_same_in_either_order() {
-        let send = |registry: &RoomRegistry, from: &str, members: &[&str], removed: &[&str]| {
-            let members: Vec<_> = members.iter().map(|id| serde_json::json!({"id": id})).collect();
-            let payload = serde_json::json!({"id": "room", "members": members, "removed": removed});
-            let text = format!("{GROUP_HEADER}\npayload={}", BASE64.encode(payload.to_string()));
-            registry.apply_invite(Some("room"), from, "agent", &text)
-        };
-        let ends = |a_first: bool| {
+        let first = made(ROOM, "a", &["b", "c", ME]);
+        // a takes c out; b, who hasn't heard, adds d.
+        let (mut takes_out, mut adds) = (first.clone(), first.clone());
+        takes_out.take_out("a", "c");
+        adds.put_in("b", "d", Card::default()).unwrap();
+        let ends = |changes: [(&str, &GroupState); 2]| {
             let registry = RoomRegistry::default();
-            send(&registry, "a", &["a", "b", "c", "agent"], &[]);
-            // a takes c out; b, who hasn't heard, adds d.
-            let takes_out = |registry: &RoomRegistry| send(registry, "a", &["a", "b", "agent"], &["c"]);
-            let adds = |registry: &RoomRegistry| send(registry, "b", &["a", "b", "c", "d", "agent"], &[]);
-            if a_first {
-                takes_out(&registry);
-                adds(&registry);
-            } else {
-                adds(&registry);
-                takes_out(&registry);
+            registry.state("a", &first);
+            for (from, state) in changes {
+                assert_eq!(registry.state(from, state).refused, None);
             }
-            ["a", "b", "c", "d"].map(|peer| registry.is_member("room", peer))
+            (
+                registry.who(ROOM, &["a", "b", "c", "d"]),
+                registry.digest(Some(ROOM)).unwrap(),
+            )
         };
-        assert_eq!(ends(true), ends(false), "the same group whichever came first");
-        assert_eq!(ends(true), [true, true, false, true], "c is out and d is in");
+        let one = ends([("a", &takes_out), ("b", &adds)]);
+        assert_eq!(
+            one,
+            ends([("b", &adds), ("a", &takes_out)]),
+            "the same group whichever came first"
+        );
+        assert_eq!(one.0, [true, true, false, true], "c is out and d is in");
     }
 
     #[test]
-    fn only_a_roster_makes_a_sender_a_member() {
+    fn someone_taken_out_is_refused_for_good_and_an_old_state_does_not_put_them_back() {
+        let registry = RoomRegistry::default();
+        let old = made(ROOM, "a", &["b", "c", ME]);
+        registry.state("a", &old);
+        assert_eq!(registry.text("c"), Verdict::default());
+
+        let mut now = old.clone();
+        now.take_out("a", "c");
+        registry.state("a", &now);
+        assert_eq!(registry.text("c"), Verdict::refused(Refusal::Out, None));
+        // Nor does their state count, whatever it says.
+        let mut theirs = old.clone();
+        theirs.set_name("c", Some("Mine".into())).unwrap();
+        assert_eq!(registry.state("c", &theirs), Verdict::refused(Refusal::Out, None));
+        // A member's copy from before: c stays out, and they are told.
+        let verdict = registry.state("b", &old);
+        assert_eq!((verdict.refused, verdict.joined.as_deref()), (None, None));
+        assert!(sent(&verdict).is_out("c"));
+        assert_eq!(registry.who(ROOM, &["a", "b", "c"]), [true, true, false]);
+        assert!(!registry.holds_target(ROOM, "c"));
+    }
+
+    #[test]
+    fn someone_not_named_may_try_again_and_gets_the_state() {
+        let registry = RoomRegistry::default();
+        let state = made(ROOM, "a", &["b", ME]);
+        registry.state("a", &state);
+        let verdict = registry.text("x");
+        assert_eq!(verdict.refused, Some(Refusal::NotYet));
+        assert_eq!(sent(&verdict), state);
+        // Nor can they write themselves in.
+        let forged = made(ROOM, "x", &[ME]);
+        assert_eq!(registry.state("x", &forged).refused, Some(Refusal::NotYet));
+        assert_eq!(registry.who(ROOM, &["a", "x"]), [true, false]);
+    }
+
+    #[test]
+    fn a_group_the_holder_has_not_heard_of_is_asked_for_only_of_someone_it_admits() {
+        let registry = RoomRegistry::default();
+        let said = |admitted, state| Said {
+            group: ROOM,
+            sender: "a",
+            state,
+            digest: Some("0123456789abcdef"),
+            admitted,
+        };
+        // Without the holder's ticket: neither asked nor believed.
+        let state = made(ROOM, "a", &["b", ME]);
+        for state in [None, Some(&state)] {
+            assert_eq!(
+                registry.judge(ME, &said(false, state)),
+                Verdict::refused(Refusal::NotYet, None)
+            );
+        }
+        // With it: an empty state, which differs from theirs, so they send it.
+        let asked = registry.judge(ME, &said(true, None));
+        assert_eq!(asked.refused, Some(Refusal::NotYet));
+        assert_eq!(sent(&asked), empty(ROOM));
+        assert!(!registry.is_member(ROOM, "a"));
+        assert!(registry.state("a", &state).joined.is_some());
+        // Once in, a member needs no ticket to change the group.
+        let mut next = state.clone();
+        next.take_out("b", "a");
+        let from_b = Said {
+            sender: "b",
+            ..said(false, Some(&next))
+        };
+        assert_eq!(registry.judge(ME, &from_b).refused, None);
+        assert_eq!(registry.who(ROOM, &["a", "b"]), [false, true]);
+    }
+
+    #[test]
+    fn the_agent_taken_out_stays_out_until_it_is_added_again() {
+        let registry = RoomRegistry::default();
+        let old = made(ROOM, "a", &["b", ME]);
+        registry.state("a", &old);
+        let mut out = old.clone();
+        out.take_out("a", ME);
+        assert_eq!(registry.state("a", &out), Verdict::default());
+        assert!(!registry.is_member(ROOM, "a") && !registry.is_room(Some(ROOM)));
+
+        // b has not heard: their old state brings nobody back, and they are
+        // told only that the agent is out.
+        let verdict = registry.state("b", &old);
+        assert_eq!((verdict.refused, verdict.joined.as_deref()), (None, None));
+        let told = sent(&verdict);
+        assert_eq!(told.people.keys().collect::<Vec<_>>(), [ME]);
+        let mut theirs = old.clone();
+        theirs.merge(&told, u64::MAX);
+        assert_eq!(theirs, out, "all b was missing");
+        assert_eq!(registry.text("a").refused, Some(Refusal::NotYet));
+
+        let mut again = out.clone();
+        again.put_in("b", ME, Card::default()).unwrap();
+        assert_eq!(
+            registry.state("a", &again).joined.as_deref(),
+            Some("You were added to the group \"Weekend\" (2 other members).")
+        );
+        assert_eq!(registry.who(ROOM, &["a", "b"]), [true, true]);
+        // The same state once more is not being added once more.
+        assert_eq!(registry.state("b", &again), Verdict::default());
+    }
+
+    #[test]
+    fn the_agent_leaves_when_whoever_added_it_is_out_unheard() {
+        let registry = RoomRegistry::default();
+        let mut shared = made(ROOM, "a", &["b", ME]);
+        shared.take_out("b", ME);
+        // a adds the agent back while b takes a out.
+        let (mut theirs, mut others) = (shared.clone(), shared);
+        theirs.put_in("a", ME, Card::default()).unwrap();
+        others.take_out("b", "a");
+        assert!(registry.state("a", &theirs).joined.is_some());
+        registry.state("b", &others);
+        assert!(!registry.is_member(ROOM, "b"));
+        assert!(sent(&registry.state("a", &theirs)).is_out(ME));
+    }
+
+    #[test]
+    fn a_room_from_before_group_state_is_joined_without_a_turn() {
+        let registry = RoomRegistry::default();
+        let members = ["a", "b", ME].map(|id| (id.to_owned(), Card::default()));
+        let state = GroupState::seeded(ROOM, Some("Old".into()), Default::default(), members);
+        assert_eq!(registry.state("a", &state), Verdict::default());
+        assert!(registry.is_member(ROOM, "b"));
+    }
+
+    #[test]
+    fn copies_that_differ_are_answered_once_a_minute_and_never_twice_for_the_same_two() {
+        let registry = RoomRegistry::default();
+        let state = made(ROOM, "a", &["b", ME]);
+        registry.state("a", &state);
+        let start = Instant::now();
+        let digest = registry.digest(Some(ROOM)).unwrap();
+        assert_eq!(registry.text_at("a", Some(&digest), start).answer, None, "the same");
+        assert_eq!(sent(&registry.text_at("a", Some("other"), start)), state);
+        // Another member is another matter.
+        assert!(registry.text_at("b", Some("other"), start).answer.is_some());
+        let soon = start + Duration::from_secs(30);
+        assert_eq!(registry.text_at("a", Some("another"), soon).answer, None);
+        let later = start + ANSWER_EVERY;
+        assert_eq!(
+            registry.text_at("a", Some("other"), later).answer,
+            None,
+            "the same two copies"
+        );
+        assert!(registry.text_at("a", Some("another"), later).answer.is_some());
+        // It did not arrive: it may go again.
+        registry.unanswered(ROOM, "a");
+        assert!(registry.text_at("a", Some("another"), later).answer.is_some());
+    }
+
+    #[test]
+    fn what_a_sender_can_grow_is_bounded() {
+        let registry = RoomRegistry::default();
+        let id = |n: usize| format!("r_{n:032x}");
+        let start = Instant::now();
+        // One of b's, then more of a's than a may have.
+        registry.state("b", &made(&id(0), "b", &[ME]));
+        for n in 1..=MAX_GROUPS_PER_ADDER + 3 {
+            let state = made(&id(n), "a", &[ME]);
+            let said = Said {
+                group: &state.id,
+                sender: "a",
+                state: Some(&state),
+                digest: None,
+                admitted: true,
+            };
+            registry.judge_at(ME, &said, start, n as u64);
+        }
+        assert!(registry.is_member(&id(0), "b"), "nobody else's goes");
+        assert_eq!(registry.groups().all.len(), 1 + MAX_GROUPS_PER_ADDER);
+        assert!(!registry.is_member(&id(3), "a") && registry.is_member(&id(4), "a"));
+
+        // Messages in groups nobody has heard of.
+        let ask = |sender: &str, n: usize, now: Instant| {
+            let group = id(1000 + n);
+            let said = Said {
+                group: &group,
+                sender,
+                state: None,
+                digest: None,
+                admitted: true,
+            };
+            registry.judge_at(ME, &said, now, 1).answer.is_some()
+        };
+        let asked = (0..100).filter(|n| ask("x", *n, start)).count();
+        assert_eq!(asked, MAX_ANSWERS_PER_SENDER);
+        assert!(ask("x", 100, start + ANSWER_EVERY), "a minute later again");
+        for n in 0..MAX_ANSWERED + 5 {
+            assert!(ask(&format!("peer-{n}"), 0, start + ANSWER_EVERY));
+        }
+        let groups = registry.groups();
+        assert_eq!(groups.answered.len(), MAX_ANSWERED);
+        assert!(groups.answered.values().all(|of| of.len() <= MAX_ANSWERS_PER_SENDER));
+    }
+
+    #[test]
+    fn the_groups_the_agent_is_out_of_are_bounded_too() {
+        let registry = RoomRegistry::default();
+        for n in 0..MAX_LEFT + 2 {
+            let state = made(&format!("r_{n:032x}"), "a", &[ME]);
+            registry.state("a", &state);
+            let mut out = state;
+            out.take_out("a", ME);
+            registry.state("a", &out);
+        }
+        assert_eq!(registry.groups().all.len(), MAX_LEFT);
+        // About a group it never was in, nothing is kept.
+        let other = made(&ROOM.replace('0', "f"), "a", &["b"]);
+        assert_eq!(registry.state("a", &other), Verdict::default());
+        assert!(!registry.groups().all.contains_key(&other.id));
+    }
+
+    #[test]
+    fn only_a_group_state_makes_a_sender_a_member() {
         let registry = RoomRegistry::default();
         // Writing under a conversation, even with others in it, joins nothing.
         registry.observe("room", "peer-a");
         registry.observe("room", "stranger");
         assert!(registry.is_room(Some("room")));
         assert!(!registry.is_member("room", "stranger"));
-
-        let roster = invite("room", &["peer-a", "peer-b", "agent"]);
-        registry.apply_invite(Some("room"), "peer-a", "agent", &roster);
-        assert!(registry.is_member("room", "peer-a"));
-        assert!(registry.is_member("room", "peer-b"));
-        assert!(!registry.is_member("room", "stranger"));
-        // Nor can an outsider write itself in.
-        let forged = invite("room", &["stranger", "agent"]);
-        registry.apply_invite(Some("room"), "stranger", "agent", &forged);
-        assert!(!registry.is_member("room", "stranger"));
+        assert_eq!(registry.digest(Some("room")), None);
+        for id in [
+            "room",
+            "r_1",
+            "r_0000000000000000000000000000000G",
+            "../../00000000000000000000000001",
+        ] {
+            assert!(!is_group(id), "{id}");
+        }
     }
 
     #[test]
-    fn rosters_survive_a_restart_and_a_bad_file_falls_back() {
+    fn groups_survive_a_restart_and_a_bad_file_is_asked_for_again() {
         let home = temp_home("restart");
-        let first = RoomRegistry::default();
-        first.load(&home);
-        first.apply_invite(
-            Some("room"),
-            "peer-a",
-            "agent",
-            &invite("room", &["peer-a", "peer-b", "agent"]),
-        );
-        let mode = std::fs::metadata(home.join(ROSTERS_FILE)).unwrap().permissions();
+        std::fs::write(home.join("rooms.json"), "{}").unwrap();
+        let load = || {
+            let registry = RoomRegistry::default();
+            registry.load(&home, ME);
+            registry
+        };
+        let left = "r_00000000000000000000000000000002";
+        let old = made(left, "a", &[ME]);
+        {
+            let first = load();
+            first.state("a", &made(ROOM, "a", &["b", ME]));
+            first.state("a", &old);
+            let mut out = old.clone();
+            out.take_out("a", ME);
+            first.state("a", &out);
+        }
+        assert!(!home.join("rooms.json").exists(), "the lists of older builds go");
+        let file = home.join(GROUPS_DIR).join(format!("{ROOM}.json"));
+        let mode = std::fs::metadata(&file).unwrap().permissions();
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777, 0o600);
 
-        let second = RoomRegistry::default();
-        second.load(&home);
-        assert!(second.is_room(Some("room")));
-        assert!(!second.holds_target("room", "peer-x"));
+        let second = load();
+        assert_eq!(second.who(ROOM, &["a", "b", "x"]), [true, true, false]);
+        assert_eq!(second.state("a", &old).joined, None, "still out");
 
-        // Another build's file is not trusted: back to senders seen.
-        std::fs::write(home.join(ROSTERS_FILE), r#"{"version":99,"rooms":{}}"#).unwrap();
-        let third = RoomRegistry::default();
-        third.load(&home);
-        assert!(!third.is_room(Some("room")));
-        assert!(third.holds_target("room", "peer-x"));
-        // An unreadable one is dropped and rewritten.
-        std::fs::write(home.join(ROSTERS_FILE), "not json").unwrap();
-        RoomRegistry::default().load(&home);
-        let healed: RostersFile = serde_json::from_slice(&std::fs::read(home.join(ROSTERS_FILE)).unwrap()).unwrap();
-        assert_eq!(healed.version, ROSTERS_VERSION);
-        assert!(healed.rooms.is_empty());
+        // Another build's file, a broken one and another identity's.
+        let saved = std::fs::read_to_string(&file).unwrap();
+        for bad in [
+            saved.replace("\"version\":1", "\"version\":99"),
+            "not json".into(),
+            saved.replace(ME, "other"),
+        ] {
+            assert_ne!(bad, saved);
+            std::fs::write(&file, bad).unwrap();
+            let registry = load();
+            assert!(!registry.is_member(ROOM, "a"));
+            assert!(!file.exists());
+            assert_eq!(sent(&registry.text("a")), empty(ROOM));
+        }
         let _ = std::fs::remove_dir_all(home);
     }
 }

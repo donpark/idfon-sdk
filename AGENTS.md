@@ -77,11 +77,30 @@ model-chosen value as attacker-chosen.
   (`integrations/eve-idfon/test/security.test.ts`).
 - **An Eve session belongs to the signed sender.** `conversation` is the
   sender's text, so `sessionAddress` puts it under the sender's own peer id; a
-  session is shared only for a room whose roster lists the sender and the
-  agent (the holder's `room` flag), and a reply goes to another peer only as a
-  member of it. Tests: `a conversation the sender names never opens another
-  peer's session`, `only_a_roster_makes_a_sender_a_member`,
+  session is shared only for a group both the sender and the agent are in (the
+  holder's `room` flag), and a reply goes to another peer only as a member of
+  it. Tests: `a conversation the sender names never opens another peer's
+  session`, `only_a_group_state_makes_a_sender_a_member`,
   `a_reply_reaches_others_only_as_room_members`, `scripts/eve-room-e2e.sh`.
+- **Who is in a group is the merged state, and it is the gate.** The holder
+  keeps its copy of each group with idfon-core's `GroupState` and merges what
+  members send (`crates/eve-idfon/src/rooms.rs`); it never overwrites a copy,
+  and nothing else decides membership. Every message in a group passes
+  `RoomRegistry::judge` before anything reads it: someone who is out is refused
+  for good, someone not named for now, and their states count for nothing. Being
+  added takes the holder's ticket; a member's change does not. A state goes only
+  to the endpoint the sender's message came from, never to an address a state
+  names, at most once a minute per sender and group and never twice for the same
+  two copies. What a sender can grow is bounded per sender, so nobody pushes out
+  someone else's group. Tests:
+  `two_changes_at_once_end_the_same_in_either_order`,
+  `someone_taken_out_is_refused_for_good_and_an_old_state_does_not_put_them_back`,
+  `someone_not_named_may_try_again_and_gets_the_state`,
+  `the_agent_taken_out_stays_out_until_it_is_added_again`,
+  `a_group_the_holder_has_not_heard_of_is_asked_for_only_of_someone_it_admits`,
+  `copies_that_differ_are_answered_once_a_minute_and_never_twice_for_the_same_two`,
+  `what_a_sender_can_grow_is_bounded`,
+  `someone_out_of_a_group_never_reaches_the_agent_in_it`.
 - **A turn that waits for an approval keeps its asker.** The holder forgets who
   asked only when the turn is over (`ends_turn`), not at
   `authorization.required`, or the answer after Approve or Deny goes nowhere.
@@ -141,7 +160,7 @@ model-chosen value as attacker-chosen.
 - **What one contact sends holds up or ends nobody else.** Sends to a peer run
   in that peer's own queue, off the holder's frame loop
   (`crates/eve-idfon/src/lanes.rs`); envelopes that say nothing to an agent
-  (rosters, keys, settings) are never a turn; every wait on a speech provider
+  (group states, keys, settings) are never a turn; every wait on a speech provider
   ends; the MCP server's input and output are bounded. A new parser of what a
   contact or the model writes joins the seeded stress tests. Tests:
   `a_peer_out_of_reach_holds_up_only_their_own_sends`,

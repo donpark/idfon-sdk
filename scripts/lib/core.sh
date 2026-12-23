@@ -40,6 +40,19 @@ export IDFON_NO_AUTOSTART
 # Runs cargo inside idfon-core (core crates: idfond, iroh-c-ffi, idfon-mcp, …).
 core_cargo() { (cd "$core" && cargo "$@"); }
 
+# Waits until the daemon at a socket is in a group another daemon made:
+# idfon_wait_group <idfon> <socket> <group id>
+idfon_wait_group() {
+  for _ in $(seq 1 150); do
+    if "$1" --socket "$2" room list --json | jq -e --arg id "$3" '.result.rooms[]? | select(.id == $id)' >/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  echo "FAIL: $2 is not in the group $3" >&2
+  exit 1
+}
+
 # Relay selection has no default (idfon-core docs/relay-config.md): a process
 # that binds an endpoint with no relay set fails, and n0's public relays are
 # never used. Agents and servers use idfon's relays, from IDFON_RELAY_URLS in

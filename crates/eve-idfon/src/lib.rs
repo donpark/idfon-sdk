@@ -11,6 +11,7 @@ use std::{
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use clap::{Parser, Subcommand};
+use idfon_core::group::GroupState;
 use idfon_core::transport::{IrohTransport, TransportError};
 use idfon_core::IdentityKey;
 use idfon_core::{sign_message, sign_message_with_ticket, verify_message, AuthError, CapabilityTicket, TicketSpec};
@@ -209,8 +210,8 @@ pub enum IpcFrame {
         idempotency_key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
-        /// `conversation` is a room whose roster lists both the sender and
-        /// this holder ([`rooms::RoomRegistry::is_member`]). Only then does
+        /// `conversation` is a group with both the sender and this holder in
+        /// it ([`rooms::RoomRegistry::is_member`]). Only then does
         /// Eve share one session under it: `conversation` itself is the
         /// sender's word, and proves nothing.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -545,6 +546,7 @@ pub struct ReplyTarget {
 pub type Targets = Arc<Mutex<HashMap<String, ReplyTarget>>>;
 type SharedJournal = Arc<std::sync::Mutex<journal::Journal>>;
 type SharedStats = Arc<std::sync::Mutex<stats::Stats>>;
+type SharedLanes = Arc<std::sync::Mutex<lanes::Lanes>>;
 
 /// Locks a std mutex, recovering it after a panic elsewhere: the journal and
 /// stats stay consistent entry by entry.
@@ -1172,9 +1174,9 @@ async fn serve(options: ServeOptions) -> Result<()> {
 
     // Turns and their reply targets survive a restart (journal.rs); timings
     // feed each agent's idle timeout (stats.rs). Both live in the instance's
-    // home. Room rosters load first: they decide which old room targets the
-    // journal keeps at open (rooms.rs).
-    rooms::registry().load(&home);
+    // home. The groups load first: they decide which old targets the journal
+    // keeps at open (rooms.rs).
+    rooms::registry().load(&home, &key.peer_id());
     let journal: SharedJournal = Arc::new(std::sync::Mutex::new(journal::Journal::open(&home)?));
     // Opened now, not at the first call, so its sweep heals what earlier runs
     // left at start (records.rs).
@@ -1250,6 +1252,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
         })
     };
     let holder_peer_id = key.peer_id();
+    let lanes = SharedLanes::default();
     // Advertised on every ticket this holder mints and used to decide whether
     // inbound live controls should reach a registered live-call handler.
     let voice_route = voice_route_from_live_params(&live_params);
@@ -1305,6 +1308,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             live_params: live_params.clone(),
             journal: Arc::clone(&journal),
             stats: Arc::clone(&stats),
+            lanes: Arc::clone(&lanes),
         };
         tokio::spawn(async move {
             transport
@@ -1336,7 +1340,6 @@ async fn serve(options: ServeOptions) -> Result<()> {
         reply_ticket: reply_ticket.clone(),
         out_tx: out_tx.clone(),
     };
-    let mut lanes = lanes::Lanes::default();
     while let Some(frame) = reply_rx.recv().await {
         let request_key = frame.request_key();
         if let IpcFrame::ReplyOut { in_reply_to, .. } = &frame {
@@ -1345,7 +1348,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
         }
         if let Some(peer) = outbound.recipient(&frame).await {
             let outbound = outbound.clone();
-            lanes.run(&peer, async move {
+            locked(&lanes).run(&peer, async move {
                 if let Err(error) = outbound.send(frame).await {
                     let _ = outbound
                         .out_tx
@@ -1443,7 +1446,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
                         // speak chunk-per-chunk and upsert the bubble.
                         DeltaRoute::Snapshot { peer, route } => {
                             let (outbound, lane) = (outbound.clone(), peer.clone());
-                            lanes.run(&lane, async move {
+                            locked(&lanes).run(&lane, async move {
                                 cascade::push_and_send(
                                     &outbound.key,
                                     &*outbound.transport,
@@ -1622,6 +1625,89 @@ struct Inbound {
     live_params: serde_json::Value,
     journal: SharedJournal,
     stats: SharedStats,
+    lanes: SharedLanes,
+}
+
+/// Puts a message in a group through the gate, and a group state in the
+/// holder's copy (rooms.rs), before anything else reads either; sends the
+/// sender the state they lack. Returns the turn for having been added.
+fn judge_in_group(
+    inbound: &Inbound,
+    message: &MessageEnvelope,
+    remote_endpoint_id: &str,
+    admitted: bool,
+) -> std::result::Result<Option<String>, HolderError> {
+    let Some(group) = message.conversation.as_deref().filter(|id| rooms::is_group(id)) else {
+        return Ok(None);
+    };
+    let MessageContent::Text { text } = &message.content;
+    let sender = &message.sender.peer_id;
+    let state = GroupState::decode(text).filter(|state| state.id == group);
+    if state.is_none() && GroupState::is_state(text) {
+        tracing::warn!(target: "idfon.holder", message_id = %message.message_id, peer_id = %sender, "group state not readable; ignored");
+        return Ok(None);
+    }
+    let verdict = rooms::registry().judge(
+        &inbound.holder_peer_id,
+        &rooms::Said {
+            group,
+            sender,
+            state: state.as_ref(),
+            digest: message.group_digest.as_deref(),
+            admitted,
+        },
+    );
+    if state.is_some() || verdict.refused.is_some() || verdict.answer.is_some() {
+        tracing::info!(
+            target: "idfon.holder",
+            message_id = %message.message_id,
+            peer_id = %sender,
+            group = %group,
+            state = state.is_some(),
+            refused = ?verdict.refused,
+            joined = verdict.joined.is_some(),
+            answered = verdict.answer.is_some(),
+            "group message judged"
+        );
+    }
+    if let Some(answer) = verdict.answer {
+        send_state(inbound, sender.clone(), remote_endpoint_id, group.to_owned(), answer);
+    }
+    match verdict.refused {
+        Some(rooms::Refusal::Out) => Err(HolderError::NotInGroup),
+        Some(rooms::Refusal::NotYet) => Err(HolderError::NotInGroupYet),
+        None => Ok(verdict.joined),
+    }
+}
+
+/// Sends `peer` a group state in their own queue (lanes.rs), to the endpoint
+/// their message came from: never to an address a state names.
+fn send_state(inbound: &Inbound, peer: String, endpoint_id: &str, group: String, state: String) {
+    let Ok(endpoint_id) = endpoint_id.parse::<EndpointId>() else {
+        return;
+    };
+    let (key, transport) = (inbound.key.clone(), Arc::clone(&inbound.transport));
+    let lane = peer.clone();
+    locked(&inbound.lanes).run(&lane, async move {
+        let message_id = next_message_id("eve_group_");
+        let sent = match sign_message(
+            &key,
+            key.peer_id(),
+            message_id.clone(),
+            MessageContent::Text { text: state },
+            message_id,
+            Some(group.clone()),
+        ) {
+            Ok(envelope) => lanes::send(&*transport, &EndpointAddr::new(endpoint_id), &envelope)
+                .await
+                .map_err(|error| error.to_string()),
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(error) = sent {
+            tracing::warn!(target: "idfon.holder", peer_id = %peer, group = %group, error = %error, "group state not delivered");
+            rooms::registry().unanswered(&group, &peer);
+        }
+    });
 }
 
 async fn handle_message(
@@ -1629,6 +1715,16 @@ async fn handle_message(
     remote_endpoint_id: String,
     inbound: Inbound,
 ) -> std::result::Result<MessageAck, TransportError> {
+    let MessageContent::Text { text: wire_text } = &message.content;
+    let is_state = GroupState::is_state(wire_text);
+    // Who is in a group changes it, with the holder's ticket or without: a
+    // state costs the agent no turn, and a member it can't hear from would
+    // take someone out who then still writes to it.
+    let from_member = is_state
+        && message
+            .conversation
+            .as_deref()
+            .is_some_and(|group| rooms::registry().is_member(group, &message.sender.peer_id));
     let Inbound {
         targets,
         seen,
@@ -1642,7 +1738,8 @@ async fn handle_message(
         live_params,
         journal,
         stats,
-    } = inbound;
+        ..
+    } = inbound.clone();
     let decoded = message
         .capability_ticket
         .as_deref()
@@ -1654,7 +1751,9 @@ async fn handle_message(
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
         match validate_message(&message, &remote_endpoint_id, allow.as_slice(), &holder_peer_id, public) {
-            Ok(ticket) => ticket,
+            Ok(ticket) => Some(ticket),
+            // Signed, and from the endpoint it names: checked before these.
+            Err(HolderError::CapabilityDenied | HolderError::ExpiredTicket) if from_member => None,
             Err(error) => {
                 tracing::warn!(
                     target: "idfon.holder",
@@ -1678,8 +1777,25 @@ async fn handle_message(
             }
         }
     };
-    let wire_text = match &message.content {
-        MessageContent::Text { text } => text.clone(),
+    if is_state && !admit_message(&rate_limits, &message.sender.peer_id).await {
+        return Ok(HolderError::RateLimited.reject(message.message_id));
+    }
+    let joined = match judge_in_group(&inbound, &message, &remote_endpoint_id, ticket.is_some()) {
+        Ok(joined) => joined,
+        Err(refused) => return Ok(refused.reject(message.message_id)),
+    };
+    let (wire_text, ticket) = match (joined, ticket) {
+        // The state itself (people, addresses, a photo) is never a turn: the
+        // agent answered it to the whole group at every rename. Only being
+        // added is one, in words.
+        (Some(note), Some(ticket)) => (note, ticket),
+        (None, Some(ticket)) if !is_state => (wire_text.clone(), ticket),
+        _ => {
+            return Ok(MessageAck {
+                message_id: message.message_id,
+                status: AckStatus::Accepted,
+            })
+        }
     };
     // Presence, typing, receipts and the like are about the person, not a
     // turn: acknowledge and drop them before rate limits or the agent see
@@ -1728,11 +1844,9 @@ async fn handle_message(
         return Ok(error.reject(message.message_id));
     }
     let attachment = parse_data_envelope(&text);
-    // Room membership (rooms.rs): senders seen here, the fallback; a member's
-    // group invite (read below, once per message) carries the room's roster.
-    // It gates voice (1:1 only, and a threaded 1:1 sets `conversation` too)
-    // and holds each member's latest reply target for the room's replies.
-    if let Some(conversation) = &message.conversation {
+    // Who writes in a conversation that is no group (rooms.rs): it gates voice
+    // (1:1 only, and a threaded 1:1 sets `conversation` too).
+    if let Some(conversation) = message.conversation.as_ref().filter(|id| !rooms::is_group(id)) {
         rooms::registry().observe(conversation, &message.sender.peer_id);
     }
     let key = (message.sender.peer_id.clone(), message.idempotency_key.clone());
@@ -1765,38 +1879,6 @@ async fn handle_message(
             });
         }
     }
-    // Only a new message: a repeat of an older invite must not undo a newer one.
-    let invite = rooms::registry().apply_invite(
-        message.conversation.as_deref(),
-        &message.sender.peer_id,
-        &holder_peer_id,
-        &text,
-    );
-    let text = match invite {
-        None => text,
-        Some(applied) => {
-            tracing::info!(
-                target: "idfon.holder",
-                message_id = %message.message_id,
-                peer_id = %message.sender.peer_id,
-                result = ?applied,
-                "room invite read"
-            );
-            // The roster itself (keys, device sets, the group's photo) is
-            // never a turn: the agent answered it to the whole group at every
-            // rename. Only being added is one, in words.
-            match applied {
-                rooms::Invite::Applied { joined: Some(note), .. } => note,
-                _ => {
-                    return Ok(MessageAck {
-                        message_id: message.message_id,
-                        status: AckStatus::Accepted,
-                    })
-                }
-            }
-        }
-    };
-
     let room = message
         .conversation
         .as_deref()
@@ -2287,10 +2369,8 @@ async fn handle_reply_inner(
             .await
             .map_err(|_| anyhow!("turn backend disconnected"));
     };
-    if !may_receive(&in_reply_to, &target, |room, peer| {
-        rooms::registry().is_member(room, peer)
-    }) {
-        tracing::warn!(target: "idfon.holder", in_reply_to = %in_reply_to, "reply dropped: its recipient is not in the room it answers");
+    if !may_receive(&in_reply_to, &target, rooms::registry()) {
+        tracing::warn!(target: "idfon.holder", in_reply_to = %in_reply_to, "reply dropped: its recipient is not in the group it answers");
         return out_tx
             .send(unknown_target_ack(in_reply_to))
             .await
@@ -2374,18 +2454,19 @@ async fn handle_reply_inner(
 }
 
 /// Whether `target` may get the reply `in_reply_to` names
-/// (`<recipient's turn>|<answered turn>|<recipient>`). Who asked always may;
-/// anyone else only as a current member of the room it was asked in, whatever
-/// recipients the agent's session collected.
-fn may_receive(in_reply_to: &str, target: &ReplyTarget, is_member: impl Fn(&str, &str) -> bool) -> bool {
+/// (`<recipient's turn>|<answered turn>|<recipient>`). Who asked may, unless
+/// they asked in a group they are out of now; anyone else only as a current
+/// member of the group it was asked in, whatever recipients the agent's
+/// session collected.
+fn may_receive(in_reply_to: &str, target: &ReplyTarget, rooms: &rooms::RoomRegistry) -> bool {
+    let conversation = target.conversation.as_deref();
     let mut turns = in_reply_to.split('|');
     let own = turns.next();
     match turns.next() {
-        Some(answered) if Some(answered) != own => target
-            .conversation
-            .as_deref()
-            .is_some_and(|room| is_member(room, &target.peer_id)),
-        _ => true,
+        Some(answered) if Some(answered) != own => {
+            conversation.is_some_and(|group| rooms.is_member(group, &target.peer_id))
+        }
+        _ => conversation.is_none_or(|group| rooms.holds_target(group, &target.peer_id)),
     }
 }
 
@@ -2396,7 +2477,7 @@ async fn reply_target(targets: &Targets, in_reply_to: &str) -> Option<ReplyTarge
 }
 
 /// The ack for a reply whose target is gone: aged out (`journal::MAX_TARGET_AGE`;
-/// a room member's latest is held while the roster lists them) or evicted. That reply is
+/// a group member's latest is held while they are in it) or evicted. That reply is
 /// answered alone; an error frame would fail every bridge request in flight,
 /// and Eve would retry it.
 fn unknown_target_ack(in_reply_to: String) -> IpcFrame {
@@ -3104,6 +3185,8 @@ enum HolderError {
     Auth(AuthError),
     CapabilityDenied,
     Unauthorized,
+    NotInGroup,
+    NotInGroupYet,
     ExpiredTicket,
     AgentCapabilityDenied,
     RateLimited,
@@ -3114,11 +3197,12 @@ enum HolderError {
 impl HolderError {
     /// The rejected acknowledgment the sender gets for this refusal, so it
     /// stops resending what would be refused again (only rate and resource
-    /// limits are worth a retry).
+    /// limits, and a group's message before the group, are worth a retry).
     fn reject(&self, message_id: idfon_protocol::MessageId) -> MessageAck {
         let (code, retryable) = match self {
             Self::Auth(_) | Self::Unauthorized => (ErrorCode::Unauthorized, false),
-            Self::CapabilityDenied | Self::ExpiredTicket | Self::AgentCapabilityDenied => {
+            Self::NotInGroupYet => (ErrorCode::Unauthorized, true),
+            Self::CapabilityDenied | Self::ExpiredTicket | Self::AgentCapabilityDenied | Self::NotInGroup => {
                 (ErrorCode::CapabilityDenied, false)
             }
             Self::RateLimited => (ErrorCode::RateLimited, true),
@@ -3140,8 +3224,10 @@ impl HolderError {
     fn code(&self) -> &'static str {
         match self {
             Self::Auth(_) => "unauthorized",
-            Self::CapabilityDenied | Self::ExpiredTicket | Self::AgentCapabilityDenied => "capability_denied",
-            Self::Unauthorized => "unauthorized",
+            Self::CapabilityDenied | Self::ExpiredTicket | Self::AgentCapabilityDenied | Self::NotInGroup => {
+                "capability_denied"
+            }
+            Self::Unauthorized | Self::NotInGroupYet => "unauthorized",
             Self::RateLimited => "rate_limited",
             Self::ResourceLimit => "resource_limit",
             Self::IdempotencyConflict => "idempotency_key_conflict",
@@ -3155,6 +3241,8 @@ impl std::fmt::Display for HolderError {
             Self::Auth(error) => write!(f, "message authentication failed: {error}"),
             Self::CapabilityDenied => write!(f, "message.receive capability denied"),
             Self::Unauthorized => write!(f, "sender is not allowed"),
+            Self::NotInGroup => write!(f, "not in the group"),
+            Self::NotInGroupYet => write!(f, "not in this group with the sender yet"),
             Self::ExpiredTicket => write!(f, "capability ticket is expired"),
             Self::AgentCapabilityDenied => write!(f, "agent.receive capability denied"),
             Self::RateLimited => write!(f, "peer message rate limit exceeded"),
@@ -3778,14 +3866,41 @@ mod tests {
             trace: None,
             call_id: None,
         };
-        let member = |room: &str, peer: &str| room == "room" && peer == "b";
+        let group = "r_000000000000000000000000000000b0";
+        let rooms = rooms::RoomRegistry::default();
+        let tell = |state: &GroupState| {
+            let said = rooms::Said {
+                group,
+                sender: "a",
+                state: Some(state),
+                digest: None,
+                admitted: true,
+            };
+            rooms.judge("agent", &said)
+        };
+        let mut state = GroupState {
+            id: group.into(),
+            ..GroupState::default()
+        };
+        for member in ["a", "b", "agent"] {
+            state.put_in("a", member, Default::default()).unwrap();
+        }
+        // Not known as a group: its own turn only.
+        assert!(!may_receive("b:1|a:9|b", &target(Some(group)), &rooms));
+        assert!(may_receive("b:1", &target(Some(group)), &rooms));
+        tell(&state);
         // Its own turn, in any conversation.
-        assert!(may_receive("b:1|b:1|b", &target(None), member));
-        assert!(may_receive("b:1", &target(Some("thread")), member));
+        assert!(may_receive("b:1|b:1|b", &target(None), &rooms));
+        assert!(may_receive("b:1", &target(Some("thread")), &rooms));
         // Someone else's turn.
-        assert!(may_receive("b:1|a:9|b", &target(Some("room")), member));
-        assert!(!may_receive("b:1|a:9|b", &target(Some("room")), |_, _| false));
-        assert!(!may_receive("b:1|a:9|b", &target(None), member));
+        assert!(may_receive("b:1|a:9|b", &target(Some(group)), &rooms));
+        assert!(!may_receive("b:1|a:9|b", &target(Some("thread")), &rooms));
+        assert!(!may_receive("b:1|a:9|b", &target(None), &rooms));
+        // Taken out since: nothing more, their own turn included.
+        state.take_out("a", "b");
+        tell(&state);
+        assert!(!may_receive("b:1|a:9|b", &target(Some(group)), &rooms));
+        assert!(!may_receive("b:1|b:1|b", &target(Some(group)), &rooms));
     }
 
     /// Every envelope a contact's message may hold, under changed input
@@ -4037,6 +4152,7 @@ mod tests {
                 live_params: serde_json::json!({}),
                 journal: Arc::new(std::sync::Mutex::new(journal::Journal::open(&home).unwrap())),
                 stats: Arc::new(std::sync::Mutex::new(stats::Stats::new(home.join("stats.jsonl")))),
+                lanes: SharedLanes::default(),
             };
             Self {
                 inbound,
@@ -4053,6 +4169,16 @@ mod tests {
             room: Option<&str>,
             text: &str,
         ) -> std::result::Result<MessageAck, TransportError> {
+            self.say_with(Some(self.ticket.clone()), key, room, text).await
+        }
+
+        async fn say_with(
+            &self,
+            ticket: Option<CapabilityTicket>,
+            key: &str,
+            room: Option<&str>,
+            text: &str,
+        ) -> std::result::Result<MessageAck, TransportError> {
             let sender = self.sender.peer_id();
             let message = sign_message_with_ticket(
                 &self.sender,
@@ -4061,10 +4187,26 @@ mod tests {
                 MessageContent::Text { text: text.into() },
                 key,
                 room.map(str::to_owned),
-                Some(self.ticket.clone()),
+                ticket,
             )
             .unwrap();
             handle_message(message, sender, self.inbound.clone()).await
+        }
+
+        /// The refusal of a message the holder must not take: its code and
+        /// whether to try again.
+        async fn refused(
+            &self,
+            ticket: Option<CapabilityTicket>,
+            key: &str,
+            room: &str,
+            text: &str,
+        ) -> (ErrorCode, bool) {
+            let ack = self.say_with(ticket, key, Some(room), text).await.unwrap();
+            match ack.status {
+                AckStatus::Rejected(error) => (error.code, error.retryable),
+                taken => panic!("{text}: {taken:?}"),
+            }
         }
 
         /// The texts of the turns the agent got since the last look.
@@ -4101,28 +4243,77 @@ mod tests {
 
     #[tokio::test]
     async fn the_agent_hears_it_joined_a_group_not_every_change_to_it() {
-        let mut door = Door::open("invites").await;
+        let mut door = Door::open("groups").await;
         let (me, agent) = (door.sender.peer_id(), door.inbound.holder_peer_id.clone());
-        let invite = |name: &str, others: &[&str]| {
-            let members: Vec<_> = [me.as_str(), agent.as_str()]
-                .iter()
-                .chain(others)
-                .map(|id| serde_json::json!({"id": id, "deviceSet": "d1.x"}))
-                .collect();
-            let payload = serde_json::json!({
-                "id": "room-invites", "name": name, "members": members, "removed": [], "photo": "aGk=",
-            });
-            format!("IDFON-GROUP/1\npayload={}", BASE64.encode(payload.to_string()))
+        let id = "r_000000000000000000000000000000d1";
+        let room = Some(id);
+        let mut state = GroupState {
+            id: id.into(),
+            ..GroupState::default()
         };
-        let room = Some("room-invites");
-        door.say("k1", room, &invite("Trip", &["ann"])).await.unwrap();
+        state.set_name(&me, Some("Trip".into())).unwrap();
+        for member in [me.as_str(), agent.as_str(), "ann"] {
+            state.put_in(&me, member, Default::default()).unwrap();
+        }
+        door.say("k1", room, &state.encode().unwrap()).await.unwrap();
         assert_eq!(door.turns(), ["I added you to the group \"Trip\" (2 other members)."]);
-        door.say("k2", room, &invite("Trip to Rome", &["ann", "bob"]))
+        state.set_name(&me, Some("Trip to Rome".into())).unwrap();
+        state.put_in(&me, "bob", Default::default()).unwrap();
+        state.set_photo(&me, "aGk=".into()).unwrap();
+        let text = state.encode().unwrap();
+        door.say("k2", room, &text).await.unwrap();
+        // Nor is one that is broken, or sent where it doesn't belong.
+        door.say("k3", room, &text[..text.len() - 9]).await.unwrap();
+        door.say("k4", None, &text).await.unwrap();
+        assert!(door.turns().is_empty());
+        door.say("k5", room, "which train?").await.unwrap();
+        assert_eq!(door.turns(), ["which train?"]);
+    }
+
+    #[tokio::test]
+    async fn someone_out_of_a_group_never_reaches_the_agent_in_it() {
+        let mut door = Door::open("gate").await;
+        let (me, agent) = (door.sender.peer_id(), door.inbound.holder_peer_id.clone());
+        let ticket = Some(door.ticket.clone());
+        let id = "r_000000000000000000000000000000d2";
+        // Not heard of yet: refused for now, and taken once the state came.
+        assert_eq!(
+            door.refused(ticket.clone(), "k1", id, "hi").await,
+            (ErrorCode::Unauthorized, true)
+        );
+        let mut state = GroupState {
+            id: id.into(),
+            ..GroupState::default()
+        };
+        for member in [me.as_str(), agent.as_str(), "ann"] {
+            state.put_in(&me, member, Default::default()).unwrap();
+        }
+        let first = state.encode().unwrap();
+        // Adding the agent takes its ticket.
+        assert_eq!(
+            door.refused(None, "k2", id, &first).await,
+            (ErrorCode::CapabilityDenied, false)
+        );
+        door.say("k3", Some(id), &first).await.unwrap();
+        door.say("k1", Some(id), "hi").await.unwrap();
+        assert_eq!(door.turns().last().map(String::as_str), Some("hi"));
+
+        // A member changes the group without one, and writes no turn.
+        state.take_out(&me, &me);
+        door.say_with(None, "k4", Some(id), &state.encode().unwrap())
             .await
             .unwrap();
+        for (key, text) in [("k5", "still here"), ("k6", "IDFON-TYPING/1\n"), ("k7", first.as_str())] {
+            assert_eq!(
+                door.refused(ticket.clone(), key, id, text).await,
+                (ErrorCode::CapabilityDenied, false),
+                "{text}"
+            );
+        }
         assert!(door.turns().is_empty());
-        door.say("k3", room, "which train?").await.unwrap();
-        assert_eq!(door.turns(), ["which train?"]);
+        // In their own chat with the agent nothing changed.
+        door.say("k8", None, "hello").await.unwrap();
+        assert_eq!(door.turns(), ["hello"]);
     }
 
     #[test]
