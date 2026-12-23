@@ -88,7 +88,8 @@ model-chosen value as attacker-chosen.
   members send (`crates/eve-idfon/src/rooms.rs`); it never overwrites a copy,
   and nothing else decides membership. Every message in a group passes
   `RoomRegistry::judge` before anything reads it: someone who is out is refused
-  for good, someone not named for now, and their states count for nothing. Being
+  for good (and told so), someone not named for now (and told nothing: the id is
+  in every link to the group), and their states count for nothing. Being
   added takes the holder's ticket; a member's change does not. A state goes only
   to the endpoint the sender's message came from, never to an address a state
   names, at most once a minute per sender and group and never twice for the same
@@ -96,7 +97,7 @@ model-chosen value as attacker-chosen.
   someone else's group. Tests:
   `two_changes_at_once_end_the_same_in_either_order`,
   `someone_taken_out_is_refused_for_good_and_an_old_state_does_not_put_them_back`,
-  `someone_not_named_may_try_again_and_gets_the_state`,
+  `someone_not_named_may_try_again_and_learns_nothing`,
   `the_agent_taken_out_stays_out_until_it_is_added_again`,
   `a_group_the_holder_has_not_heard_of_is_asked_for_only_of_someone_it_admits`,
   `copies_that_differ_are_answered_once_a_minute_and_never_twice_for_the_same_two`,

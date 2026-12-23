@@ -253,8 +253,24 @@ impl Groups {
     /// same two copies. Two sides that can't agree (a clock far off) would
     /// answer each other for ever.
     fn answer(&mut self, group: &str, sender: &str, theirs: &str, now: Instant) -> Option<String> {
+        self.answer_with(None, group, sender, theirs, now)
+    }
+
+    /// [`Self::answer`], with `only` in place of the holder's whole state.
+    fn answer_with(
+        &mut self,
+        only: Option<&GroupState>,
+        group: &str,
+        sender: &str,
+        theirs: &str,
+        now: Instant,
+    ) -> Option<String> {
         let known = self.all.get(group);
-        let ours = known.map_or_else(|| empty(group).digest(), |known| known.digest.clone());
+        let ours = match (only, known) {
+            (Some(only), _) => only.digest(),
+            (None, Some(known)) => known.digest.clone(),
+            (None, None) => empty(group).digest(),
+        };
         let theirs: String = theirs.chars().take(DIGEST_CHARS).collect();
         let recent = |answer: &Answer| now.saturating_duration_since(answer.at) < ANSWER_EVERY;
         if let Some(answers) = self.answered.get(sender) {
@@ -265,8 +281,9 @@ impl Groups {
                 return None;
             }
         }
-        let text = known
-            .map_or_else(|| empty(group).encode(), |known| known.state.encode())
+        let text = only
+            .or(known.map(|known| &known.state))
+            .map_or_else(|| empty(group).encode(), GroupState::encode)
             .inspect_err(
                 |error| tracing::warn!(target: "idfon.holder", group = %group, error = %error, "group state not sent"),
             )
@@ -370,11 +387,18 @@ impl RoomRegistry {
         let was_in = known.is_some_and(|state| state.is_in(me));
         let digest = said.digest.unwrap_or_default();
         if let Some(state) = known.filter(|_| was_in) {
-            if state.is_out(sender) {
-                return Verdict::refused(Refusal::Out, None);
+            // Someone out may not have heard: they are told that and nothing
+            // else. Someone never named gets nothing: anyone who has a link
+            // to the group knows its id.
+            if let Some(fact) = state.people.get(sender).filter(|_| state.is_out(sender)) {
+                let only = GroupState::only(group, sender, fact.clone());
+                return Verdict::refused(
+                    Refusal::Out,
+                    groups.answer_with(Some(&only), group, sender, digest, now),
+                );
             }
             if !state.is_in(sender) {
-                return Verdict::refused(Refusal::NotYet, groups.answer(group, sender, digest, now));
+                return Verdict::refused(Refusal::NotYet, None);
             }
         } else if !said.admitted {
             return Verdict::refused(Refusal::NotYet, None);
@@ -730,7 +754,11 @@ mod tests {
         let mut now = old.clone();
         now.take_out("a", "c");
         registry.state("a", &now);
-        assert_eq!(registry.text("c"), Verdict::refused(Refusal::Out, None));
+        // They write, so they may not have heard: told that, and no more.
+        let told = registry.text("c");
+        assert_eq!(told.refused, Some(Refusal::Out));
+        assert!(sent(&told).is_out("c"));
+        assert_eq!(sent(&told).people.len(), 1);
         // Nor does their state count, whatever it says.
         let mut theirs = old.clone();
         theirs.set_name("c", Some("Mine".into())).unwrap();
@@ -744,13 +772,11 @@ mod tests {
     }
 
     #[test]
-    fn someone_not_named_may_try_again_and_gets_the_state() {
+    fn someone_not_named_may_try_again_and_learns_nothing() {
         let registry = RoomRegistry::default();
         let state = made(ROOM, "a", &["b", ME]);
         registry.state("a", &state);
-        let verdict = registry.text("x");
-        assert_eq!(verdict.refused, Some(Refusal::NotYet));
-        assert_eq!(sent(&verdict), state);
+        assert_eq!(registry.text("x"), Verdict::refused(Refusal::NotYet, None));
         // Nor can they write themselves in.
         let forged = made(ROOM, "x", &[ME]);
         assert_eq!(registry.state("x", &forged).refused, Some(Refusal::NotYet));
