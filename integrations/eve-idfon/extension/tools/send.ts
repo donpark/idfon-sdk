@@ -2,7 +2,7 @@ import { defineTool } from "eve/tools";
 import { z } from "zod";
 
 import { bridge } from "../bridge";
-import { envelopes } from "../envelopes";
+import { envelopes, escapeEnvelopes } from "../envelopes";
 
 // Send a message to another peer (not the caller: replies to the caller go
 // through your normal reply). Things other tools produced (a stored file, a
@@ -58,7 +58,7 @@ export default defineTool({
       peer_id: input.peerId,
       endpoint_id: input.endpointId,
       capability_ticket: input.capabilityTicket,
-      text: [input.text, ...attached].join("\n"),
+      text: [escapeEnvelopes(input.text), ...attached].join("\n"),
       conversation: input.conversation,
       a2a_depth: input.a2aDepth,
     });

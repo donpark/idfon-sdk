@@ -23,6 +23,10 @@
 //   sender-bound ticket (`ticket --subject <peer>`) — and returns it.
 //   Codes are one-shot and live only while `--serve` runs.
 //
+// The page answers on the LAN (the phone must reach it), and whoever loads it
+// can join every contact here, so it lives under a random path made at each
+// start: only the printed address opens it. Without the path everything is 404.
+//
 // That redemption is the whole pairing dance replaced: the holder's binding
 // (`ticket.subject == sender.peer_id`) stays, the console round-trip goes.
 //
@@ -30,6 +34,7 @@
 // runs the agents); widen to a shared registry if contacts ever live apart.
 
 import { spawnSync } from "node:child_process";
+import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import http from "node:http";
@@ -93,8 +98,13 @@ function envelope(contact, { capability, auth }) {
   return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
+/** A device's peer id. One id a line in the allow file: a line break in
+ *  `subject` would admit a second peer. */
+const isPeerId = (subject) => typeof subject === "string" && /^[0-9a-f]{64}$/.test(subject);
+
 /** Admit `subject` to a protected contact: allow-list + sender-bound ticket. */
 function admit(contact, subject) {
+  if (!isPeerId(subject)) return null;
   const allow = path.join(contact.home, "allowed-peers");
   const listed = existsSync(allow) ? readFileSync(allow, "utf8").split("\n") : [];
   if (!listed.includes(subject)) writeFileSync(allow, `${listed.filter(Boolean).concat(subject).join("\n")}\n`);
@@ -106,7 +116,8 @@ function admit(contact, subject) {
 class Codes {
   #map = new Map();
   issue(instance) {
-    const code = Math.random().toString(36).slice(2, 8).toUpperCase();
+    const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const code = Array.from({ length: 8 }, () => letters[randomInt(letters.length)]).join("");
     this.#map.set(code, instance);
     return code;
   }
@@ -207,6 +218,13 @@ function cardRow(contact, codes, redeemURL) {
   };
 }
 
+/** What a request asks for: nothing unless it knows the secret path. */
+function route(method, url, base) {
+  if (method === "GET" && url === `${base}/`) return "page";
+  if (method === "POST" && url === `${base}/redeem`) return "redeem";
+  return null;
+}
+
 // ---------- self-test (no holder, no network)
 
 function selfTest() {
@@ -220,6 +238,17 @@ function selfTest() {
   const code = codes.issue("x");
   if (codes.redeem(code.toLowerCase()) !== "x") throw new Error("code redeem is case-insensitive");
   if (codes.redeem(code) !== null) throw new Error("codes are one-shot");
+  // Refused before the allow file or the holder is touched.
+  const peer = "ab".repeat(32);
+  for (const bad of [undefined, "", "peer", peer.toUpperCase(), `${peer}\n${peer}`, [peer]]) {
+    if (admit(contact, bad) !== null) throw new Error(`admitted a bad peer id: ${JSON.stringify(bad)}`);
+  }
+  const base = `/${randomBytes(16).toString("hex")}`;
+  if (route("GET", `${base}/`, base) !== "page") throw new Error("the page is not under its secret path");
+  if (route("POST", `${base}/redeem`, base) !== "redeem") throw new Error("redeem is not under its secret path");
+  for (const [method, url] of [["GET", "/"], ["POST", "/redeem"], ["GET", "/x/"], ["GET", base]]) {
+    if (route(method, url, base) !== null) throw new Error(`${method} ${url} answered without the secret path`);
+  }
   console.log("ALL OK");
 }
 
@@ -246,14 +275,19 @@ if (flag("self-test")) {
     console.log(`idfon:// page: file://${out}`);
   } else {
     const host = lanAddress();
+    const base = `/${randomBytes(16).toString("hex")}`;
     const server = http.createServer(async (request, response) => {
-      if (request.method === "GET" && request.url === "/") {
+      const wanted = route(request.method, request.url, base);
+      if (wanted === "page") {
         // Fresh page, fresh codes: every reload re-arms the one-shot codes.
         response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-        response.end(renderPage(rowsFor(`http://${host}:${port}/redeem`)));
-      } else if (request.method === "POST" && request.url === "/redeem") {
+        response.end(renderPage(rowsFor(`http://${host}:${port}${base}/redeem`)));
+      } else if (wanted === "redeem") {
         let body = "";
-        for await (const chunk of request) body += chunk;
+        for await (const chunk of request) {
+          body += chunk;
+          if (body.length > 4096) return request.destroy();
+        }
         let reply, status;
         try {
           const { code, subject } = JSON.parse(body);
@@ -278,9 +312,9 @@ if (flag("self-test")) {
       }
     });
     server.listen(port, () => {
-      console.error(`test-contacts-page: ${contacts.length} contact(s) on http://${host}:${port}/`);
+      console.error(`test-contacts-page: ${contacts.length} contact(s) on http://${host}:${port}${base}/`);
       for (const contact of contacts) console.error(`  - ${contact.instance}${contact.live ? "" : " (protected)"}`);
-      console.log(`http://${host}:${port}/`);
+      console.log(`http://${host}:${port}${base}/`);
     });
   }
 }

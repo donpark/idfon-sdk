@@ -6,6 +6,18 @@
 // byte-for-byte what the tools wrote before; changing one is a protocol
 // change (docs/reply-blocks.md, crates/idfon-protocol/src/blocks.rs).
 
+/**
+ * Text a model wrote, with every `IDFON-<KIND>/<n>` header broken
+ * (`IDFON_LIVE/1`). The apps cut a reply at such a header wherever it stands,
+ * so a model talked into writing one would send an invite, a call or a card in
+ * the agent's name. Only tools send envelopes, through the outbox. (The
+ * holder's twin: `escape_envelopes` in `crates/eve-idfon/src/lib.rs`.)
+ */
+export function escapeEnvelopes(text: string): string {
+  // U+212A (KELVIN SIGN) compares equal to K in the apps' string search.
+  return text.replaceAll("\u212a", "K").replace(/IDFON-(?=[A-Z0-9-]*\/)/g, "IDFON_");
+}
+
 /** `HEADER\n{json}`. */
 export function jsonEnvelope(kind: string, body: unknown): string {
   return `IDFON-${kind}/1\n${JSON.stringify(body)}`;
@@ -15,7 +27,9 @@ export function jsonEnvelope(kind: string, body: unknown): string {
 export function kvEnvelope(kind: string, fields: Record<string, string | number | undefined>): string {
   const lines = Object.entries(fields)
     .filter(([, value]) => value !== undefined)
-    .map(([key, value]) => `${key}=${value}`);
+    // One line each: a line break in a value (a model picks some) would start
+    // a field, or another envelope, of its own.
+    .map(([key, value]) => `${key}=${String(value).replace(/[\r\n]+/g, " ")}`);
   return [`IDFON-${kind}/1`, ...lines].join("\n");
 }
 

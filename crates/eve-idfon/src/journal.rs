@@ -620,6 +620,7 @@ mod tests {
             endpoint_id: "endpoint".into(),
             idempotency_key: format!("idem-{key}"),
             conversation: None,
+            room: false,
             text: format!("secret text {key}"),
             blob_ticket: None,
             size_bytes: None,

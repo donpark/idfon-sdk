@@ -146,8 +146,10 @@ and user accounts) and follows entirely from idfon's uniform peer identity.
 
 The channel-local address maps a conversation to a durable session:
 
-- **address** = peer endpoint id (or `peer_id`), optionally scoped by a
-  `conversation` token for multiple threads per peer.
+- **address** = the sender's verified `peer_id`, optionally scoped by a
+  `conversation` token for multiple threads per peer. Peers share a session
+  only in a room whose roster (`IDFON-GROUP/1`) lists the sender and the agent
+  (`extension/session-address.ts`); without the roster each gets their own.
 - One peer (or peer+conversation) ↔ one Eve `sessionId`, persisted by the
   channel so follow-ups resume the same durable conversation.
 - `turnPolicy` (Eve's `steer`/`queue`) decides what happens when a message
@@ -332,8 +334,8 @@ managed-child packaging the attestation is the IPC channel itself.
   rather than external URLs or sandbox paths (Eve explicitly does not treat
   sandbox files as durable storage).
 - **Live media**: `idfon__publish-live` (requiring the authenticated
-  `live.audio.publish` or `live.video.publish` grant) returns an idfon **stream
-  ticket**; file-backed audio and fragmented-MP4 video are delivered through
+  `live.audio.publish` or `live.video.publish` grant) publishes a file from
+  `<home>/live` and returns an idfon **stream ticket**; file-backed audio and fragmented-MP4 video are delivered through
   the pinned `idfon-media`/MoQ plane and referenced in the turn. It has no Eve
   session equivalent.
 - **Durable publication**: the extension's `publish_file` tool publishes a

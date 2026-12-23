@@ -6,7 +6,8 @@
     "node": ">=24"
   },
   "scripts": {
-    "clean": "rm -rf .output dist"
+    "clean": "rm -rf .output dist",
+    "test": "node --test test/"
   },
   "dependencies": {
     "eve": "1.20.0",

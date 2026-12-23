@@ -317,6 +317,16 @@ impl RoomRegistry {
         }
     }
 
+    /// Whether `conversation` is a room whose roster lists both `peer` and
+    /// the holder. Only a roster proves it: anyone can write under any
+    /// `conversation`, so a sender merely seen in one is not a member.
+    pub fn is_member(&self, conversation: &str, peer: &str) -> bool {
+        self.rosters()
+            .rooms
+            .get(conversation)
+            .is_some_and(|roster| roster.listed && roster.members.contains(peer))
+    }
+
     /// Whether `peer`'s latest reply target in `conversation` outlives
     /// `journal::MAX_TARGET_AGE`: a room's reply goes to every member's
     /// latest turn, however long ago they wrote. With a roster, while it
@@ -477,6 +487,27 @@ mod tests {
             })
         );
         assert!(!registry.holds_target("room", "peer-a"));
+        assert!(!registry.is_member("room", "peer-a"));
+    }
+
+    #[test]
+    fn only_a_roster_makes_a_sender_a_member() {
+        let registry = RoomRegistry::default();
+        // Writing under a conversation, even with others in it, joins nothing.
+        registry.observe("room", "peer-a");
+        registry.observe("room", "stranger");
+        assert!(registry.is_room(Some("room")));
+        assert!(!registry.is_member("room", "stranger"));
+
+        let roster = invite("room", &["peer-a", "peer-b", "agent"]);
+        registry.apply_invite(Some("room"), "peer-a", "agent", &roster);
+        assert!(registry.is_member("room", "peer-a"));
+        assert!(registry.is_member("room", "peer-b"));
+        assert!(!registry.is_member("room", "stranger"));
+        // Nor can an outsider write itself in.
+        let forged = invite("room", &["stranger", "agent"]);
+        registry.apply_invite(Some("room"), "stranger", "agent", &forged);
+        assert!(!registry.is_member("room", "stranger"));
     }
 
     #[test]

@@ -4,6 +4,9 @@ import path from "node:path";
 import { defineTool } from "eve/tools";
 import { z } from "zod";
 
+/** Search words; never one of the script's own `--options`. */
+const words = z.string().max(100).regex(/^[^-]/).optional();
+
 // Search the Radio Browser directory for live stations (docs/live-radio.md
 // "Searching the directory"): `scripts/radio-stations-opml.mjs --json`,
 // liveness-checked, so every result actually serves audio now. With `add`, the
@@ -16,9 +19,9 @@ export default defineTool({
     "liveness-checked. Set `add` to append the matches to this contact's " +
     "station menu, then call `radio-menu` so the caller can play one.",
   inputSchema: z.object({
-    query: z.string().optional().describe("Station name words, e.g. \"bbc radio\"."),
-    country: z.string().optional().describe("Country name, e.g. \"Germany\"."),
-    tag: z.string().optional().describe("Genre/tag, e.g. \"jazz\" or \"news\"."),
+    query: words.describe("Station name words, e.g. \"bbc radio\"."),
+    country: words.describe("Country name, e.g. \"Germany\"."),
+    tag: words.describe("Genre/tag, e.g. \"jazz\" or \"news\"."),
     limit: z.number().int().min(1).max(20).default(6),
     add: z
       .boolean()

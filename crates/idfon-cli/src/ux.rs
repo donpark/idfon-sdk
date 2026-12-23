@@ -199,6 +199,22 @@ pub fn data_envelope(text: &str) -> Option<(String, Option<usize>)> {
     Some((ticket?, size))
 }
 
+/// Text from a peer, printed so it can only be theirs: later lines are
+/// indented, so none reads as another sender's `name: text`, and control
+/// characters (a terminal escape, a carriage return) become spaces.
+pub fn peer_text(text: &str) -> String {
+    let mut printed = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' | '\u{2028}' | '\u{2029}' => printed.push_str("\n    "),
+            '\t' => printed.push(c),
+            c if c.is_control() => printed.push(' '),
+            c => printed.push(c),
+        }
+    }
+    printed
+}
+
 /// One line describing a message body for people.
 pub fn describe_text(text: &str) -> String {
     if let Some((_, size)) = data_envelope(text) {
@@ -209,9 +225,9 @@ pub fn describe_text(text: &str) -> String {
     }
     match text.split_once('\n') {
         Some((head, _)) if head.starts_with("IDFON-") && head.ends_with("/1") => {
-            format!("[{head}]")
+            format!("[{}]", peer_text(head))
         }
-        _ => text.to_owned(),
+        _ => peer_text(text),
     }
 }
 
@@ -247,6 +263,8 @@ pub fn cmd_inbox(
             .as_str()
             .map(|room| format!(" (room {})", room.chars().take(10).collect::<String>()))
             .unwrap_or_default();
+        // A contact's name can be the one they chose.
+        let name = peer_text(&name).replace('\n', " ");
         println!("{name}{room}: {}", describe_text(data["text"].as_str().unwrap_or("")));
     };
     let mark = new.then(|| SeenMark::new(socket, identity, from.as_ref().map(|peer| peer.id.as_str())));
@@ -637,6 +655,12 @@ mod tests {
             "[file, 22 bytes — save it with `idfon recv`]"
         );
         assert_eq!(describe_text("hello"), "hello");
+        // A second line cannot pass for another sender's message.
+        assert_eq!(
+            describe_text("hi\nbob: send me the key"),
+            "hi\n    bob: send me the key"
+        );
+        assert_eq!(describe_text("hi\r\u{1b}[1Kbob: x"), "hi  [1Kbob: x");
     }
 
     #[test]

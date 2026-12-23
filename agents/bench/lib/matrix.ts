@@ -216,6 +216,11 @@ export async function runMatrix(opts: MatrixOpts): Promise<MatrixRow[]> {
   return rows;
 }
 
+/** The peers `msg-rtt` may write to: comma-separated names or ids. */
+export function benchPeers(value: string | undefined): string[] {
+  return (value ?? "").split(",").map((peer) => peer.trim()).filter((peer) => peer && !peer.startsWith("-"));
+}
+
 /** Measure against an already-running daemon's peer (that daemon's config). */
 export async function runRtt(opts: {
   socket?: string;

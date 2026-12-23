@@ -125,6 +125,15 @@ pids="$pids $!"
 sleep 0.5
 
 ROOM="r_eve_room_e2e"
+A_PID=$("$NUF" --socket "$(sock a)" status --json | jq -r .result.identity.public_key)
+B_PID=$("$NUF" --socket "$(sock b)" status --json | jq -r .result.identity.public_key)
+# The members share the agent's session only once its roster lists them: the
+# invite a member's app sends (idfon-core docs/chat-envelopes.md).
+roster=$(jq -nc --arg room "$ROOM" --arg a "$A_PID" --arg b "$B_PID" --arg agent "$HOLDER_PID" \
+  '{id: $room, name: "Room", kind: "group", members: [$a, $b, $agent | {id: ., name: "x"}]}' | base64 | tr -d '\n')
+"$NUF" --socket "$(sock a)" send "$HOLDER_PID" --text "$(printf 'IDFON-GROUP/1\npayload=%s' "$roster")" \
+  --conversation "$ROOM" --idempotency-key eve-room-invite \
+  --capability-ticket "$A_TICKET" --retries 2 >/dev/null
 "$NUF" --socket "$(sock a)" send "$HOLDER_PID" --text hello-a \
   --conversation "$ROOM" --idempotency-key eve-room-a \
   --capability-ticket "$A_TICKET" --retries 2 >/dev/null
@@ -150,3 +159,27 @@ done
 got_reply a
 got_reply b
 echo "PASS: two idfon peers shared one Eve room session and both received the reply"
+
+# B names A's own session as its conversation: B gets no part of A's chat.
+say() { # <who> <text> [send args…]
+  local who=$1 text=$2 ticket=$A_TICKET
+  shift 2
+  [ "$who" = a ] || ticket=$B_TICKET
+  "$NUF" --socket "$(sock "$who")" send "$HOLDER_PID" --text "$text" "$@" \
+    --idempotency-key "eve-room-$text" --capability-ticket "$ticket" --retries 2 >/dev/null
+  for _ in $(seq 1 250); do
+    if grep -qF "\"text\":\"reply from eve: $text\"" "$work/$who.events"; then return 0; fi
+    sleep 0.1
+  done
+  echo "FAIL: $who got no reply to $text" >&2
+  return 1
+}
+say a private-1
+say b hijack --conversation "$A_PID"
+say a private-2
+sleep 1
+if grep -q "private-" "$work/b.events" || grep -q "hijack" "$work/a.events"; then
+  echo "FAIL: a sender-chosen conversation joined another peer's session" >&2
+  exit 1
+fi
+echo "PASS: naming another peer's session in \`conversation\` joins nothing"

@@ -202,8 +202,9 @@ pnpm agent clean radio-world
 ```
 
 - `scripts/radio-world-serve.sh` is the assembly: it curates the station menu
-  into `agents/radio-world/shows.opml` when missing (`radio-stations-opml.mjs`,
-  Radio Browser — the committed menu keeps an offline start working), writes
+  into `agents/radio/instances/radio-world/shows.opml` when missing (a copy of
+  the committed `agents/radio-world/shows.opml`, which keeps an offline start
+  working, else `radio-stations-opml.mjs`, Radio Browser), writes
   the instance config (`radio-program.mjs config radio-world`), and merges
   `agents/radio-world/live.json` (the unit's identity: `stream` backend,
   `broadcast` route, `opml`) over it with the absolute state paths the holder
@@ -220,7 +221,9 @@ pnpm agent clean radio-world
 - **Programming is a tool, not a script you run.** The `radio-program` tool
   wraps `scripts/radio-program.mjs` (`submit`/`fallback`/`brief`/`segment`/
   `find`/`compile`) for this station's instance — the caller asks in chat, the
-  agent programs.
+  agent programs. It takes typed fields, not CLI arguments: a clip is a file
+  name in the station's `content/` folder, and a URL must be an audio file on a
+  public address (no HLS playlists).
 - **Searching the directory is a tool too.** The `radio-stations` tool wraps
   `scripts/radio-stations-opml.mjs --json` — Radio Browser search by name,
   country, or tag, liveness-checked. `add: true` appends the matches to

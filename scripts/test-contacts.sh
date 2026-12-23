@@ -14,7 +14,7 @@ cd "$root"
 action=${1:-}
 shift || true
 
-run=/tmp/idfon-test-contacts   # scratch only: pid, serve log, static snapshot
+run=${TMPDIR:-/tmp}/idfon-test-contacts   # scratch only: pid, serve log, static snapshot
 
 pid_of() { [ -s "$run/pid" ] && cat "$run/pid" || true; }
 running() { local p; p=$(pid_of); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }

@@ -5,7 +5,9 @@ import { parseAnswers } from "eve/client";
 
 import extension from "../extension";
 import { logger } from "../log";
+import { escapeEnvelopes } from "../envelopes";
 import { drainEnvelopes } from "../outbox";
+import { sessionAddress } from "../session-address";
 import { bridge as client } from "../bridge";
 import { lateTurnNote } from "../late";
 
@@ -37,6 +39,9 @@ type TurnIn = {
   endpoint_id: string;
   idempotency_key: string;
   conversation?: string;
+  // The holder's word that `conversation` is a room this sender is in
+  // (../session-address.ts).
+  room?: boolean;
   text: string;
   blob_ticket?: string;
   size_bytes?: number;
@@ -135,7 +140,7 @@ async function deliverReply(sessionId: string, target: RouteState, message: stri
   // reply in tool-call order, so delivery never depends on the model
   // echoing them (docs/voice-multimodal.md).
   const emitted = drainEnvelopes(sessionId);
-  const text = [message, ...emitted].filter(Boolean).join("\n");
+  const text = [escapeEnvelopes(message), ...emitted].filter(Boolean).join("\n");
   if (!text) return;
   const members = Object.values(target.members);
   if (members.length === 0) {
@@ -148,7 +153,8 @@ async function deliverReply(sessionId: string, target: RouteState, message: stri
       await bridgeRetry("/reply", {
         // The holder uses this as the IPC correlation key. Add the recipient
         // so fan-out replies from one Eve turn cannot collide.
-        in_reply_to: `${member.messageId}|${target.turnMessageId}|${member.peerId}`,
+        // It sends another member's copy only to a current room member.
+        in_reply_to: `${member.messageId}|${target.turnMessageId ?? member.messageId}|${member.peerId}`,
         peer_id: member.peerId,
         endpoint_id: member.endpointId,
         conversation: target.conversation ?? undefined,
@@ -158,13 +164,6 @@ async function deliverReply(sessionId: string, target: RouteState, message: stri
   });
   replyTail = delivery.catch(() => {});
   await delivery;
-}
-
-// The Eve session a turn or an answer belongs to: one session per room
-// (every member shares it), else one per peer. Every route uses this, so an
-// input answer reaches the same session as the turn that asked.
-function sessionAddress(source: { conversation?: string | null; peer_id: string }): string {
-  return source.conversation || source.peer_id;
 }
 
 /** The bridge's secret header matches this instance's. No secret, no access. */
@@ -256,8 +255,8 @@ export default defineChannel<RouteState, Ctx>({
         peerId: completeTurn.peer_id,
         endpointId: completeTurn.endpoint_id,
       };
-      // A room is one Eve session shared by all senders; a 1:1 session is
-      // keyed by peer id. Either way the send is acknowledged only once Eve
+      // A room is one Eve session shared by its members; any other session
+      // is its sender's alone. Either way the send is acknowledged only once Eve
       // has the turn, so the holder closes it in its journal.
       const delivery = await from(address).send(message, {
         auth: authFor(completeTurn),
@@ -294,6 +293,7 @@ export default defineChannel<RouteState, Ctx>({
         peer_id?: string;
         endpoint_id?: string;
         conversation?: string;
+        room?: boolean;
         responses?: unknown;
         capabilities?: string[];
       };
@@ -306,7 +306,11 @@ export default defineChannel<RouteState, Ctx>({
       } catch {
         return Response.json({ error: "invalid input responses" }, { status: 400 });
       }
-      const address = sessionAddress({ conversation: input.conversation, peer_id: input.peer_id });
+      const address = sessionAddress({
+        conversation: input.conversation,
+        room: input.room,
+        peer_id: input.peer_id,
+      });
       await from(address).respond(responses, {
         auth: authFor({
           peer_id: input.peer_id,

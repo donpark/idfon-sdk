@@ -43,15 +43,15 @@ trap cleanup EXIT
 NUF="$core_target/release/idfon"
 HOLDER="$core_target/release/eve-idfon"
 A="$work/a/idfond.sock"
-mkdir -p "$work/a"
+mkdir -p "$work/a" "$work/live"
 printf '%064d' 29 >"$work/holder.key"
 if [ "$video_mode" = 1 ]; then
   ffmpeg -v error -y -f lavfi -i testsrc=duration=4:size=320x240:rate=15 \
     -pix_fmt yuv420p -c:v libx264 -profile:v baseline -level 3.0 -bf 0 \
     -g 15 -force_key_frames "expr:gte(t,n_forced*0.5)" \
-    -movflags +frag_keyframe+empty_moov+default_base_moof "$work/source.mp4"
+    -movflags +frag_keyframe+empty_moov+default_base_moof "$work/live/source.mp4"
 else
-  python3 - "$work/source.wav" <<'PY'
+  python3 - "$work/live/source.wav" <<'PY'
 import math, struct, sys, wave
 path = sys.argv[1]
 samples = [int(12000 * math.sin(2 * math.pi * 440 * i / 48000)) for i in range(48000)]
@@ -72,12 +72,12 @@ done
 A_PID=$("$NUF" --socket "$A" status --json | jq -r .result.identity.public_key)
 if [ "$video_mode" = 1 ]; then
   HOLDER_TICKET=$($HOLDER --key-file "$work/holder.key" ticket --subject "$A_PID" --capability live.video.publish)
-  source_file="$work/source.mp4"
+  source_file="$work/live/source.mp4"
   video_literal=true
   loop_literal=false
 else
   HOLDER_TICKET=$($HOLDER --key-file "$work/holder.key" ticket --subject "$A_PID" --capability live.audio.publish)
-  source_file="$work/source.wav"
+  source_file="$work/live/source.wav"
   video_literal=false
   loop_literal=true
 fi

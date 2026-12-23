@@ -183,8 +183,9 @@ against it. History rows stay in the gitignored `bench-results/`
 A dialable measurement service (pair it like any agent contact:
 `pnpm agent start bench`, then the printed `pnpm pair`/`-pair` commands). Tools:
 
-- `relay-matrix` — the §1 matrix from the agent's host
-- `msg-rtt` — §1's `rtt` against one peer
+- `relay-matrix` — the §1 matrix from the agent's host, on the default relay
+- `msg-rtt` — §1's `rtt` against one of the peers named in
+  `IDFON_BENCH_PEERS` (comma-separated; none by default)
 - `voice-report` — §2's parse of an attached/pasted log
 
 With no `EVE_IDFON_MODEL` the agent runs a deterministic mock model that

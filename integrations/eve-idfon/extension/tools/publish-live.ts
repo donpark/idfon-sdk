@@ -7,11 +7,11 @@ import { emitEnvelope } from "../outbox";
 
 export default defineTool({
   description:
-    "Publish a local audio (or video) file as a live stream and attach its ticket to your reply, " +
+    "Publish an audio (or video) file from the operator's live folder as a live stream and attach its ticket to your reply, " +
     "so the caller can tune in. Delivery is automatic: do not write the ticket or any IDFON-* text. " +
     "Stop it later with stop_live using the returned id.",
   inputSchema: z.object({
-    filePath: z.string().min(1),
+    filePath: z.string().min(1).describe("File name in the operator's live folder (<home>/live)."),
     name: z.string().min(1).default("eve-live"),
     loop: z.boolean().default(false),
     relay: z.boolean().default(true),

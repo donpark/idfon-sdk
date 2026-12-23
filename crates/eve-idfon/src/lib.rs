@@ -18,7 +18,12 @@ use idfon_protocol::{
     AckStatus, ApiError, Capability, ErrorCode, MessageAck, MessageContent, MessageEnvelope, VoiceMode, VoiceRoute,
 };
 use iroh::{protocol::Router, Endpoint, EndpointAddr, EndpointId};
-use iroh_blobs::{store::fs::FsStore, ticket::BlobTicket, BlobsProtocol, ALPN as BLOBS_ALPN};
+use iroh_blobs::{
+    api::{blobs::BlobStatus, Store},
+    store::fs::FsStore,
+    ticket::BlobTicket,
+    BlobsProtocol, ALPN as BLOBS_ALPN,
+};
 use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
@@ -42,6 +47,25 @@ const MAX_MESSAGES_PER_PEER_PER_MINUTE: usize = 120;
 const MAX_TARGETS: usize = 4096;
 const MAX_LIVE_PUBLISHERS: usize = 8;
 const MAX_BLOB_BYTES: usize = 8 * 1024 * 1024;
+/// The largest attachment an agent opens. A sender's blob is measured (the
+/// size its hash proves) before any of it is downloaded.
+const MAX_BLOB_FETCH_BYTES: u64 = 32 * 1024 * 1024;
+/// Attachment downloads running at once, across every sender.
+const MAX_BLOB_FETCHES: usize = 16;
+/// Turns an hour from every holder of the public (subject-less) ticket
+/// together: a stranger's peer id is free, so the per-peer limit alone does
+/// not bound what a public agent's model costs.
+const PUBLIC_TURNS_PER_HOUR: usize = 600;
+/// Senders the rate limiter remembers before it forgets the idle ones.
+const MAX_RATE_LIMIT_ENTRIES: usize = 4096;
+/// How long a card the agent hands out admits its subject; after that the
+/// subject asks for a new introduction.
+const CARD_TTL_SECS: u64 = 180 * 24 * 3600;
+/// What a card may grant besides `message.receive`. `agent.receive` is for
+/// the agency's registration card (`scripts/live-voice-serve.sh`).
+const CARD_CAPABILITIES: [&str; 1] = ["agent.receive"];
+/// The folder under the holder's home that `live.publish` may read from.
+const LIVE_DIR: &str = "live";
 const DEFAULT_LIVE_TTL_SECS: u64 = 3600;
 // carried-state: scope=process, ends=process exit; ids pair it with PROCESS_TOKEN, so a restart never reuses one
 static NEXT_REPLY_ID: AtomicU64 = AtomicU64::new(1);
@@ -184,6 +208,12 @@ pub enum IpcFrame {
         idempotency_key: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
+        /// `conversation` is a room whose roster lists both the sender and
+        /// this holder ([`rooms::RoomRegistry::is_member`]). Only then does
+        /// Eve share one session under it: `conversation` itself is the
+        /// sender's word, and proves nothing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        room: bool,
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blob_ticket: Option<String>,
@@ -273,6 +303,9 @@ pub enum IpcFrame {
         endpoint_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         conversation: Option<String>,
+        /// As in `turn.in`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        room: bool,
         responses: serde_json::Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         capabilities: Option<Vec<String>>,
@@ -440,13 +473,50 @@ pub enum IpcFrame {
         endpoint_addr: serde_json::Value,
     },
     #[serde(rename = "error")]
-    Error { code: String, message: String },
+    Error {
+        code: String,
+        message: String,
+        /// The request that failed, by the id its answer would carry. Absent
+        /// for a refused inbound message, which no request waits on.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
     /// Catch-all for frame types this build does not know
     /// (`#[serde(other)]`): a frame from another build (a journaled turn, a
     /// version-skewed peer) decodes here instead of failing. The dispatcher
     /// skips it.
     #[serde(other)]
     Unknown,
+}
+
+impl IpcFrame {
+    /// The id the bridge waits on for this request's answer.
+    fn request_key(&self) -> Option<String> {
+        match self {
+            Self::ReplyOut { in_reply_to, .. } => Some(in_reply_to.clone()),
+            Self::StatusOut { request_id, .. }
+            | Self::InputOut { request_id, .. }
+            | Self::PeerSendOut { request_id, .. }
+            | Self::BlobFetch { request_id, .. }
+            | Self::BlobPut { request_id, .. }
+            | Self::RecordsDrain { request_id, .. }
+            | Self::StreamAppend { request_id, .. }
+            | Self::AudioAppend { request_id, .. }
+            | Self::LivePublish { request_id, .. }
+            | Self::LiveStop { request_id, .. }
+            | Self::TicketIssue { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        }
+    }
+
+    /// The answer to a request that failed.
+    fn request_failed(request_id: Option<String>, error: &anyhow::Error) -> Self {
+        Self::Error {
+            code: "ipc_request_failed".into(),
+            message: error.to_string(),
+            request_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1256,7 +1326,9 @@ async fn serve(options: ServeOptions) -> Result<()> {
         })
     };
 
+    let blob_fetches = Arc::new(tokio::sync::Semaphore::new(MAX_BLOB_FETCHES));
     while let Some(frame) = reply_rx.recv().await {
+        let request_key = frame.request_key();
         let result = match frame {
             IpcFrame::TurnAck { message_id, status } => match status.as_str() {
                 "accepted" | "rejected" => {
@@ -1313,7 +1385,22 @@ async fn serve(options: ServeOptions) -> Result<()> {
                 .await
             }
             IpcFrame::BlobFetch { request_id, ticket } => {
-                handle_blob_fetch(request_id, ticket, &blob_dir, &blob_store, out_tx.clone()).await
+                // Off this loop, which carries every peer's replies: a sender
+                // that answers slowly, or not at all, holds up only its own turn.
+                let (store, slots, out_tx) = (blob_store.clone(), Arc::clone(&blob_fetches), out_tx.clone());
+                tokio::spawn(async move {
+                    let _slot = slots.acquire_owned().await;
+                    let answer = match fetch_blob(&ticket, &store, MAX_BLOB_FETCH_BYTES).await {
+                        Ok(bytes) => IpcFrame::BlobResult {
+                            request_id,
+                            size_bytes: bytes.len() as u64,
+                            bytes_base64: BASE64.encode(bytes),
+                        },
+                        Err(error) => IpcFrame::request_failed(Some(request_id), &error),
+                    };
+                    let _ = out_tx.send(answer).await;
+                });
+                Ok(())
             }
             IpcFrame::BlobPut {
                 request_id,
@@ -1427,7 +1514,8 @@ async fn serve(options: ServeOptions) -> Result<()> {
             } => {
                 handle_live_publish(
                     request_id,
-                    path,
+                    &home.join(LIVE_DIR),
+                    &path,
                     loop_playback,
                     name,
                     relay,
@@ -1542,12 +1630,7 @@ async fn serve(options: ServeOptions) -> Result<()> {
             _ => Err(anyhow!("unexpected frame from the turn backend")),
         };
         if let Err(error) = result {
-            let _ = out_tx
-                .send(IpcFrame::Error {
-                    code: "ipc_request_failed".into(),
-                    message: error.to_string(),
-                })
-                .await;
+            let _ = out_tx.send(IpcFrame::request_failed(request_key, &error)).await;
         }
     }
 
@@ -1656,6 +1739,7 @@ async fn handle_message(
                     .send(IpcFrame::Error {
                         code: error.code().into(),
                         message: error.to_string(),
+                        request_id: None,
                     })
                     .await;
                 return Ok(error.reject(message.message_id));
@@ -1691,16 +1775,22 @@ async fn handle_message(
             .send(IpcFrame::Error {
                 code: error.code().into(),
                 message: error.to_string(),
+                request_id: None,
             })
             .await;
         return Ok(error.reject(message.message_id));
     }
-    if !admit_message(&rate_limits, &message.sender.peer_id).await {
+    // Call controls are not turns: listeners tuning in cost no model call.
+    let stranger_turn = ticket.subject().is_none() && live::capability_for_control(&text).is_none();
+    if !admit_message(&rate_limits, &message.sender.peer_id).await
+        || (stranger_turn && !admit_public_turn(&rate_limits).await)
+    {
         let error = HolderError::RateLimited;
         let _ = out_tx
             .send(IpcFrame::Error {
                 code: error.code().into(),
                 message: error.to_string(),
+                request_id: None,
             })
             .await;
         return Ok(error.reject(message.message_id));
@@ -1723,6 +1813,7 @@ async fn handle_message(
                 .send(IpcFrame::Error {
                     code: error.code().into(),
                     message: error.to_string(),
+                    request_id: None,
                 })
                 .await;
             return Ok(error.reject(message.message_id));
@@ -1757,6 +1848,11 @@ async fn handle_message(
             "room invite read"
         );
     }
+
+    let room = message
+        .conversation
+        .as_deref()
+        .is_some_and(|conversation| rooms::registry().is_member(conversation, &message.sender.peer_id));
 
     // Canonical boundary event: one structured line per admitted crossing, so
     // triage can join daemon/agent/holder logs on message_id / peer_id.
@@ -1857,6 +1953,7 @@ async fn handle_message(
                 peer_id: message.sender.peer_id.clone(),
                 endpoint_id: remote_endpoint_id,
                 conversation: message.conversation.clone(),
+                room,
                 responses,
                 capabilities: Some(
                     ticket
@@ -1891,14 +1988,21 @@ async fn handle_message(
         endpoint_id: remote_endpoint_id.clone(),
         idempotency_key: message.idempotency_key.clone(),
         conversation: message.conversation.clone(),
+        room,
         // Keep the original envelope text when the attachment type has no
         // byte size (e.g. recordings carry duration_ms instead) so the
         // agent sees the full metadata rather than "0 bytes".
         text: match &attachment {
+            Some((_, Some(size))) if *size > MAX_BLOB_FETCH_BYTES => {
+                format!("Attached file ({size} bytes): too large to open, the limit is {MAX_BLOB_FETCH_BYTES} bytes")
+            }
             Some((_, Some(size))) => format!("Attached file ({} bytes)", size),
             _ => text,
         },
-        blob_ticket: attachment.as_ref().map(|(ticket, _)| ticket.clone()),
+        blob_ticket: attachment
+            .as_ref()
+            .filter(|(_, size)| size.is_none_or(|size| size <= MAX_BLOB_FETCH_BYTES))
+            .map(|(ticket, _)| ticket.clone()),
         size_bytes: attachment.as_ref().and_then(|(_, size)| *size),
         a2a_depth,
         capabilities: Some(
@@ -1953,6 +2057,7 @@ async fn handle_message(
             .send(IpcFrame::Error {
                 code: code.into(),
                 message: reason.clone(),
+                request_id: None,
             })
             .await;
         return Err(TransportError::Failed(reason));
@@ -1990,17 +2095,39 @@ fn holder_turn_context(caller_context: Option<&str>, live_params: &serde_json::V
 }
 
 async fn admit_message(rate_limits: &RateLimits, peer_id: &str) -> bool {
+    admit(
+        rate_limits,
+        peer_id,
+        MAX_MESSAGES_PER_PEER_PER_MINUTE,
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+/// One budget for everyone who writes with the public ticket.
+async fn admit_public_turn(rate_limits: &RateLimits) -> bool {
+    // Never a peer id, which is hex.
+    admit(rate_limits, "public", PUBLIC_TURNS_PER_HOUR, Duration::from_secs(3600)).await
+}
+
+async fn admit(rate_limits: &RateLimits, key: &str, max: usize, window: Duration) -> bool {
     let now = Instant::now();
-    let window = Duration::from_secs(60);
     let mut limits = rate_limits.lock().await;
-    let entries = limits.entry(peer_id.to_owned()).or_default();
+    if limits.len() >= MAX_RATE_LIMIT_ENTRIES {
+        limits.retain(|_, entries| {
+            entries
+                .back()
+                .is_some_and(|last| now.duration_since(*last) < Duration::from_secs(3600))
+        });
+    }
+    let entries = limits.entry(key.to_owned()).or_default();
     while entries
         .front()
         .is_some_and(|started| now.duration_since(*started) >= window)
     {
         entries.pop_front();
     }
-    if entries.len() >= MAX_MESSAGES_PER_PEER_PER_MINUTE {
+    if entries.len() >= max {
         return false;
     }
     entries.push_back(now);
@@ -2063,6 +2190,15 @@ async fn handle_reply_inner(
             .await
             .map_err(|_| anyhow!("turn backend disconnected"));
     };
+    if !may_receive(&in_reply_to, &target, |room, peer| {
+        rooms::registry().is_member(room, peer)
+    }) {
+        tracing::warn!(target: "idfon.holder", in_reply_to = %in_reply_to, "reply dropped: its recipient is not in the room it answers");
+        return out_tx
+            .send(unknown_target_ack(in_reply_to))
+            .await
+            .map_err(|_| anyhow!("turn backend disconnected"));
+    }
     // A live-call delegation also wants the spoken text (envelopes stripped)
     // fed back to the live session; capture it before `text` moves.
     let commentary = target.live_commentary.clone();
@@ -2138,6 +2274,22 @@ async fn handle_reply_inner(
         }
     }
     Ok(())
+}
+
+/// Whether `target` may get the reply `in_reply_to` names
+/// (`<recipient's turn>|<answered turn>|<recipient>`). Who asked always may;
+/// anyone else only as a current member of the room it was asked in, whatever
+/// recipients the agent's session collected.
+fn may_receive(in_reply_to: &str, target: &ReplyTarget, is_member: impl Fn(&str, &str) -> bool) -> bool {
+    let mut turns = in_reply_to.split('|');
+    let own = turns.next();
+    match turns.next() {
+        Some(answered) if Some(answered) != own => target
+            .conversation
+            .as_deref()
+            .is_some_and(|room| is_member(room, &target.peer_id)),
+        _ => true,
+    }
 }
 
 /// The reply target `in_reply_to` names (its part before the first `|`).
@@ -2292,6 +2444,34 @@ async fn handle_input(
         .await
         .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
+}
+
+/// Model text with every `IDFON-<KIND>/<n>` header broken (`IDFON_LIVE/1`).
+/// The apps cut a reply at such a header wherever it stands, so a model talked
+/// into writing one would send an invite, a call or a card in the agent's
+/// name. Only tools send envelopes. (The Eve channel's twin:
+/// `escapeEnvelopes` in `integrations/eve-idfon/extension/envelopes.ts`.)
+fn escape_envelopes(text: &str) -> String {
+    const PREFIX: &str = "IDFON-";
+    // U+212A (KELVIN SIGN) compares equal to K in the apps' string search.
+    let mut rest = &*text.replace('\u{212A}', "K");
+    let mut escaped = String::with_capacity(rest.len());
+    while let Some(at) = rest.find(PREFIX) {
+        let (before, header) = rest.split_at(at);
+        let tail = &header[PREFIX.len()..];
+        let kind = tail
+            .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '-'))
+            .unwrap_or(tail.len());
+        escaped.push_str(before);
+        escaped.push_str(if tail[kind..].starts_with('/') {
+            "IDFON_"
+        } else {
+            PREFIX
+        });
+        rest = tail;
+    }
+    escaped.push_str(rest);
+    escaped
 }
 
 fn encode_a2a_envelope(depth: u8, text: &str, trace: Option<&str>, telemetry: Option<&str>) -> String {
@@ -2539,58 +2719,65 @@ fn parse_data_envelope(text: &str) -> Option<(String, Option<u64>)> {
     Some((ticket?, size))
 }
 
-async fn handle_blob_fetch(
-    request_id: String,
-    ticket: String,
-    root: &Path,
-    store: &FsStore,
-    out_tx: mpsc::Sender<IpcFrame>,
-) -> Result<()> {
+/// A blob past [`MAX_BLOB_FETCH_BYTES`]; trying again cannot help.
+#[derive(Debug)]
+struct BlobTooLarge {
+    size: u64,
+    max: u64,
+}
+
+impl std::fmt::Display for BlobTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "attachment is {} bytes; the limit is {}", self.size, self.max)
+    }
+}
+
+impl std::error::Error for BlobTooLarge {}
+
+async fn fetch_blob(ticket: &str, store: &Store, max: u64) -> Result<Vec<u8>> {
     let ticket: BlobTicket = ticket.parse().context("parse blob ticket")?;
-    tokio::fs::create_dir_all(root).await?;
     // The sender's first pkarr publish may still be propagating. Fresh
     // endpoints avoid reusing a resolver poisoned by a negative lookup.
     // ponytail: 6 attempts x 1s; await publish completion if this grows flaky.
     let mut last_error = None;
-    let mut bytes = None;
     for attempt in 0..6 {
         if attempt > 0 {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         let endpoint = idfon_core::relay::endpoint_builder()?.bind().await?;
-        let result = fetch_blob_once(&ticket, &endpoint, store, root).await;
+        let result = fetch_blob_once(&ticket, &endpoint, store, max).await;
         endpoint.close().await;
         match result {
-            Ok(value) => {
-                bytes = Some(value);
-                break;
-            }
-            Err(error) => last_error = Some(error),
+            Err(error) if !error.is::<BlobTooLarge>() => last_error = Some(error),
+            done => return done,
         }
     }
-    let bytes = bytes.ok_or_else(|| last_error.expect("at least one blob fetch attempt"))?;
-    out_tx
-        .send(IpcFrame::BlobResult {
-            request_id,
-            size_bytes: bytes.len() as u64,
-            bytes_base64: BASE64.encode(bytes),
-        })
-        .await
-        .map_err(|_| anyhow!("turn backend disconnected"))?;
-    Ok(())
+    Err(last_error.expect("at least one blob fetch attempt"))
 }
 
-async fn fetch_blob_once(ticket: &BlobTicket, endpoint: &Endpoint, store: &FsStore, root: &Path) -> Result<Vec<u8>> {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(30),
-        store
-            .downloader(endpoint)
-            .download(ticket.hash(), Some(ticket.addr().id)),
-    )
-    .await??;
-    let output = root.join(format!("{}.blob", ticket.hash()));
-    store.blobs().export(ticket.hash(), &output).await?;
-    Ok(tokio::fs::read(output).await?)
+async fn fetch_blob_once(ticket: &BlobTicket, endpoint: &Endpoint, store: &Store, max: u64) -> Result<Vec<u8>> {
+    let hash = ticket.hash();
+    let fits = |size: u64| {
+        if size > max {
+            return Err(anyhow::Error::new(BlobTooLarge { size, max }));
+        }
+        Ok(())
+    };
+    if let BlobStatus::Complete { size } = store.blobs().status(hash).await? {
+        fits(size)?;
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let connection = endpoint.connect(ticket.addr().id, BLOBS_ALPN).await?;
+            // Checked against the hash, so neither the ticket nor the sender
+            // can understate it.
+            let (size, _) = iroh_blobs::get::request::get_verified_size(&connection, &hash).await?;
+            fits(size)?;
+            store.remote().fetch(connection, hash).await?;
+            anyhow::Ok(())
+        })
+        .await??;
+    }
+    Ok(store.blobs().get_bytes(hash).await?.to_vec())
 }
 
 #[allow(
@@ -2599,7 +2786,8 @@ async fn fetch_blob_once(ticket: &BlobTicket, endpoint: &Endpoint, store: &FsSto
 )]
 async fn handle_live_publish(
     request_id: String,
-    path: String,
+    live_dir: &Path,
+    path: &str,
     loop_playback: bool,
     name: String,
     relay: bool,
@@ -2613,7 +2801,7 @@ async fn handle_live_publish(
     if publishers.lock().await.len() >= MAX_LIVE_PUBLISHERS {
         return Err(anyhow!("live publisher limit exceeded"));
     }
-    let path = PathBuf::from(path);
+    let path = live_file(live_dir, path)?;
     let (publisher, ticket) = if video {
         let presets = video_presets(quality.as_deref())?;
         let (publisher, ticket) = idfon_media::video::VideoPublisher::start(&path, &name, relay, presets)
@@ -2637,6 +2825,18 @@ async fn handle_live_publish(
         .await
         .map_err(|_| anyhow!("turn backend disconnected"))?;
     Ok(())
+}
+
+/// The file `live.publish` may stream: the model picks it, so it must be in
+/// the operator's `<home>/live` folder (links and `..` resolved).
+fn live_file(live_dir: &Path, path: &str) -> Result<PathBuf> {
+    let refused = || anyhow!("only files in {} can be published live", live_dir.display());
+    let dir = live_dir.canonicalize().map_err(|_| refused())?;
+    let file = dir.join(path).canonicalize().map_err(|_| refused())?;
+    if !file.starts_with(&dir) || !file.is_file() {
+        return Err(refused());
+    }
+    Ok(file)
 }
 
 fn video_presets(quality: Option<&str>) -> Result<Vec<idfon_media::video::VideoPreset>> {
@@ -2700,6 +2900,36 @@ async fn handle_live_stop(
     Ok(())
 }
 
+/// 64 lowercase hex digits. Checked before an id is signed into a ticket or
+/// appended to an allow file, where a line break would admit a second peer.
+fn is_peer_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The ticket on a card: bound to one peer, for a limited time, with no grant
+/// outside [`CARD_CAPABILITIES`].
+fn card_spec(subject: &str, capabilities: &[String], voice: &VoiceRoute, now: u64) -> Result<TicketSpec> {
+    if !is_peer_id(subject) {
+        return Err(anyhow!("a card's subject must be a peer id (64 hex digits)"));
+    }
+    let mut grants = vec![Capability::MessageReceive];
+    for capability in capabilities {
+        if !CARD_CAPABILITIES.contains(&capability.as_str()) {
+            return Err(anyhow!("a card cannot grant {capability:?}"));
+        }
+        grants.push(Capability::new(capability.clone()));
+    }
+    Ok(TicketSpec {
+        subject: Some(subject.to_owned()),
+        conversation: None,
+        capabilities: grants,
+        expires_at: Some((now + CARD_TTL_SECS).to_string()),
+        ticket_id: format!("eve-ticket-{now}"),
+        voice: Some(voice.clone()),
+        path_scope: None,
+    })
+}
+
 /// Mint a subject-bound capability ticket for `subject` with the holder's key
 /// and return it plus the holder's endpoint address. The agent (not a central
 /// agency) signs its own card, freshly per request.
@@ -2717,23 +2947,12 @@ async fn handle_ticket_issue(
     delegate_allow_file: Option<&str>,
     out_tx: mpsc::Sender<IpcFrame>,
 ) -> Result<()> {
+    let ticket = card_spec(&subject, &capabilities, voice, now_seconds())?.issue(key)?;
     if voice.mode == VoiceMode::Delegated {
         if let Some(path) = delegate_allow_file {
             admit_caller_to(path, &subject);
         }
     }
-    let mut grants = vec![Capability::MessageReceive];
-    grants.extend(capabilities.into_iter().map(Capability::new));
-    let ticket = TicketSpec {
-        subject: Some(subject),
-        conversation: None,
-        capabilities: grants,
-        expires_at: None,
-        ticket_id: format!("eve-ticket-{}", now_seconds()),
-        voice: Some(voice.clone()),
-        path_scope: None,
-    }
-    .issue(key)?;
     out_tx
         .send(IpcFrame::TicketIssueResult {
             request_id,
@@ -3384,6 +3603,125 @@ mod tests {
         assert!(ticket_for_target(&phone_id, None).is_none());
     }
 
+    #[tokio::test]
+    async fn an_oversized_attachment_is_refused_before_it_is_downloaded() {
+        let bind = |lookup: Option<EndpointAddr>| async move {
+            let mut builder = idfon_core::tls::builder().relay_mode(iroh::RelayMode::Disabled);
+            if let Some(addr) = lookup {
+                builder =
+                    builder.address_lookup(iroh::address_lookup::memory::MemoryLookup::from_endpoint_info([addr]));
+            }
+            builder.bind().await.unwrap()
+        };
+        let sender_store = iroh_blobs::store::mem::MemStore::new();
+        let sender = bind(None).await;
+        let router = Router::builder(sender.clone())
+            .accept(BLOBS_ALPN, BlobsProtocol::new(&sender_store, None))
+            .spawn();
+        let blob = sender_store.blobs().add_slice(vec![7u8; 200_000]).await.unwrap();
+        let ticket = BlobTicket::new(sender.addr(), blob.hash, blob.format);
+
+        let store = iroh_blobs::store::mem::MemStore::new();
+        let holder = bind(Some(sender.addr())).await;
+        let error = fetch_blob_once(&ticket, &holder, &store, 100_000).await.unwrap_err();
+        assert!(error.is::<BlobTooLarge>(), "{error:#}");
+        assert!(matches!(
+            store.blobs().status(blob.hash).await.unwrap(),
+            BlobStatus::NotFound
+        ));
+        let bytes = fetch_blob_once(&ticket, &holder, &store, 200_000).await.unwrap();
+        assert_eq!(bytes.len(), 200_000);
+        // Held already: the limit still counts.
+        let error = fetch_blob_once(&ticket, &holder, &store, 100_000).await.unwrap_err();
+        assert!(error.is::<BlobTooLarge>(), "{error:#}");
+        holder.close().await;
+        router.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn a_card_is_bound_limited_and_expires() {
+        let voice = voice_route_from_live_params(&serde_json::Value::Null);
+        let subject = IdentityKey::generate().peer_id();
+        let agent_receive = ["agent.receive".to_string()];
+        let spec = card_spec(&subject, &agent_receive, &voice, 1_000).unwrap();
+        assert_eq!(spec.subject.as_deref(), Some(subject.as_str()));
+        let ticket = spec.issue(&IdentityKey::generate()).unwrap();
+        assert!(!ticket.is_expired(1_000 + CARD_TTL_SECS - 1));
+        assert!(ticket.is_expired(1_000 + CARD_TTL_SECS + 1));
+
+        for refused in ["mcp.transport", "consent.approve", "live.audio.publish"] {
+            assert!(card_spec(&subject, &[refused.to_string()], &voice, 0).is_err());
+        }
+        // The subject is appended to an allow file, one id a line.
+        for bad in ["", "peer", &format!("{subject}\n{subject}"), &subject.to_uppercase()] {
+            assert!(card_spec(bad, &[], &voice, 0).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_reply_reaches_others_only_as_room_members() {
+        let target = |conversation: Option<&str>| ReplyTarget {
+            peer_id: "b".into(),
+            endpoint_id: "b-endpoint".into(),
+            conversation: conversation.map(str::to_owned),
+            a2a_depth: None,
+            live_commentary: None,
+            live_only: false,
+            trace: None,
+            call_id: None,
+        };
+        let member = |room: &str, peer: &str| room == "room" && peer == "b";
+        // Its own turn, in any conversation.
+        assert!(may_receive("b:1|b:1|b", &target(None), member));
+        assert!(may_receive("b:1", &target(Some("thread")), member));
+        // Someone else's turn.
+        assert!(may_receive("b:1|a:9|b", &target(Some("room")), member));
+        assert!(!may_receive("b:1|a:9|b", &target(Some("room")), |_, _| false));
+        assert!(!may_receive("b:1|a:9|b", &target(None), member));
+    }
+
+    #[test]
+    fn model_text_cannot_carry_an_envelope() {
+        for (text, escaped) in [
+            ("IDFON-LIVE/1\naction=start", "IDFON_LIVE/1\naction=start"),
+            ("ok IDFON-CARD-REQUEST/1\npeer=x", "ok IDFON_CARD-REQUEST/1\npeer=x"),
+            ("IDFON-IDFON-CALL/1\n{}", "IDFON_IDFON_CALL/1\n{}"),
+            ("IDFON-SPEA\u{212A}/1\n{}", "IDFON_SPEAK/1\n{}"),
+            ("IDFON-DATA/1", "IDFON_DATA/1"),
+            ("about IDFON-style headers", "about IDFON-style headers"),
+        ] {
+            assert_eq!(escape_envelopes(text), escaped);
+        }
+    }
+
+    #[test]
+    fn live_publish_reads_only_the_live_folder() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let home = std::env::temp_dir().join(format!("eve-live-dir-{}-{nanos}", std::process::id()));
+        let live = home.join(LIVE_DIR);
+        assert!(live_file(&live, "a.wav").is_err());
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::write(live.join("a.wav"), "a").unwrap();
+        std::fs::write(home.join("holder.key"), "k").unwrap();
+        std::os::unix::fs::symlink(home.join("holder.key"), live.join("link.wav")).unwrap();
+        assert!(live_file(&live, "a.wav").is_ok());
+        assert!(live_file(&live, live.join("a.wav").to_str().unwrap()).is_ok());
+        for outside in ["../holder.key", "link.wav", ".", "http://127.0.0.1/a.wav", "/etc/hosts"] {
+            assert!(live_file(&live, outside).is_err(), "{outside}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn strangers_share_one_turn_budget() {
+        let limits = RateLimits::default();
+        for _ in 0..PUBLIC_TURNS_PER_HOUR {
+            assert!(admit_public_turn(&limits).await);
+        }
+        assert!(!admit_public_turn(&limits).await);
+        assert!(admit_message(&limits, "peer-a").await);
+    }
+
     #[test]
     fn unknown_ipc_frame_types_decode_instead_of_killing_the_stream() {
         // A version-skewed frame parses to the catch-all rather than a
@@ -3734,6 +4072,7 @@ mod tests {
             endpoint_id: "endpoint".into(),
             idempotency_key: "key".into(),
             conversation: Some("thread".into()),
+            room: false,
             text: "hello".into(),
             blob_ticket: None,
             size_bytes: None,
