@@ -1,8 +1,9 @@
-import { spawnSync } from "node:child_process";
 import path from "node:path";
 
 import { defineTool } from "eve/tools";
 import { z } from "zod";
+
+import { runScript } from "../lib/run-script.ts";
 
 // The programming surface (scripts/radio-program.mjs) as an agent tool
 // (docs/live-radio.md "The radio-world agent"): deterministic planning the
@@ -90,16 +91,6 @@ export default defineTool({
     const root = process.env.IDFON_RADIO_ROOT ?? process.cwd();
     const instance = process.env.IDFON_RADIO_INSTANCE ?? "radio-world";
     const script = path.join(root, "scripts", "radio-program.mjs");
-    const result = spawnSync("node", [script, ...programArguments(input, root, instance)], {
-      cwd: root,
-      encoding: "utf8",
-      timeout: 120_000,
-    });
-    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-    if (result.error) return { ok: false, output: String(result.error) };
-    return {
-      ok: result.status === 0,
-      output: output.length > 4000 ? `${output.slice(0, 4000)}…` : output,
-    };
+    return runScript([script, ...programArguments(input, root, instance)], root, 120_000);
   },
 });

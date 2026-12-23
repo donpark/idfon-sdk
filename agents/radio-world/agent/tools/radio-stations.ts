@@ -1,8 +1,9 @@
-import { spawnSync } from "node:child_process";
 import path from "node:path";
 
 import { defineTool } from "eve/tools";
 import { z } from "zod";
+
+import { runScript } from "../lib/run-script.ts";
 
 /** Search words; never one of the script's own `--options`. */
 const words = z.string().max(100).regex(/^[^-]/).optional();
@@ -41,12 +42,6 @@ export default defineTool({
     if (input.country) args.push("--country", input.country);
     if (input.tag) args.push("--tag", input.tag);
     if (input.add) args.push("--append", menu);
-    const result = spawnSync("node", args, { cwd: root, encoding: "utf8", timeout: 60_000 });
-    const output = `${result.stdout ?? ""}${result.stderr ?? ""}`.trim();
-    if (result.error) return { ok: false, output: String(result.error) };
-    return {
-      ok: result.status === 0,
-      output: output.length > 4000 ? `${output.slice(0, 4000)}…` : output,
-    };
+    return runScript(args, root, 60_000);
   },
 });

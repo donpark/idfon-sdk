@@ -17,7 +17,7 @@ const relayPath = join(dirname(fileURLToPath(import.meta.url)), "..", "live-rela
 const SECRET = "test-secret";
 const FRAME = 480; // 20 ms at 24 kHz
 // Sample values that tell the mock STT which call's audio it heard.
-const LEVELS: Record<number, string> = { 1000: "a", 2000: "b", 3000: "slow" };
+const LEVELS: Record<number, string> = { 1000: "a", 2000: "b", 3000: "slow", 4000: "hung", 5000: "long" };
 
 type Transcript = { peer_id: string; call_id: string; turn_id: string; role: string; text: string };
 
@@ -50,13 +50,14 @@ function mockBridge() {
   const ready = new Promise<void>((resolve) => (connected = resolve));
   const server = createServer(async (req, res) => {
     const data = await body(req);
+    const path = req.url?.split("?")[0] ?? "";
     // The bridge routes need the secret; the speech provider routes do not.
-    if (!req.url?.startsWith("/audio/") && req.headers["x-idfon-channel-secret"] !== SECRET) {
+    if (!/^\/(audio|v1)\//.test(path) && req.headers["x-idfon-channel-secret"] !== SECRET) {
       res.writeHead(401).end();
       return;
     }
     const json = (value: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
-    switch (req.url) {
+    switch (path) {
       case "/live/stream":
         res.writeHead(200, { "content-type": "text/event-stream" });
         res.write(": connected\n\n");
@@ -67,6 +68,8 @@ function mockBridge() {
         const text = heard(data);
         // A turn still in STT when its call hangs up.
         if (text.includes("slow")) await new Promise((resolve) => setTimeout(resolve, 1500));
+        if (text === "hung") return; // takes the audio and never answers
+        if (text === "long") return json({ text: "Once upon a time. ".repeat(300).trim() });
         if (!res.destroyed) json({ text });
         return;
       }
@@ -74,6 +77,16 @@ function mockBridge() {
         spoken.push(JSON.parse(data.toString()).input);
         res.writeHead(200).end(Buffer.alloc(FRAME * 2 * 5, 1));
         return;
+      case "/v1/speak": {
+        const { text } = JSON.parse(data.toString());
+        if (text.length > 2000) {
+          res.writeHead(413).end("Input text exceeds maximum character limit of 2000");
+          return;
+        }
+        spoken.push(text);
+        res.writeHead(200).end(Buffer.alloc(FRAME * 2 * 5, 1));
+        return;
+      }
       case "/live/audio": {
         const post = JSON.parse(data.toString());
         audio.push({ peer_id: post.peer_id, call_id: post.call_id, at: Date.now() });
@@ -111,8 +124,9 @@ async function until(what: string, done: () => boolean, ms = 8000) {
   }
 }
 
-/// A relay process against a fresh mock bridge.
-async function startRelay() {
+/// A relay process against a fresh mock bridge. `tts` is the speech provider's
+/// name, `env` more settings.
+async function startRelay({ tts = "openai-compatible", env = {} }: { tts?: string; env?: Record<string, string> } = {}) {
   const bridge = mockBridge();
   await new Promise<void>((resolve) => bridge.server.listen(0, "127.0.0.1", resolve));
   const { port } = bridge.server.address() as { port: number };
@@ -125,7 +139,7 @@ async function startRelay() {
       IDFON_BRIDGE_SECRET: SECRET,
       IDFON_VOICE_ENGINE: JSON.stringify({
         stt: { provider: "openai-compatible", base_url: url, allow_missing_key: true },
-        tts: { provider: "openai-compatible", base_url: url, allow_missing_key: true },
+        tts: { provider: tts, base_url: url, allow_missing_key: true },
       }),
       IDFON_ENDPOINTER: "energy",
       IDFON_BCD: "off",
@@ -134,6 +148,7 @@ async function startRelay() {
       IDFON_CALL_RECORDS: records,
       IDFON_RELAY_CALL_IDLE_MS: "600",
       IDFON_RELAY_ENDED_KEEP_MS: "1500",
+      ...env,
     },
     stdio: ["ignore", "ignore", "pipe"],
   });
@@ -287,6 +302,51 @@ test("a re-published call goes on; another caller's same call id is theirs", asy
     throw error;
   } finally {
     clearInterval(pump);
+    await stop();
+  }
+});
+
+test("a provider that never answers costs one turn, not the call", async () => {
+  const { bridge, output, stop } = await startRelay({ env: { IDFON_RELAY_PROVIDER_QUIET_MS: "500" } });
+  const pump = setInterval(() => frames(bridge.event, "call-q", 0, 1), 20);
+  try {
+    await bridge.ready;
+    for (const level of [4000, 1000]) {
+      frames(bridge.event, "call-q", level, 60);
+      frames(bridge.event, "call-q", 0, 45);
+    }
+    await until("the next turn's reply", () => bridge.spoken.includes("a"));
+    assert.match(output.log, /"message":"turn failed"[^\n]*no answer from 127\.0\.0\.1/);
+  } finally {
+    clearInterval(pump);
+    await stop();
+  }
+});
+
+test("a reply longer than the provider takes at once is spoken in pieces", async () => {
+  const { bridge, stop } = await startRelay({ tts: "deepgram" });
+  const pump = setInterval(() => frames(bridge.event, "call-l", 0, 1), 20);
+  try {
+    await bridge.ready;
+    frames(bridge.event, "call-l", 5000, 60);
+    frames(bridge.event, "call-l", 0, 45);
+    const story = () => bridge.spoken.filter((text) => text.startsWith("Once"));
+    await until("the whole story", () => story().join(" ").length >= 300 * 18 - 1);
+    assert.equal(story().join(" "), "Once upon a time. ".repeat(300).trim());
+    assert.ok(story().every((text) => text.endsWith(".")), "cut inside a sentence");
+  } finally {
+    clearInterval(pump);
+    await stop();
+  }
+});
+
+test("a caller on a line that is never quiet is answered", async () => {
+  const { bridge, stop } = await startRelay({ env: { IDFON_RELAY_MAX_UTTERANCE_MS: "2000" } });
+  try {
+    await bridge.ready;
+    frames(bridge.event, "call-n", 1000, 105); // 2.1 s, no pause in it
+    await until("a reply", () => bridge.spoken.includes("a"));
+  } finally {
     await stop();
   }
 });

@@ -26,9 +26,9 @@ use tokio::time::MissedTickBehavior;
 
 use crate::metrics::TurnMetrics;
 use crate::{
-    send_call_transcript, speak_text, speak_text_partial, BackendFuture, VoiceBackend, VoiceBackendFactory, VoiceMedia,
+    speak_text, speak_text_partial, BackendFuture, Transcripts, VoiceBackend, VoiceBackendFactory, VoiceMedia,
 };
-use idfon_protocol::CallSpeaker;
+use idfon_protocol::CallTranscript;
 
 /// Cascade: STT the caller, run a normal agent turn, TTS the reply.
 pub struct CascadeBackend {
@@ -97,6 +97,7 @@ impl CascadeBackend {
         let mut cancelled: HashSet<String> = HashSet::new();
         // Speech-unit stream for the app-owned mouth (client/hybrid cascade).
         let mut units = UnitStream::new();
+        let transcripts = Transcripts::new(&media.platform);
 
         loop {
             tokio::select! {
@@ -127,15 +128,7 @@ impl CascadeBackend {
                                         ));
                                         media.bridge.record("caller", &text);
                                         let turn_id = media.bridge.inject(&text).await;
-                                        send_call_transcript(
-                                            &media.platform,
-                                            media.bridge.call_id(),
-                                            CallSpeaker::Caller,
-                                            &turn_id,
-                                            &text,
-                                            true,
-                                        )
-                                        .await;
+                                        transcripts.send(CallTranscript::caller(media.bridge.call_id(), &turn_id, &text, true));
                                     }
                                     CallerDecision::Queue => {
                                         // During playback a cancellable utterance
@@ -160,15 +153,7 @@ impl CascadeBackend {
                                         ));
                                         media.bridge.record("caller", &text);
                                         let turn_id = media.bridge.inject(&text).await;
-                                        send_call_transcript(
-                                            &media.platform,
-                                            media.bridge.call_id(),
-                                            CallSpeaker::Caller,
-                                            &turn_id,
-                                            &text,
-                                            true,
-                                        )
-                                        .await;
+                                        transcripts.send(CallTranscript::caller(media.bridge.call_id(), &turn_id, &text, true));
                                     }
                                 }
                             }
@@ -199,15 +184,7 @@ impl CascadeBackend {
                         pending = Some((0, 0));
                         media.bridge.record("caller", &text);
                         let turn_id = media.bridge.inject(&text).await;
-                        send_call_transcript(
-                            &media.platform,
-                            media.bridge.call_id(),
-                            CallSpeaker::Caller,
-                            &turn_id,
-                            &text,
-                            true,
-                        )
-                        .await;
+                        transcripts.send(CallTranscript::caller(media.bridge.call_id(), &turn_id, &text, true));
                     }
                 }
                 Some((turn_id, step, seq, text)) = media.deltas.recv() => {
@@ -229,15 +206,7 @@ impl CascadeBackend {
                     // below (loop contract §2).
                     if !tts_server && !cancelled.contains(&turn_id) {
                         if let Some(spoken) = units.push(&turn_id, step, seq, &text) {
-                            send_call_transcript(
-                                &media.platform,
-                                media.bridge.call_id(),
-                                CallSpeaker::Agent,
-                                &turn_id,
-                                &spoken,
-                                false,
-                            )
-                            .await;
+                            transcripts.send(CallTranscript::agent(media.bridge.call_id(), &turn_id, &spoken, false));
                         }
                     }
                 }
@@ -289,15 +258,7 @@ impl CascadeBackend {
                     metrics.log();
                     media.bridge.record("agent", &spoken);
                     if !cancelled_turn && !spoken.is_empty() {
-                        send_call_transcript(
-                            &media.platform,
-                            media.bridge.call_id(),
-                            CallSpeaker::Agent,
-                            &turn_id,
-                            &spoken,
-                            true,
-                        )
-                        .await;
+                        transcripts.send(CallTranscript::agent(media.bridge.call_id(), &turn_id, &spoken, true));
                     }
                     first_ms.store(0, Ordering::Relaxed);
                     audio_ms.store(0, Ordering::Relaxed);
@@ -729,6 +690,34 @@ mod tests {
         let error = result.expect_err("ends the call");
         assert!(format!("{error:#}").contains("no speech today"), "{error:#}");
         assert!(!spoke);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_phone_that_does_not_take_its_transcripts_is_still_heard() {
+        let call = crate::tests::OneCall::new(|_| std::future::pending()).await;
+        let (_caller, frames) = mpsc::channel(1);
+        let mut media = call.media(frames);
+        let (out_tx, mut turns) = mpsc::channel(4);
+        media.bridge.out_tx = out_tx;
+        let (say, caller_text) = mpsc::unbounded_channel();
+        media.caller_text = caller_text;
+        let mut backend = CascadeBackend {
+            engine: Flaky::new(0),
+            provider: "flaky".into(),
+            format: AudioFormat::PCM_24K_MONO,
+            stt_server: false,
+            tts_server: true,
+        };
+        let running = tokio::spawn(async move { backend.run_loop(media).await });
+        for said in ["What time is it?", "Hello, are you there?"] {
+            say.send(said.to_owned()).unwrap();
+            let turn = tokio::time::timeout(Duration::from_secs(5), turns.recv()).await;
+            match turn.expect("heard in time") {
+                Some(eve_idfon::IpcFrame::TurnIn { text, .. }) => assert_eq!(text, said),
+                _ => panic!("not a turn"),
+            }
+        }
+        running.abort();
     }
 
     #[test]
