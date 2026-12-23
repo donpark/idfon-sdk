@@ -1391,11 +1391,14 @@ async fn serve(options: ServeOptions) -> Result<()> {
                 tokio::spawn(async move {
                     let _slot = slots.acquire_owned().await;
                     let answer = match fetch_blob(&ticket, &store, MAX_BLOB_FETCH_BYTES).await {
-                        Ok(bytes) => IpcFrame::BlobResult {
-                            request_id,
-                            size_bytes: bytes.len() as u64,
-                            bytes_base64: BASE64.encode(bytes),
-                        },
+                        Ok(bytes) => {
+                            tracing::info!(target: "idfon.holder", bytes = bytes.len(), "attachment fetched");
+                            IpcFrame::BlobResult {
+                                request_id,
+                                size_bytes: bytes.len() as u64,
+                                bytes_base64: BASE64.encode(bytes),
+                            }
+                        }
                         Err(error) => IpcFrame::request_failed(Some(request_id), &error),
                     };
                     let _ = out_tx.send(answer).await;
@@ -2372,9 +2375,11 @@ async fn handle_status(
         trace = ?envelope.trace,
         "boundary"
     );
-    targets.lock().await.remove(&in_reply_to);
-    if let Err(error) = locked(journal).forget(&in_reply_to) {
-        tracing::warn!(target: "idfon.holder", error = %error, "journal forget failed");
+    if ends_turn(&event) {
+        targets.lock().await.remove(&in_reply_to);
+        if let Err(error) = locked(journal).forget(&in_reply_to) {
+            tracing::warn!(target: "idfon.holder", error = %error, "journal forget failed");
+        }
     }
     out_tx
         .send(IpcFrame::StatusAck {
@@ -2578,6 +2583,13 @@ fn parse_a2a_envelope(text: &str) -> Option<A2aEnvelope> {
         trace,
         telemetry,
     })
+}
+
+/// Whether the turn a status event names is over. One that waits for an
+/// approval, or just got it, still owes its asker the reply: forgetting who
+/// asked at `authorization.required` dropped every answer that needed one.
+fn ends_turn(event: &str) -> bool {
+    !event.starts_with("authorization.")
 }
 
 fn encode_status_envelope(event: &str, data: &serde_json::Value) -> Result<String> {
@@ -4033,6 +4045,15 @@ mod tests {
             })
         );
         assert_eq!(parse_a2a_envelope("hello"), None);
+    }
+
+    #[test]
+    fn a_turn_waiting_for_approval_keeps_its_asker() {
+        // What the Eve channel sends (`extension/channels/idfon.ts`).
+        assert!(!ends_turn("authorization.required"));
+        assert!(!ends_turn("authorization.completed"));
+        assert!(ends_turn("turn.failed"));
+        assert!(ends_turn("turn.cancelled"));
     }
 
     #[test]

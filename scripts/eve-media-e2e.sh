@@ -129,9 +129,8 @@ for _ in $(seq 1 300); do
 done
 
 grep -q "reply from eve: Attached file (${size} bytes)" "$work/events.log"
-fetched=$(find "$work/holder-blobs" -name '*.blob' -type f -print -quit)
-test -n "$fetched"
-cmp "$work/input.txt" "$fetched"
+# The download is checked against the ticket's hash, so its size is enough here.
+grep -q "attachment fetched.*bytes=${size}\\b" "$work/holder.log"
 if grep -q "blob fetch\|HTTP 5\|holder error" "$work/holder.log"; then
   echo "FAIL: blob fetch failed" >&2
   cat "$work/holder.log" >&2

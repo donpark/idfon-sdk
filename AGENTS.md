@@ -82,6 +82,11 @@ model-chosen value as attacker-chosen.
   member of it. Tests: `a conversation the sender names never opens another
   peer's session`, `only_a_roster_makes_a_sender_a_member`,
   `a_reply_reaches_others_only_as_room_members`, `scripts/eve-room-e2e.sh`.
+- **A turn that waits for an approval keeps its asker.** The holder forgets who
+  asked only when the turn is over (`ends_turn`), not at
+  `authorization.required`, or the answer after Approve or Deny goes nowhere.
+  Tests: `a_turn_waiting_for_approval_keeps_its_asker`,
+  `scripts/eve-hitl-e2e.sh`.
 - **Only tools send `IDFON-*` envelopes.** The apps cut a reply at such a
   header anywhere, so model text goes through `escapeEnvelopes`
   (`escape_envelopes` in the holder's chat backend) before a tool's envelopes
