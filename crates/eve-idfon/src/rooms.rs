@@ -598,6 +598,42 @@ mod tests {
         assert!(registry.is_member("room", "a"));
     }
 
+    /// WARNING: Regression Zone. An invite is the whole group as its sender
+    /// saw it, with nothing that says which of two is newer. One member
+    /// takes someone out while another, who hasn't heard, makes a change of
+    /// their own: whoever is heard last decides, so two holders that got the
+    /// same two invites in a different order keep different groups, and a
+    /// late invite puts back someone taken out. Expected to fail until
+    /// changes carry an order every device agrees on (fix/group-membership,
+    /// DESIGN.md).
+    #[test]
+    #[ignore = "expected to fail: two changes to a group at once end differently by arrival order"]
+    fn two_changes_at_once_end_the_same_in_either_order() {
+        let send = |registry: &RoomRegistry, from: &str, members: &[&str], removed: &[&str]| {
+            let members: Vec<_> = members.iter().map(|id| serde_json::json!({"id": id})).collect();
+            let payload = serde_json::json!({"id": "room", "members": members, "removed": removed});
+            let text = format!("{GROUP_HEADER}\npayload={}", BASE64.encode(payload.to_string()));
+            registry.apply_invite(Some("room"), from, "agent", &text)
+        };
+        let ends = |a_first: bool| {
+            let registry = RoomRegistry::default();
+            send(&registry, "a", &["a", "b", "c", "agent"], &[]);
+            // a takes c out; b, who hasn't heard, adds d.
+            let takes_out = |registry: &RoomRegistry| send(registry, "a", &["a", "b", "agent"], &["c"]);
+            let adds = |registry: &RoomRegistry| send(registry, "b", &["a", "b", "c", "d", "agent"], &[]);
+            if a_first {
+                takes_out(&registry);
+                adds(&registry);
+            } else {
+                adds(&registry);
+                takes_out(&registry);
+            }
+            ["a", "b", "c", "d"].map(|peer| registry.is_member("room", peer))
+        };
+        assert_eq!(ends(true), ends(false), "the same group whichever came first");
+        assert_eq!(ends(true), [true, true, false, true], "c is out and d is in");
+    }
+
     #[test]
     fn only_a_roster_makes_a_sender_a_member() {
         let registry = RoomRegistry::default();
