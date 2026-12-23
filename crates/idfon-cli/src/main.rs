@@ -479,6 +479,24 @@ enum PeerCmd {
         #[arg(value_name = "REF")]
         peer_ref: String,
     },
+    /// Take nothing more from someone, in groups too: `peer block sam`. They
+    /// can't tell. They stay in your groups for everyone else
+    Block {
+        /// A contact's name or id, or the id of someone who is no contact
+        #[arg(value_name = "PEER")]
+        peer_ref: String,
+        /// What `peer blocked` calls them (default: the contact's name)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Take messages from someone you blocked again
+    Unblock {
+        /// Their name or id, as `idfon peer blocked` shows it
+        #[arg(value_name = "PEER")]
+        peer_ref: String,
+    },
+    /// List who is blocked
+    Blocked,
     /// Resolve a peer reference to live connection info
     Resolve {
         #[arg(value_name = "REF")]
@@ -801,6 +819,10 @@ enum RoomCmd {
         /// Peer ref (id, name, or alias) to add as a member; repeatable
         #[arg(long = "member")]
         members: Vec<String>,
+        /// The ticket an agent among the members gave you, without which it
+        /// refuses the group; repeatable
+        #[arg(long = "capability-ticket", value_name = "PEER=TOKEN")]
+        capability_tickets: Vec<String>,
         /// Keep a group call's session open when its last member leaves
         /// (`call.auto_close` off; on by default)
         #[arg(long = "keep-call-open")]
@@ -832,7 +854,32 @@ enum RoomCmd {
         #[arg(long = "device-class")]
         device_class: Option<String>,
     },
-    /// Leave a room (local only; other members are not told)
+    /// Add people to a group: `room add team sam kim`. Every member sees who
+    /// added them; someone taken out before is back in
+    Add {
+        /// Room name or id
+        #[arg(value_name = "ROOM")]
+        room: String,
+        /// Your contacts, by name or id
+        #[arg(value_name = "PEER", required = true)]
+        members: Vec<String>,
+        /// The ticket an agent among them gave you, without which it refuses
+        /// the group; repeatable
+        #[arg(long = "capability-ticket", value_name = "PEER=TOKEN")]
+        capability_tickets: Vec<String>,
+    },
+    /// Take someone out of a group, for everyone: `room remove team sam`.
+    /// They can't read or write in it any more, and every member sees it
+    Remove {
+        /// Room name or id
+        #[arg(value_name = "ROOM")]
+        room: String,
+        /// The member's name or id
+        #[arg(value_name = "PEER")]
+        member: String,
+    },
+    /// Leave a room. A group's other members are told; one of them can add you
+    /// again
     Leave {
         #[arg(value_name = "ROOM")]
         room: String,
@@ -1658,12 +1705,10 @@ fn run(mut cli: Cli) -> io::Result<()> {
                     name,
                     endpoint_id,
                     endpoint_addr,
-                    aliases: None,
                     call_mode,
                     mcp_ticket,
-                    contact_ticket: None,
-                    swap: None,
                     device_set,
+                    ..Default::default()
                 }
             };
             let response = call(socket, &params, identity, cli.stdin_json)?;
@@ -1759,6 +1804,57 @@ fn run(mut cli: Cli) -> io::Result<()> {
             call(socket, &rpc::PeerRemove { peer: peer_ref }, identity, cli.stdin_json)?,
             json,
         ),
+        Command::Peer(PeerCmd::Block { peer_ref, name }) => {
+            let peer_id = ux::peer_key(socket, identity, &peer_ref)?.to_ascii_lowercase();
+            let contact = ux::all_peers(socket, identity)
+                .into_iter()
+                .find(|peer| peer.id == peer_id);
+            let name = name.or_else(|| contact.map(|peer| peer.name));
+            let response = call(socket, &rpc::PeerBlock { peer_id, name }, identity, cli.stdin_json)?;
+            if json || !response.ok {
+                return finish(response, json);
+            }
+            println!("blocked {}: nothing they send reaches you", ux::peer_text(&peer_ref));
+            Ok(())
+        }
+        Command::Peer(PeerCmd::Unblock { peer_ref }) => {
+            let listed = ux::ok_result(call(socket, &rpc::PeerBlocked {}, identity, false)?)?;
+            let peer_id = match ux::blocked_of(&peer_ref, listed["blocked"].as_array().map_or(&[][..], Vec::as_slice))?
+            {
+                Some(id) => id,
+                None => ux::peer_key(socket, identity, &peer_ref)?.to_ascii_lowercase(),
+            };
+            let response = call(socket, &rpc::PeerUnblock { peer_id }, identity, cli.stdin_json)?;
+            if json || !response.ok {
+                return finish(response, json);
+            }
+            let unblocked = ux::ok_result(response)?["unblocked"] == true;
+            println!(
+                "{} {}",
+                ux::peer_text(&peer_ref),
+                if unblocked { "unblocked" } else { "was not blocked" }
+            );
+            Ok(())
+        }
+        Command::Peer(PeerCmd::Blocked) => {
+            let response = call(socket, &rpc::PeerBlocked {}, identity, cli.stdin_json)?;
+            if json || !response.ok {
+                return finish(response, json);
+            }
+            let result = ux::ok_result(response)?;
+            let blocked = result["blocked"].as_array().map_or(&[][..], Vec::as_slice);
+            if blocked.is_empty() {
+                println!("nobody is blocked");
+            }
+            for person in blocked {
+                let id = person["peer_id"].as_str().unwrap_or("?");
+                match person["name"].as_str() {
+                    Some(name) => println!("{}  {id}", ux::peer_text(name)),
+                    None => println!("{id}"),
+                }
+            }
+            Ok(())
+        }
         Command::Peer(PeerCmd::Resolve { peer_ref }) => finish(
             call(socket, &rpc::PeerResolve { peer: peer_ref }, identity, cli.stdin_json)?,
             json,
@@ -1777,6 +1873,7 @@ fn run(mut cli: Cli) -> io::Result<()> {
                 id,
                 name,
                 members,
+                capability_tickets,
                 keep_call_open,
             } => {
                 // A name that is nobody's made a room its messages can't leave.
@@ -1788,6 +1885,7 @@ fn run(mut cli: Cli) -> io::Result<()> {
                     name: room_name.or(name),
                     members,
                     call_auto_close: keep_call_open.then_some(false),
+                    tickets: member_tickets(socket, identity, &capability_tickets)?,
                 };
                 let response = call(socket, &params, identity, cli.stdin_json)?;
                 if json || !response.ok {
@@ -1833,6 +1931,41 @@ fn run(mut cli: Cli) -> io::Result<()> {
                     return finish(response, json);
                 }
                 println!("{line}");
+                Ok(())
+            }
+            RoomCmd::Add {
+                room,
+                members,
+                capability_tickets,
+            } => {
+                let ids = members
+                    .iter()
+                    .map(|member| ux::peer_key(socket, identity, member))
+                    .collect::<io::Result<Vec<_>>>()?;
+                let params = rpc::RoomAdd {
+                    room: ux::resolve_room(socket, identity, &room)?,
+                    members: ids.clone(),
+                    via_link: false,
+                    tickets: member_tickets(socket, identity, &capability_tickets)?,
+                };
+                let response = call(socket, &params, identity, cli.stdin_json)?;
+                if json || !response.ok {
+                    return finish(response, json);
+                }
+                let added = &ux::ok_result(response)?["added"];
+                println!("{}", room_added(&room, &members, &ids, added));
+                Ok(())
+            }
+            RoomCmd::Remove { room, member } => {
+                let params = rpc::RoomRemove {
+                    room: ux::resolve_room(socket, identity, &room)?,
+                    member: ux::peer_key(socket, identity, &member)?,
+                };
+                let response = call(socket, &params, identity, cli.stdin_json)?;
+                if json || !response.ok {
+                    return finish(response, json);
+                }
+                println!("{} is out of {}", ux::peer_text(&member), ux::peer_text(&room));
                 Ok(())
             }
             RoomCmd::Leave { room } => {
@@ -2820,6 +2953,44 @@ fn wait_reply(
         if Instant::now() >= deadline {
             return Ok(None);
         }
+    }
+}
+
+/// `--capability-ticket PEER=TOKEN` flags as the tickets by account id.
+fn member_tickets(
+    socket: &str,
+    identity: Option<&str>,
+    flags: &[String],
+) -> io::Result<std::collections::BTreeMap<String, String>> {
+    flags
+        .iter()
+        .map(|flag| match flag.split_once('=') {
+            Some((peer, token)) if !peer.is_empty() && !token.is_empty() => {
+                Ok((ux::peer_key(socket, identity, peer)?, token.to_owned()))
+            }
+            _ => Err(io::Error::other(
+                "--capability-ticket takes PEER=TOKEN, the member it is for and their ticket",
+            )),
+        })
+        .collect()
+}
+
+/// What `room add` did, in a line: `ids` are the `members` asked for, `added`
+/// the ids that were not in the group.
+fn room_added(room: &str, members: &[String], ids: &[String], added: &Value) -> String {
+    let is_new = |id: &String| added.as_array().is_some_and(|added| added.iter().any(|new| new == id));
+    let names = |new: bool| {
+        let names = members.iter().zip(ids).filter(|(_, id)| is_new(id) == new);
+        names
+            .map(|(name, _)| ux::peer_text(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let (new, there, room) = (names(true), names(false), ux::peer_text(room));
+    match (new.is_empty(), there.is_empty()) {
+        (false, true) => format!("added {new} to {room}"),
+        (false, false) => format!("added {new} to {room}; already in it: {there}"),
+        (true, _) => format!("already in {room}: {there}"),
     }
 }
 
@@ -4888,6 +5059,17 @@ mod tests {
             "{message}"
         );
         assert_eq!(result.unwrap()["operation"]["id"], "op_2");
+    }
+
+    #[test]
+    fn a_room_add_says_who_was_added_and_who_was_there() {
+        let line = |added: Value| {
+            let members = ["sam", "kim"].map(str::to_owned);
+            room_added("team", &members, &["s1", "k1"].map(str::to_owned), &added)
+        };
+        assert_eq!(line(json!(["s1", "k1"])), "added sam, kim to team");
+        assert_eq!(line(json!(["k1"])), "added kim to team; already in it: sam");
+        assert_eq!(line(json!([])), "already in team: sam, kim");
     }
 
     #[test]
