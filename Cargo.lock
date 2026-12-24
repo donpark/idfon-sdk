@@ -1780,7 +1780,7 @@ dependencies = [
 [[package]]
 name = "hang"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "bytes",
  "derive_more",
@@ -3116,7 +3116,7 @@ dependencies = [
 [[package]]
 name = "kio"
 version = "0.7.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "crossbeam-epoch",
  "kio-macros",
@@ -3129,7 +3129,7 @@ dependencies = [
 [[package]]
 name = "kio-macros"
 version = "0.7.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -3139,7 +3139,7 @@ dependencies = [
 [[package]]
 name = "kixel-net"
 version = "0.1.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3459,7 +3459,7 @@ dependencies = [
 [[package]]
 name = "moq-audio"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "block2",
  "bytes",
@@ -3592,7 +3592,7 @@ dependencies = [
 [[package]]
 name = "moq-json"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "bytes",
  "kio",
@@ -3607,7 +3607,7 @@ dependencies = [
 [[package]]
 name = "moq-msf"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "serde",
  "serde_json",
@@ -3617,7 +3617,7 @@ dependencies = [
 [[package]]
 name = "moq-mux"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "base64 0.23.1",
  "bitstream-io",
@@ -3650,7 +3650,7 @@ dependencies = [
 [[package]]
 name = "moq-net"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "arrayvec",
  "bytes",
@@ -3702,7 +3702,7 @@ dependencies = [
 [[package]]
 name = "moq-video"
 version = "0.22.0"
-source = "git+https://github.com/donpark/moq?rev=7879780488eabaf59ecf20256370dda8fb4a8397#7879780488eabaf59ecf20256370dda8fb4a8397"
+source = "git+https://github.com/donpark/moq?rev=51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7#51f62d75ec69cfeecb3128ea6c2682a81c9ae1c7"
 dependencies = [
  "anyhow",
  "ash",
