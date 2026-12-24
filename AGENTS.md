@@ -23,15 +23,21 @@ update the index.
 
 ## idfon-core
 
-This repo builds a sibling idfon-core checkout (default `../idfon-core`, or
+idfon-sdk is developed as a directory of a private repository, beside
+idfon-core, and published from there to the public `idfon-sdk` repo one
+commit at a time. A commit that touches this directory touches nothing
+outside it, and its message is public: a change that needs core too is two
+commits.
+
+It builds the idfon-core beside it (default `../idfon-core`, or
 `IDFON_CORE`). Scripts source `scripts/lib/core.sh`, which sets `$core`,
 `$core_target` (the shared target dir) and `core_cargo` (cargo inside core).
 Use `core_cargo build -p idfond` / `-p iroh-c-ffi`; `cargo build -p idfon-cli`
-for this repo's crates. A core change that breaks this repo is fixed in core.
+for the crates here. A core change that breaks the SDK is fixed in core.
 
 ## Security invariants
 
-From the security review of 2026-11-26 (idfon-home
+From the security review of 2026-11-26 (the private repo's
 `docs/security-review-2026-11-26.md`). Peer text (messages, names, cards,
 fetched pages) reaches models through every agent and tool here, so treat any
 model-chosen value as attacker-chosen.
@@ -218,8 +224,9 @@ Read this before pairing, renaming, rekeying or retiring an agent.
 
 - Rust: `cargo check --workspace --all-targets`; `cargo test -p <crate>`;
   `pnpm lint` (`cargo fmt --check`, then `cargo clippy --workspace
-  --all-targets -- -D warnings`; keep it clean). CI runs `pnpm lint` on every
-  pull request and push to main (`.github/workflows/lint.yml`).
+  --all-targets -- -D warnings`; keep it clean). CI runs `pnpm lint` in the
+  public repo, after a commit is published there
+  (`.github/workflows/lint.yml`), so run it before merging.
 - Carried state (statics, singleton fields, module-level state) needs a `carried-state: scope=…, ends=…`
   comment (idfon-core `docs/carried-state.md`); `pnpm lint` and CI run its check (`pnpm carried-state`).
 - Run `pnpm fmt` (rustfmt, `rustfmt.toml`, 120 columns) before every commit
@@ -277,10 +284,11 @@ Read this before pairing, renaming, rekeying or retiring an agent.
   `idfon-mcp`; raw views at `<data-dir>/diag/`; edge health at `/_push/health`.
   See `docs/mcp-control.md` + `docs/diag.md`. (2026-11-10: hours were lost
   reconstructing from USB logs what the app was already reporting.)
-- **No identifiers in public artifacts.** This repo is public, as is idfon-core;
-  the apps, idfon-edge, idfon-home, idfon-site and the archive are private. Keep
-  APNs key ids, push tokens, peer/endpoint ids, call UUIDs, droplet IPs and SSH
-  key names out of commits, PR titles/bodies, issues and docs. Use placeholders
+- **No identifiers in public artifacts.** This directory is public, commit
+  messages included, as is idfon-core; the apps, idfon-edge, idfon-site, the
+  product docs and the archive are private. Keep APNs key ids, push tokens,
+  peer/endpoint ids, call UUIDs, droplet IPs and SSH key names out of
+  commits, issues and docs. Use placeholders
   (`<key-id>`, `<peer>`) and local files (`~/.idfon/edge.apns.keyid`).
 - **Privacy posture lives in `README.md` ("Privacy").** Keep any new surface
   consistent with it: content end-to-end between the parties, the edge holds
