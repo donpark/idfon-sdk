@@ -191,7 +191,11 @@ say() { # <who> <text> [send args…]
   return 1
 }
 say a private-1
-say b hijack --conversation "$A_PID"
+# No reply to wait for: a daemon takes no message, B's own neither, whose
+# conversation is a person.
+"$NUF" --socket "$(sock b)" send "$HOLDER_PID" --text hijack --conversation "$A_PID" \
+  --idempotency-key eve-room-hijack --capability-ticket "$B_TICKET" --retries 2 >/dev/null
+say b after-hijack
 say a private-2
 sleep 1
 if grep -q "private-" "$work/b.events" || grep -q "hijack" "$work/a.events"; then
