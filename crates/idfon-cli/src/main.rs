@@ -3559,7 +3559,7 @@ fn delivery_policy(mode: &str, endpoint_ids: Vec<String>, device_class: Option<S
 }
 
 /// `--out` as an absolute path (the daemon, which writes some of these files,
-/// runs in another folder), or a fresh temp file `idfon-<tag>-<nanos>.<ext>`.
+/// runs in another folder), or a fresh temp file ([`unique`]) `idfon-<tag>-….<ext>`.
 fn out_path(out: Option<&String>, tag: &str, ext: &str) -> io::Result<String> {
     let path = match out {
         Some(path) => std::path::absolute(path).map_err(|error| cannot("write", path, error))?,
@@ -4063,12 +4063,18 @@ fn prefixed(prefix: &str, error: io::Error) -> io::Error {
     }
 }
 
-/// `<prefix>-<nanoseconds>`: a name nothing else uses.
+/// `<prefix>-<nanoseconds>-<process id>`: a name nothing else uses. The time
+/// alone isn't one: commands that start together can read the same clock, and
+/// the daemon refuses the second message under a key.
 fn unique(prefix: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock before epoch");
-    format!("{prefix}-{}", now.as_nanos())
+    unique_at(prefix, now, std::process::id())
+}
+
+fn unique_at(prefix: &str, now: Duration, process: u32) -> String {
+    format!("{prefix}-{}-{process}", now.as_nanos())
 }
 
 fn cmd_put(
@@ -5047,6 +5053,14 @@ fn cmd_answer(socket: &str, args: &AnswerArgs, json: bool, identity: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two sends in the same microsecond got one key, and the daemon refused
+    /// the second message.
+    #[test]
+    fn commands_at_the_same_instant_get_different_names() {
+        let now = Duration::from_micros(1);
+        assert_ne!(unique_at("idfon-text", now, 7), unique_at("idfon-text", now, 8));
+    }
 
     /// People and AI tools read what an argument is for in the help.
     #[test]

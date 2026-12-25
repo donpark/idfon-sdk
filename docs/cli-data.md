@@ -22,7 +22,7 @@ idfon get "$(cat ticket.txt)" -o copy.wav
   from the sender's endpoint. Distribute it over any channel (the GUI chat
   path, SSH, QR, out of band).
 - `--resource-id ID` names the sender-side stored resource; without it a
-  unique `data-<nanos>` id is generated.
+  unique `data-<nanos>-<pid>` id is generated.
 - `--json` on `put` prints the full daemon response (includes
   `content_hash`, `size_bytes`, `mime`). `get --json` without `--out` saves
   to a temp file and names it in `result.out` (stdout carries the JSON).
