@@ -1794,6 +1794,7 @@ async fn handle_message(
             return Ok(MessageAck {
                 message_id: message.message_id,
                 status: AckStatus::Accepted,
+                levels: None,
             })
         }
     };
@@ -1811,6 +1812,7 @@ async fn handle_message(
         return Ok(MessageAck {
             message_id: message.message_id,
             status: AckStatus::Accepted,
+            levels: None,
         });
     }
     let (text, a2a_depth) = parse_a2a_envelope(&wire_text)
@@ -1876,6 +1878,7 @@ async fn handle_message(
             return Ok(MessageAck {
                 message_id: message.message_id,
                 status: AckStatus::Duplicate,
+                levels: None,
             });
         }
     }
@@ -1947,6 +1950,7 @@ async fn handle_message(
                     return Ok(MessageAck {
                         message_id: message.message_id,
                         status: AckStatus::Accepted,
+                        levels: None,
                     });
                 }
                 Ok(false) => {}
@@ -1973,6 +1977,7 @@ async fn handle_message(
         return Ok(MessageAck {
             message_id: message.message_id,
             status: AckStatus::Accepted,
+            levels: None,
         });
     }
 
@@ -1999,6 +2004,7 @@ async fn handle_message(
         return Ok(MessageAck {
             message_id: message.message_id,
             status: AckStatus::Accepted,
+            levels: None,
         });
     }
 
@@ -2103,6 +2109,7 @@ async fn handle_message(
     Ok(MessageAck {
         message_id: message.message_id,
         status: AckStatus::Accepted,
+        levels: None,
     })
 }
 
@@ -3216,6 +3223,7 @@ impl HolderError {
                 retry_after_ms: None,
                 next: Vec::new(),
             }),
+            levels: None,
         }
     }
 
@@ -3592,6 +3600,7 @@ mod tests {
             MessageAck {
                 message_id,
                 status: AckStatus::Rejected(error),
+                ..
             } => {
                 assert_eq!(message_id, "msg-1");
                 (error.code, error.retryable)

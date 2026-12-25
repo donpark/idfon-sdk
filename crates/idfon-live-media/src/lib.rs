@@ -224,6 +224,7 @@ pub fn return_start(call_id: &str, own_ticket: &str, profile: AudioProfile, mut 
     answer.is_return = true;
     answer.audio_codec = Some(profile.codec.to_string());
     answer.audio_sample_rate = Some(profile.sample_rate);
+    answer.levels = Some(idfon_protocol::level::Levels::ours().line());
     answer
 }
 
@@ -828,10 +829,12 @@ mod tests {
             codec: AudioCodec::Pcm,
             sample_rate: 24_000,
         };
-        let plain = return_start("c1", "ilv1:t", profile, LiveControl::default()).encode();
+        let plain =
+            "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\naudio_sample_rate=24000";
+        let levels = format!("levels={}", idfon_protocol::level::Levels::ours().line());
         assert_eq!(
-            plain,
-            "IDFON-LIVE/1\naction=start\ncall_id=c1\nticket=ilv1:t\nreturn=1\naudio_codec=pcm\naudio_sample_rate=24000"
+            return_start("c1", "ilv1:t", profile, LiveControl::default()).encode(),
+            format!("{plain}\n{levels}")
         );
         let on_demand = LiveControl {
             position: Some(754.24),
@@ -839,7 +842,7 @@ mod tests {
             ..LiveControl::default()
         };
         let resumed = return_start("c1", "ilv1:t", profile, on_demand).encode();
-        assert_eq!(resumed, format!("{plain}\nposition=754.2\nduration=1800.0"));
+        assert_eq!(resumed, format!("{plain}\nposition=754.2\nduration=1800.0\n{levels}"));
     }
 
     #[test]

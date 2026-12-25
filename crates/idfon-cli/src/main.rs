@@ -3102,6 +3102,14 @@ fn undelivered(what: &str, operation: Value) -> io::Error {
             "their device refused it (they may have blocked you); ask them to add you",
         ),
         (_, Some("peer_gone")) => (ErrorCode::InvalidRequest, "the contact was deleted"),
+        (_, Some("update_required")) if operation["needs_update"] == "us" => (
+            ErrorCode::UpdateRequired,
+            "their idfon is newer than this one can talk to; update idfon here",
+        ),
+        (_, Some("update_required")) => (
+            ErrorCode::UpdateRequired,
+            "their idfon is too old for this one; they have to update it",
+        ),
         (_, Some("too_old")) => (ErrorCode::PeerOffline, "they didn't come online in time"),
         _ => (
             ErrorCode::PeerOffline,

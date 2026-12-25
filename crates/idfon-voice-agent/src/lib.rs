@@ -30,7 +30,8 @@ use idfon_live_media::{
     control_return_addr, control_ticket, parse_audio_profile, rand_suffix, send_control, subscribe_caller,
     AudioProfile, AudioQueue, CallSession,
 };
-use idfon_protocol::live_control::{LiveAction, LiveControl};
+use idfon_protocol::level::Levels;
+use idfon_protocol::live_control::{CallEndReason, LiveAction, LiveControl};
 use idfon_protocol::{CallTranscript, MessageContent, VoiceHalf};
 use iroh::{EndpointAddr, EndpointId};
 use serde_json::Value;
@@ -596,6 +597,30 @@ fn live_call_context(pipeline: &Value, caller: Option<&str>, instructions: Optio
     }
 }
 
+/// Where the caller's controls go: the address in its invite, when that is
+/// the device that sent it.
+fn caller_addr(ctx: &LiveCallContext, invite: &LiveControl) -> Result<EndpointAddr> {
+    let endpoint_id = ctx
+        .sender_endpoint_id
+        .parse::<EndpointId>()
+        .map_err(|error| anyhow!("invalid caller endpoint id: {error}"))?;
+    match control_return_addr(invite) {
+        Some(address) if address.id == endpoint_id => Ok(address),
+        Some(_) => anyhow::bail!("caller return address does not match sender endpoint"),
+        None => Ok(EndpointAddr::new(endpoint_id)),
+    }
+}
+
+/// The answer to a call this build can't share with the caller's (idfon-core
+/// `docs/protocol.md`, "Protocol level").
+fn needs_update(call_id: String) -> LiveControl {
+    let mut stop = LiveControl::new(LiveAction::Stop);
+    stop.call_id = Some(call_id);
+    stop.reason = Some(CallEndReason::Update);
+    stop.levels = Some(Levels::ours().line());
+    stop
+}
+
 async fn handle_call(
     ctx: LiveCallContext,
     control: Option<LiveControl>,
@@ -622,6 +647,20 @@ async fn handle_call(
         return Ok(true);
     }
     if invite.action != LiveAction::Start {
+        return Ok(true);
+    }
+    if let Some(behind) = invite.behind() {
+        tracing::info!(target: "idfon.voice", peer_id = %ctx.sender_peer_id, ?behind, "call not taken: one of the two builds has to update");
+        send_control(
+            &ctx.transport,
+            &ctx.key,
+            &ctx.holder_endpoint_id,
+            &caller_addr(&ctx, &invite)?,
+            &ctx.sender_peer_id,
+            &needs_update(call_id),
+            2,
+        )
+        .await?;
         return Ok(true);
     }
     // Resolve the caller's per-contact selection, then pick the backend it
@@ -663,15 +702,7 @@ async fn handle_call(
     };
     let profile = parse_audio_profile(invite.audio_codec.as_deref(), invite.audio_sample_rate)?;
     let ticket = control_ticket(&invite).ok_or_else(|| anyhow!("live call start is missing its media ticket"))?;
-    let endpoint_id = ctx
-        .sender_endpoint_id
-        .parse::<EndpointId>()
-        .map_err(|error| anyhow!("invalid caller endpoint id: {error}"))?;
-    let caller_addr = match control_return_addr(&invite) {
-        Some(address) if address.id == endpoint_id => address,
-        Some(_) => anyhow::bail!("caller return address does not match sender endpoint"),
-        None => EndpointAddr::new(endpoint_id),
-    };
+    let caller_addr = caller_addr(&ctx, &invite)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     let continued = Arc::new(AtomicBool::new(false));
@@ -1219,6 +1250,7 @@ pub(crate) mod tests {
                         Ok(MessageAck {
                             message_id: message.message_id,
                             status: answer.await,
+                            levels: None,
                         })
                     }
                 })
@@ -1267,9 +1299,13 @@ pub(crate) mod tests {
         }
 
         async fn control(&self, action: LiveAction, call_id: &str) -> Result<bool> {
-            let endpoint = self.phone.transport().endpoint();
             let mut control = LiveControl::new(action);
             control.call_id = Some(call_id.into());
+            self.hand(control).await
+        }
+
+        async fn hand(&self, mut control: LiveControl) -> Result<bool> {
+            let endpoint = self.phone.transport().endpoint();
             control.ticket = Some(format!("ilv1:{}/call", "a".repeat(52)));
             control.return_addr = Some(serde_json::to_string(&endpoint.addr()).unwrap());
             let (out_tx, _out) = mpsc::channel(4);
@@ -1368,6 +1404,25 @@ pub(crate) mod tests {
         }
         assert!(call.ran.load(Ordering::Relaxed));
         assert!(!call.on_the_table());
+    }
+
+    /// Neither build can share a call with the other's: the caller hears so,
+    /// and the agent never starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_call_from_a_build_that_does_not_fit_is_answered_not_taken() {
+        let (seen_tx, mut seen) = mpsc::unbounded_channel();
+        let call = OneCall::new(move |control| {
+            seen_tx.send(control.expect("a control")).unwrap();
+            std::future::ready(AckStatus::Accepted)
+        })
+        .await;
+        let mut invite = LiveControl::new(LiveAction::Start);
+        invite.call_id = Some("c1".into());
+        invite.levels = Some("9-9".into());
+        assert!(call.hand(invite).await.expect("handled"));
+        let answer = tokio::time::timeout(Duration::from_secs(10), seen.recv()).await;
+        assert_eq!(answer.expect("in time"), Some(needs_update("c1".into())));
+        assert!(!call.ran.load(Ordering::Relaxed) && !call.on_the_table());
     }
 
     #[tokio::test(flavor = "multi_thread")]
