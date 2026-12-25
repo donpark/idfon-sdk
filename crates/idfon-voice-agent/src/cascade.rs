@@ -442,7 +442,7 @@ fn provider_label(engine: Option<&Value>) -> String {
     if let Some(stt) = engine.get("stt") {
         let tts = engine
             .get("tts")
-            .map(&name)
+            .map(name)
             .unwrap_or_else(|| "openai-compatible".to_string());
         return format!("{}|{}", name(stt), tts);
     }
