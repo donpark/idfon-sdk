@@ -626,7 +626,8 @@ W=$(Q "$C" wait --type message.received --after "$CURSOR" --json)
 echo "$W" | jq -e '.result.events[0].data.text == "found you"' >/dev/null
 echo "PASS: the contact's messages reach the moved device"
 
-# Decline with --block: D's later messages are refused, with no new request.
+# Decline with --block: D's later messages end as the first did, so D can't
+# tell, and B sees none of them.
 # The card as JSON (what `status` prints as contact_ticket): its device set
 # proves the endpoint, so no other flag is needed.
 B_CARD=$(Q "$B" status --json | jq -c .result.contact_ticket)
@@ -647,8 +648,8 @@ REQ=$(Q "$B" request list --json | jq -r '.result.requests[0].request_id')
 ok "request decline --block" sh -c "\"$NUF\" --socket '$B' request decline '$REQ' --block | grep -q blocked"
 S=$(Q "$D" send bob --text "buy now!!" --retries 0 --json)
 OPID=$(echo "$S" | jq -r .result.operation_id)
-Q "$D" operation wait "$OPID" --json | jq -e '.result.operation.status == "failed"' >/dev/null
-echo "PASS: a blocked sender is refused"
+Q "$D" operation wait "$OPID" --json | jq -e '.result.operation.status == "delivered"' >/dev/null
+echo "PASS: a blocked sender can't tell"
 Q "$B" request list --json | jq -e '.result.requests | length == 0' >/dev/null
 echo "PASS: no request from a blocked sender"
 ok "request unblock" sh -c "\"$NUF\" --socket '$B' request unblock '$D_PID' | grep -qx unblocked"

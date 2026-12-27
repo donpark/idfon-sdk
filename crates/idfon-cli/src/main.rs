@@ -3097,10 +3097,7 @@ fn operation_of(socket: &str, identity: Option<&str>, operation_id: &str) -> io:
 fn undelivered(what: &str, operation: Value) -> io::Error {
     let (code, why) = match (operation["status"].as_str(), operation["failure"].as_str()) {
         (Some("cancelled"), _) => (ErrorCode::Cancelled, "it was cancelled"),
-        (_, Some("refused")) => (
-            ErrorCode::Unauthorized,
-            "their device refused it (they may have blocked you); ask them to add you",
-        ),
+        (_, Some("refused")) => (ErrorCode::Unauthorized, "their device refused it; ask them to add you"),
         (_, Some("peer_gone")) => (ErrorCode::InvalidRequest, "the contact was deleted"),
         (_, Some("update_required")) if operation["needs_update"] == "us" => (
             ErrorCode::UpdateRequired,
