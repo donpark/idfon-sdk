@@ -889,8 +889,8 @@ enum RoomCmd {
         /// refuses the group; repeatable
         #[arg(long = "capability-ticket", value_name = "PEER=TOKEN")]
         capability_tickets: Vec<String>,
-        /// Keep a group call's session open when its last member leaves
-        /// (`call.auto_close` off; on by default)
+        /// Keep the group's calls open when their last member leaves (its
+        /// `close=never` policy, which the members share)
         #[arg(long = "keep-call-open")]
         keep_call_open: bool,
     },
@@ -2003,7 +2003,10 @@ fn run(mut cli: Cli) -> io::Result<()> {
                     id,
                     name: room_name.or(name),
                     members,
-                    call_auto_close: keep_call_open.then_some(false),
+                    policies: keep_call_open
+                        .then(|| ("close".into(), "never".into()))
+                        .into_iter()
+                        .collect(),
                     tickets: member_tickets(socket, identity, &capability_tickets)?,
                 };
                 let response = call(socket, &params, identity, cli.stdin_json)?;

@@ -3,8 +3,11 @@
 #
 # Three real daemons share a room. Each joins the room's call in turn; every
 # one must end up in one session with the other two on its roster. Then one
-# leaves (the others drop it), and the last two leave (auto-close ends the
-# session everywhere). Signaling only: the tickets are placeholders, no media.
+# leaves (the others drop it), and the last two leave (the session ends
+# everywhere). Then the group's shared policies: `close=never`, set by one
+# member, keeps open a call another started and left; and someone whose join
+# names a policy this build doesn't know is not in the call, and is said to
+# need our update. Signaling only: the tickets are placeholders, no media.
 #
 #   scripts/room-call-e2e.sh
 set -eu
@@ -106,6 +109,48 @@ echo "ok: b left; a and c dropped it"
 "$NUF" --socket "$(sock a)" room call leave "$ROOM" --json >/dev/null
 "$NUF" --socket "$(sock c)" room call leave "$ROOM" --json >/dev/null
 for who in a b c; do wait_for "$who" '.result.call.call_id' null; done
-echo "ok: the last two left; auto-close ended the session everywhere"
+echo "ok: the last two left; the session ended everywhere"
 
-echo "PASS: room call signaling across three daemons"
+# close VALUE WHO: WHO sets it for the group; wait until everyone has it.
+close() {
+  "$NUF" --socket "$(sock "$2")" rpc room.update \
+    "$(jq -nc --arg room "$ROOM" --arg close "$1" '{room: $room, policies: {close: $close}}')" --json >/dev/null
+  for who in a b c; do
+    for _ in $(seq 1 150); do
+      has=$("$NUF" --socket "$(sock "$who")" room list --json |
+        jq -r --arg id "$ROOM" '.result.rooms[] | select(.id == $id) | .policies.close // ""')
+      [ "$has" = "$1" ] && break
+      sleep 0.1
+    done
+    [ "$has" = "$1" ] || { echo "FAIL: $who has close=$has, expected $1" >&2; exit 1; }
+  done
+}
+
+close never a
+"$NUF" --socket "$(sock c)" room call join "$ROOM" --ticket ilv1:c --json >/dev/null
+for who in a b c; do wait_for "$who" '.result.call.people' 1; done
+session=$(call c '.result.call.call_id')
+"$NUF" --socket "$(sock c)" room call leave "$ROOM" --json >/dev/null
+for who in a b c; do
+  wait_for "$who" '.result.call.people' 0
+  wait_for "$who" '.result.call.call_id' "$session"
+done
+echo "ok: with close=never, set by a, the call c started and left stays open"
+close "" b
+for who in a b c; do wait_for "$who" '.result.call.call_id' null; done
+echo "ok: b cleared it, and the empty call ended everywhere"
+
+"$NUF" --socket "$(sock a)" room call join "$ROOM" --ticket ilv1:a --json >/dev/null
+"$NUF" --socket "$(sock b)" room send "$ROOM" --text "IDFON-LIVE/1
+action=join
+room=$ROOM
+call_id=call-0
+inc=1
+seq=1
+ticket=ilv1:b
+needs=later" --json >/dev/null
+wait_for a '.result.call.needs_update' "{\"$B_PID\":\"us\"}"
+wait_for a '.result.call.people' 1
+echo "ok: b's call needs a policy a doesn't know: b is not in a's call, and a is told to update"
+
+echo "PASS: room call signaling and shared policies across three daemons"
