@@ -238,8 +238,8 @@ Read this before pairing, renaming, rekeying or retiring an agent.
   the path deps.
 - CLI end to end: `scripts/test-cli.sh`. Eve: the `scripts/eve-*-e2e.sh`
   scripts (mock models, no keys needed). What a script starts after
-  `idfon_local_relay` listens on 127.0.0.1 only, so macOS doesn't ask about
-  each new build; `fanout-e2e.sh` needs mDNS and is the exception.
+  `idfon_local_relay` listens on 127.0.0.1 only, with no mDNS, so macOS
+  doesn't ask about each new build.
 - TypeScript: `npm test` in `integrations/eve-idfon` and in `agents/llm`
   (model switching).
 - Scripts nothing else runs; run the one that covers what you change:

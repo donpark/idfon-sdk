@@ -2,9 +2,8 @@
 set -eu
 
 # Fan-out scalability test: one idfon send --stream publisher, N concurrent
-# idfon get subscribers, all direct P2P (runs with --no-relay: no relay
-# transport, subscribers connect straight to the publisher endpoint via the
-# ticket's direct addresses — no n0 public relay traffic, no rate limits).
+# idfon get subscribers. They meet the publisher through the script's own
+# loopback relay, then stream directly from it over 127.0.0.1.
 #
 # For each size in $SIZES (default "1 4 16"): N concurrent listeners for
 # 12 s each, then per-listener UX metrics (startup, max gap, stalls,
@@ -17,9 +16,6 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
 idfon_local_relay
-# --no-relay finds the publisher by mDNS, which loopback turns off, so these
-# daemons listen on every interface (and macOS asks about a new build).
-export IDFON_TEST_LOOPBACK=0
 cd "$root"
 
 SIZES="${SIZES:-1 4 16}"
@@ -70,9 +66,9 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 
-ticket=$("$NUF" --socket "$A" send --stream --file "$work/pip.wav" --loop --no-relay --name fanout)
+ticket=$("$NUF" --socket "$A" send --stream --file "$work/pip.wav" --loop --name fanout)
 sleep 2   # let the first announce land
-echo "publisher up (fanout, no relay)"
+echo "publisher up (fanout)"
 
 overall=0
 for n in $SIZES; do
@@ -80,7 +76,7 @@ for n in $SIZES; do
   before=$(echo "$pids" | wc -w | tr -d ' ')
   for i in $(seq 1 "$n"); do
     "$NUF" --socket "$B" get "$ticket" --out "$work/rec-$n-$i.wav" \
-      --seconds "$LISTEN_SECONDS" --no-relay --json > "$work/listen-$n-$i.json" &
+      --seconds "$LISTEN_SECONDS" --json > "$work/listen-$n-$i.json" &
     pids="$pids $!"
   done
   # wait for the N listeners just launched

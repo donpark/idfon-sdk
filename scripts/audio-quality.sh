@@ -24,7 +24,7 @@ idfon_local_relay
 cd "$root"
 
 voice=Albert
-seconds=24
+seconds=""   # default: long enough for one full pass (step 1)
 while [ $# -gt 0 ]; do
   case "$1" in
     --voice) voice=$2; shift 2 ;;
@@ -51,12 +51,15 @@ trap cleanup EXIT
 A="$work/pub/idfond.sock"
 B="$work/sub/idfond.sock"
 
-# 1. Speech source: TTS -> 48k mono WAV (~10 s).
+# 1. Speech source: TTS -> 48k mono WAV (its length depends on the voice).
 say -v "$voice" -o "$work/speech.aiff" \
   "The quick brown fox jumps over the lazy dog. Testing one two three, \
 checking voice quality over a lossless peer to peer audio link. \
 The sound of the surf and the singing kettle are easy on the ear." 2>/dev/null
 sox "$work/speech.aiff" -r 48000 -c 1 "$work/speech.wav" 2>/dev/null
+# The recording starts anywhere in the loop, so only twice the speech is sure
+# to hold a whole pass, which the scores need.
+[ -n "$seconds" ] || seconds=$(soxi -D "$work/speech.wav" | awk '{ print int(2 * $1) + 2 }')
 
 # 2. Two daemons, publish on A (looped), get on B.
 mkdir -p "$work/pub" "$work/sub"
