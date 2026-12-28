@@ -237,7 +237,9 @@ Read this before pairing, renaming, rekeying or retiring an agent.
   Never `cargo fmt --all` here: it also rewrites idfon-core's crates through
   the path deps.
 - CLI end to end: `scripts/test-cli.sh`. Eve: the `scripts/eve-*-e2e.sh`
-  scripts (mock models, no keys needed).
+  scripts (mock models, no keys needed). What a script starts after
+  `idfon_local_relay` listens on 127.0.0.1 only, so macOS doesn't ask about
+  each new build; `fanout-e2e.sh` needs mDNS and is the exception.
 - TypeScript: `npm test` in `integrations/eve-idfon` and in `agents/llm`
   (model switching).
 - Scripts nothing else runs; run the one that covers what you change:

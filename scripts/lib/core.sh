@@ -71,7 +71,13 @@ idfon_require_relay() {
 # A relay on loopback for tests: iroh-relay --dev (plain HTTP, relay protocol
 # v3), on a free port, never a public relay. Exports IDFON_RELAY_URLS, which
 # wins over .env's. The relay exits with the calling script.
+#
+# The daemons and agents the script starts listen on 127.0.0.1 only too
+# (IDFON_TEST_LOOPBACK, which cargo sets for its own tests), with no mDNS:
+# otherwise the macOS firewall asks about each newly built one. A script that
+# needs mDNS sets it to 0 after this (fanout-e2e.sh).
 idfon_local_relay() {
+  export IDFON_TEST_LOOPBACK=1
   if ! command -v iroh-relay >/dev/null 2>&1; then
     echo "error: iroh-relay not found (cargo install iroh-relay --version 1.7.0 --features server)" >&2
     exit 1

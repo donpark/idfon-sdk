@@ -17,6 +17,9 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 . "$root/scripts/lib/core.sh"
 idfon_local_relay
+# --no-relay finds the publisher by mDNS, which loopback turns off, so these
+# daemons listen on every interface (and macOS asks about a new build).
+export IDFON_TEST_LOOPBACK=0
 cd "$root"
 
 SIZES="${SIZES:-1 4 16}"
