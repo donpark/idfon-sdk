@@ -1,4 +1,5 @@
 import { defineAgent } from "eve";
+import { turnLimit } from "eve-idfon/turn-limit";
 
 // EVE_IDFON_MODEL overrides the model (same env var the other agents use).
 // gpt-live-1 is not addressed here directly — the voice_reply tool owns the
@@ -15,6 +16,10 @@ export default defineAgent({
   // invariants"). Add one back as a file in tools/.
   defaultTools: false,
   model,
-  // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
-  experimental: { workflow: { retention: 0 } },
+  experimental: {
+    // Fails a turn that keeps calling tools; Eve has no limit of its own.
+    harness: turnLimit,
+    // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
+    workflow: { retention: 0 },
+  },
 });

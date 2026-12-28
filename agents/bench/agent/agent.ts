@@ -1,5 +1,6 @@
 import { defineAgent } from "eve";
 import { mockModel } from "eve/evals";
+import { turnLimit } from "eve-idfon/turn-limit";
 
 // The bench peer is a measurement service, not a chat companion. With no
 // EVE_IDFON_MODEL it runs a deterministic mock that answers BENCH-PING with an
@@ -20,6 +21,10 @@ export default defineAgent({
       return ping ? `BENCH-PONG ${ping[1]}` : `bench peer ready: ${lastUserMessage}`;
     }),
   ...(selected ? {} : { modelContextWindowTokens: 32_768 }),
-  // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
-  experimental: { workflow: { retention: 0 } },
+  experimental: {
+    // Fails a turn that keeps calling tools; Eve has no limit of its own.
+    harness: turnLimit,
+    // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
+    workflow: { retention: 0 },
+  },
 });

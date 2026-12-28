@@ -150,17 +150,19 @@ an AI session's. Each item below broke it once (2026-11-26):
 - **Instances of one agent share its build.** llm, the `voice` contact and
   the agency's roster runs all serve `agents/llm/.output`. A start builds
   under `agents/<agent>/.eve/serve-build.lock`, and only when the build is
-  stale or its compiled model (`scripts/lib/eve-model.py`) differs from the
-  instance's. llm reads its model at runtime (`dynamic`), so any instance
-  fits its build. An agent with a static model refuses to rebuild for another
-  model while other instances serve from the build. Their Eve sessions are
-  not shared: each server runs in `~/.idfon/<instance>/eve/` (0700) and
+  stale. Every agent reads `EVE_IDFON_MODEL` when its server starts (mounting
+  the turn limit makes Eve load `agent.ts` at runtime), so one build serves any
+  model. Their Eve sessions are not shared: each server runs in `~/.idfon/<instance>/eve/` (0700) and
   keeps its local world in `.eve/.workflow-data` there (Eve allows one
   process per world folder, and a starting server recovers every active run
   in it). The
   build's just-bash template is linked into that folder's
   `.eve/sandbox-cache`; without it, a turn that opens the sandbox fails with
   `SandboxTemplateNotProvisionedError`.
+- **An Eve upgrade starts every conversation afresh.** A new build on the same
+  Eve version resumes the sessions in its world; a new Eve version cannot, so
+  the next message opens a session with no history, and a turn or approval that
+  was open at the restart is gone. Restart agents when nobody is waiting on one.
 - **The agency comes first.** `all` starts the agents, then the roster runs
   whose home has a key. A run waits for the agency's provisioner (while the
   agency is starting), fetches its reply ticket and registers. The

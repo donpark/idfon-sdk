@@ -1,5 +1,6 @@
 import { defineAgent, defineDynamic } from "eve";
 import { calls } from "eve/events";
+import { turnLimit } from "eve-idfon/turn-limit";
 import { SWITCH_TOOL, currentModel } from "../lib/models";
 
 // Text-only agent for the A1 voice cascade (#17). The client app owns all
@@ -21,6 +22,10 @@ export default defineAgent({
   // invariants"). Add one back as a file in tools/.
   defaultTools: false,
   model: defineDynamic((ctx) => currentModel(calls(ctx.view, { name: SWITCH_TOOL }))),
-  // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
-  experimental: { workflow: { retention: 0 } },
+  experimental: {
+    // Fails a turn that keeps calling tools; Eve has no limit of its own.
+    harness: turnLimit,
+    // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
+    workflow: { retention: 0 },
+  },
 });

@@ -237,15 +237,6 @@ with socket.socket() as s:
     s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])
 PY
 )
-# Model selection is compiled into Eve's agent manifest, so instances sharing
-# one agent source must rebuild when their configured model differs.
-compiled_model=$(python3 "$root/scripts/lib/eve-model.py" "$agent_dir")
-# An empty model keeps the agent's own default, whatever the build has, and a
-# dynamic model (read from EVE_IDFON_MODEL at runtime) serves any model.
-model_differs=0
-if [ -n "$model" ] && [ "$compiled_model" != dynamic ] && [ "$compiled_model" != "$model" ]; then
-  model_differs=1
-fi
 # Other instances serving from this build (their Nitro servers run it).
 build_in_use() { pgrep -f "$agent_dir/.output/server/index.mjs" >/dev/null 2>&1; }
 # An agent that sends a page bundles it first (agents/feedback/page/build.mjs).
@@ -256,18 +247,10 @@ if [ -f "$agent_dir/page/build.mjs" ]; then
   }
 fi
 # Build in place when missing or stale (`pnpm agent build` does the same).
-if [ ! -d "$agent_dir/.output" ] || [ "$model_differs" = 1 ] || \
-   [ "${FORCE_BUILD:-}" = 1 ] || \
+if [ ! -d "$agent_dir/.output" ] || [ "${FORCE_BUILD:-}" = 1 ] || \
    [ "$agent_dir/package.json" -nt "$agent_dir/.output" ] || \
    [ -n "$(find "$agent_dir/agent" -newer "$agent_dir/.output" -print -quit 2>/dev/null)" ] || \
    [ -n "$(find "$integration/dist" -newer "$agent_dir/.output" -print -quit 2>/dev/null)" ]; then
-  if [ "$model_differs" = 1 ] && [ -d "$agent_dir/.output" ] && build_in_use; then
-    rm -rf "$eve_build_lock"
-    echo "agents/$agent is built for ${compiled_model:-another model} and other instances serve from that build;" >&2
-    echo "  $instance needs $model. Instances of one agent share one build (one model) until" >&2
-    echo "  agent hosting step 5; stop the other $agent instances first." >&2
-    exit 1
-  fi
   build_in_use && echo "note: rebuilding agents/$agent while other instances serve from it; restart them too" >&2
   (cd "$agent_dir" && npx --offline eve build >"$home/eve-build.log" 2>&1)
 fi

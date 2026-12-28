@@ -1,5 +1,6 @@
 import { defineAgent } from "eve";
 import { mockModel } from "eve/evals";
+import { turnLimit } from "eve-idfon/turn-limit";
 
 // EVE_IDFON_MODEL selects a real AI Gateway model (e.g.
 // "anthropic/claude-haiku-4.5") so the app is an actual agent to chat with.
@@ -13,6 +14,10 @@ export default defineAgent({
   defaultTools: false,
   model: selected || mockModel(({ lastUserMessage }) => `reply from eve: ${lastUserMessage}`),
   ...(selected ? {} : { modelContextWindowTokens: 32_768 }),
-  // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
-  experimental: { workflow: { retention: 0 } },
+  experimental: {
+    // Fails a turn that keeps calling tools; Eve has no limit of its own.
+    harness: turnLimit,
+    // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
+    workflow: { retention: 0 },
+  },
 });

@@ -1,4 +1,5 @@
 import { defineAgent } from "eve";
+import { turnLimit } from "eve-idfon/turn-limit";
 
 // Bootstrap agent: the caller reaches this one contact to discover and get
 // invited to the other agents. It does not serve a model of its own; its job
@@ -12,6 +13,10 @@ export default defineAgent({
   // invariants"). Add one back as a file in tools/.
   defaultTools: false,
   model,
-  // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
-  experimental: { workflow: { retention: 0 } },
+  experimental: {
+    // Fails a turn that keeps calling tools; Eve has no limit of its own.
+    harness: turnLimit,
+    // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
+    workflow: { retention: 0 },
+  },
 });

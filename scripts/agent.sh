@@ -369,15 +369,6 @@ if [[ "$action" == start ]]; then
     model=$(roster_field "$instance" model)
     [[ -z "$contact" ]] || export EVE_CONTACT_NAME="$contact"
     [[ -z "$model" ]] || export EVE_IDFON_MODEL="$model"
-    # The model is compiled into the agent's build, which its instances share.
-    built=$(python3 "$root/scripts/lib/eve-model.py" "$agent_dir")
-    if [[ -n "$model" && -n "$built" && "$built" != dynamic && "$built" != "$model" ]] \
-      && pgrep -f "$agent_dir/.output/server/index.mjs" >/dev/null 2>&1; then
-      echo "$name needs $model, but agents/$agent is built for $built and other $agent" >&2
-      echo "  instances serve from that build. Instances of one agent share one build" >&2
-      echo "  (one model) until agent hosting step 5; stop them first." >&2
-      exit 1
-    fi
     export AGENCY_URL="${AGENCY_URL:-http://127.0.0.1:${AGENCY_PORT:-18777}}"
   fi
   mkdir -p "$home"

@@ -1,5 +1,6 @@
 import { defineAgent } from "eve";
 import { mockModel } from "eve/evals";
+import { turnLimit } from "eve-idfon/turn-limit";
 
 // A plain monitor (issue #63): no model, no tools. IDFON-DIAG/1 reports are
 // filed by the file-diag hook and get no reply — the app sender is
@@ -16,6 +17,10 @@ export default defineAgent({
   ),
   // The mock has no gateway metadata; compaction needs a window size.
   modelContextWindowTokens: 32_768,
-  // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
-  experimental: { workflow: { retention: 0 } },
+  experimental: {
+    // Fails a turn that keeps calling tools; Eve has no limit of its own.
+    harness: turnLimit,
+    // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
+    workflow: { retention: 0 },
+  },
 });

@@ -1,5 +1,6 @@
 import { defineAgent } from "eve";
 import { mockModel } from "eve/evals";
+import { turnLimit } from "eve-idfon/turn-limit";
 
 import { respond } from "./lib/respond";
 
@@ -15,6 +16,10 @@ export default defineAgent({
   defaultTools: false,
   model: mockModel(respond),
   modelContextWindowTokens: 32_768,
-  // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
-  experimental: { workflow: { retention: 0 } },
+  experimental: {
+    // Fails a turn that keeps calling tools; Eve has no limit of its own.
+    harness: turnLimit,
+    // Delete run payloads when a run ends, under `eve dev` too (agents/README.md, "Run data").
+    workflow: { retention: 0 },
+  },
 });

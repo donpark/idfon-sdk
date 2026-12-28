@@ -48,6 +48,14 @@ until it ends, because Eve needs them to resume. Run records (ids, timestamps,
 statuses, step names, attributes such as `$eve.title`) stay for the world's
 default period. Keep the setting when you add an agent.
 
+## Turn limit
+
+Every agent mounts `turnLimit` from `eve-idfon/turn-limit`
+(`experimental.harness` in `agent.ts`): a turn still calling tools after 50
+model calls fails with `TURN_STEP_LIMIT`. Eve has no limit of its own, so an
+agent without it can loop, and spend, without end. Keep it when you add an
+agent (`integrations/eve-idfon/test/turn-limit.test.ts` checks).
+
 ## Talking to idfon from a tool
 
 Use the shared client and envelope builders (`integrations/eve-idfon/README.md`):

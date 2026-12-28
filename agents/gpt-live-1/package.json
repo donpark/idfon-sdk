@@ -9,8 +9,8 @@
     "clean": "rm -rf .output dist"
   },
   "dependencies": {
-    "ai": "^7.1.15",
-    "eve": "1.20.0",
+    "ai": "^7.1.20",
+    "eve": "1.28.0",
     "eve-idfon": "link:../../integrations/eve-idfon",
     "eve-idfon-voice": "link:../../integrations/eve-idfon-voice",
     "just-bash": "^3.6.5",
