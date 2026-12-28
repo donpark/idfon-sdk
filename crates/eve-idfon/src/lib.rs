@@ -2693,7 +2693,7 @@ fn ambient_envelope(text: &str) -> Option<&'static str> {
         "IDFON-DOORBELL/1",
         "IDFON-DOORBELL/2",
         "IDFON-KNOCK/1",
-        "IDFON-HOLLER/1",
+        "IDFON-HOLLER/2",
         "IDFON-INTRO/1",
         "IDFON-SHARE/1",
         "IDFON-DEVICES/1",
@@ -4583,8 +4583,8 @@ mod tests {
         // What the apps send now, to agents too: on pairing and at each new key.
         assert_eq!(ambient_envelope("IDFON-DOORBELL/2\nkey=abc"), Some("IDFON-DOORBELL/2"));
         assert_eq!(
-            ambient_envelope("IDFON-HOLLER/1\naction=allow\nlevel=all"),
-            Some("IDFON-HOLLER/1")
+            ambient_envelope("IDFON-HOLLER/2\naction=have\nhave="),
+            Some("IDFON-HOLLER/2")
         );
         assert_eq!(
             ambient_envelope("IDFON-INTRO/1\nto=abc\nname=Bob"),
