@@ -27,8 +27,8 @@ use eve_idfon::{
 use idfon_core::transport::{IrohTransport, MessageTransport};
 use idfon_core::IdentityKey;
 use idfon_live_media::{
-    control_return_addr, control_ticket, parse_audio_profile, rand_suffix, send_control, subscribe_caller,
-    AudioProfile, AudioQueue, CallSession,
+    control_return_addr, control_ticket, parse_audio_profile, rand_suffix, send_control, AudioProfile, AudioQueue,
+    CallSession,
 };
 use idfon_protocol::level::Levels;
 use idfon_protocol::live_control::{CallEndReason, LiveAction, LiveControl};
@@ -763,7 +763,7 @@ async fn handle_call(
         }
     };
     let caller = if config.stt_server {
-        subscribe_caller(ticket, profile, Arc::clone(&stop)).await
+        session.subscribe_caller(&ticket, profile).await
     } else {
         Ok(idle)
     };

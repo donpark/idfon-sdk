@@ -29,7 +29,7 @@ use iroh_live::media::{AudioFormat, AudioSource, LocalBroadcast, SubscriptionExt
 /// The broadcast ticket an `IDFON-LIVE/1` invite carries (`ilv1:...`, a peer
 /// plus its broadcast path). Kept under the old name for callers.
 pub use iroh_live::BroadcastTicket as LiveTicket;
-use iroh_live::{Node, NodeConfig};
+use iroh_live::Node;
 use moq_audio::{encode::Codec as AudioCodec, Format, Frame as AudioFrame};
 use tokio::sync::mpsc;
 
@@ -209,6 +209,7 @@ pub struct CallSession {
     pub stop: Arc<AtomicBool>,
     pub audio: AudioQueue,
     pub own_ticket: String,
+    node: Node,
     router: Router,
     publisher: tokio::task::JoinHandle<()>,
 }
@@ -325,18 +326,8 @@ impl CallSession {
         answer: LiveControl,
         stop: Arc<AtomicBool>,
     ) -> Result<Self> {
-        let endpoint = bind_call_endpoint().await?;
-        let layout = LiveLayout::default();
-        let node = Node::new(endpoint.clone(), layout.config());
-        let router = node.mount(Router::builder(endpoint)).spawn();
-        let (broadcast_name, broadcast) = publish_call(&node, &layout, broadcast_name, BTreeSet::from([caller_media]))?;
-        let audio = AudioQueue::new();
-        let publisher = tokio::spawn(publish_audio(broadcast, audio.clone(), Arc::clone(&stop), profile));
-        let own_ticket = layout
-            .ticket(node.id(), &broadcast_name)
-            .context("call ticket")?
-            .to_string();
-        let answer = return_start(call_id, &own_ticket, profile, answer);
+        let session = Self::open(caller_media, profile, broadcast_name, stop).await?;
+        let answer = return_start(call_id, &session.own_ticket, profile, answer);
         if let Err(error) = send_control(
             transport,
             key,
@@ -348,18 +339,56 @@ impl CallSession {
         )
         .await
         {
-            stop.store(true, Ordering::Relaxed);
-            let _ = publisher.await;
-            let _ = router.shutdown().await;
+            session.shutdown().await;
             return Err(error);
         }
+        Ok(session)
+    }
+
+    /// The call's media without its answer: the endpoint, and the return leg
+    /// published on it for `caller_media`.
+    async fn open(
+        caller_media: EndpointId,
+        profile: AudioProfile,
+        broadcast_name: &str,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self> {
+        let endpoint = bind_call_endpoint().await?;
+        let layout = LiveLayout::default();
+        let node = Node::new(endpoint.clone(), layout.config());
+        let router = node.mount(Router::builder(endpoint)).spawn();
+        let (broadcast_name, broadcast) = publish_call(&node, &layout, broadcast_name, BTreeSet::from([caller_media]))?;
+        let own_ticket = layout
+            .ticket(node.id(), &broadcast_name)
+            .context("call ticket")?
+            .to_string();
+        let audio = AudioQueue::new();
+        let publisher = tokio::spawn(publish_audio(broadcast, audio.clone(), Arc::clone(&stop), profile));
         Ok(Self {
             stop,
             audio,
             own_ticket,
+            node,
             router,
             publisher,
         })
+    }
+
+    /// Subscribe the caller's broadcast and emit paced 20 ms PCM frames.
+    ///
+    /// Listens from the return leg's endpoint, never another one: the caller
+    /// lets in only the members it listens to, and that endpoint is the one
+    /// the answer named. The first attempts can come before the caller has
+    /// taken the answer, so each one waits.
+    ///
+    /// The returned receiver yields `Vec<i16>` frames (24 kHz mono). The task
+    /// ends when the receiver drops or the call's `stop` is set.
+    pub async fn subscribe_caller(
+        &self,
+        ticket: &LiveTicket,
+        expected_profile: AudioProfile,
+    ) -> Result<mpsc::Receiver<Vec<i16>>> {
+        subscribe_caller(&self.node, ticket, expected_profile, Arc::clone(&self.stop)).await
     }
 
     /// Stop the call: signal the publisher, wait for it, then shut the node
@@ -371,12 +400,10 @@ impl CallSession {
     }
 }
 
-/// Subscribe the caller's broadcast and emit paced 20 ms PCM frames.
-///
-/// The returned receiver yields `Vec<i16>` frames (24 kHz mono). The task owns
-/// the subscribe endpoint and ends when the receiver drops or `stop` is set.
-pub async fn subscribe_caller(
-    ticket: LiveTicket,
+/// [`CallSession::subscribe_caller`], on its `node`.
+async fn subscribe_caller(
+    node: &Node,
+    ticket: &LiveTicket,
     expected_profile: AudioProfile,
     stop: Arc<AtomicBool>,
 ) -> Result<mpsc::Receiver<Vec<i16>>> {
@@ -385,14 +412,9 @@ pub async fn subscribe_caller(
         if stop.load(Ordering::Relaxed) {
             anyhow::bail!("call stopped before subscribe");
         }
-        // Relay selection at bind time (docs/relay-config.md), like every
-        // other endpoint — the caller may be relay-only behind enterprise NAT.
-        let endpoint = bind_call_endpoint().await.context("caller subscribe endpoint")?;
-        // A viewer only dials: no router, no layout.
-        let node = Node::new(endpoint.clone(), NodeConfig::default());
-        match tokio::time::timeout(Duration::from_secs(8), node.subscribe_ticket(&ticket)).await {
+        match tokio::time::timeout(Duration::from_secs(8), node.subscribe_ticket(ticket)).await {
             Ok(Ok(subscription)) => {
-                sub = Some((node, endpoint, subscription));
+                sub = Some(subscription);
                 break;
             }
             Ok(Err(error)) => {
@@ -402,11 +424,9 @@ pub async fn subscribe_caller(
                 eprintln!("[live-media] caller subscribe retry {attempt}: timed out");
             }
         }
-        node.shutdown().await;
-        endpoint.close().await;
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    let Some((node, endpoint, subscription)) = sub else {
+    let Some(subscription) = sub else {
         anyhow::bail!("caller broadcast never announced");
     };
     let catalog = subscription
@@ -500,8 +520,6 @@ pub async fn subscribe_caller(
             }
         }
         drop(subscription);
-        node.shutdown().await;
-        endpoint.close().await;
     });
     Ok(frame_rx)
 }
@@ -760,6 +778,44 @@ mod tests {
             .expect("the caller sees the return leg")
             .expect("subscribe");
         stop.store(true, Ordering::Relaxed);
+        let _ = publisher.await;
+    }
+
+    /// A phone shows its side of the call to the endpoint the answer's ticket
+    /// names and to no other, so the agent must listen from that one: from any
+    /// other it gets a session and never sees the broadcast.
+    #[tokio::test]
+    async fn the_agent_hears_a_caller_that_lets_in_only_the_return_leg() {
+        no_relay();
+        let caller = bind_call_endpoint().await.expect("caller");
+        let layout = LiveLayout::default();
+        let node = Node::new(caller.clone(), layout.config());
+        let _router = node.mount(Router::builder(caller)).spawn();
+        let profile = AudioProfile::default();
+        let session = CallSession::open(node.id(), profile, "voice", Arc::new(AtomicBool::new(false)))
+            .await
+            .expect("open");
+        let answer: LiveTicket = session.own_ticket.parse().expect("ticket");
+        let (name, broadcast) =
+            publish_call(&node, &layout, "caller", BTreeSet::from([answer.peer()])).expect("publish");
+        let caller_stop = Arc::new(AtomicBool::new(false));
+        let publisher = tokio::spawn(publish_audio(
+            broadcast,
+            AudioQueue::new(),
+            Arc::clone(&caller_stop),
+            profile,
+        ));
+        // The caller dials the answer's ticket, as a phone does, and the agent
+        // listens over that session: its ticket for the caller has no address.
+        let _session = node
+            .connect(loopback(session.router.endpoint()))
+            .await
+            .expect("dial the agent");
+        let ticket = layout.ticket(node.id(), &name).expect("ticket");
+        let mut heard = session.subscribe_caller(&ticket, profile).await.expect("subscribe");
+        assert_eq!(heard.recv().await.expect("a frame").len(), CHUNK_SAMPLES);
+        session.shutdown().await;
+        caller_stop.store(true, Ordering::Relaxed);
         let _ = publisher.await;
     }
 

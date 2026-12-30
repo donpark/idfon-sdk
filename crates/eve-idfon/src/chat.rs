@@ -194,12 +194,28 @@ impl History {
         })
     }
 
-    /// Replaces open turn `id` with its outcome and drops the oldest finished
-    /// turns past [`HISTORY_TURNS`].
+    /// Replaces open turn `id` with its outcome and trims.
     fn finish(&mut self, id: &str, outcome: Turn) {
         if let Some(turn) = self.turns.iter_mut().find(|turn| turn.is_open() && turn.id() == id) {
             *turn = outcome;
         }
+        self.trim();
+    }
+
+    /// The model sees none of the turns answered so far again. Their ids stay,
+    /// and `id`, the message that asked for it, joins them.
+    fn start_afresh(&mut self, id: &str) {
+        for turn in &mut self.turns {
+            if let Turn::Answered { id, .. } = turn {
+                *turn = Turn::Closed { id: std::mem::take(id) };
+            }
+        }
+        self.turns.push(Turn::Closed { id: id.to_owned() });
+        self.trim();
+    }
+
+    /// Drops the oldest finished turns past [`HISTORY_TURNS`].
+    fn trim(&mut self) {
         let finished = self.turns.iter().filter(|turn| !turn.is_open()).count();
         let mut excess = finished.saturating_sub(HISTORY_TURNS);
         self.turns.retain(|turn| {
@@ -210,6 +226,17 @@ impl History {
                 true
             }
         });
+    }
+}
+
+/// The app's word that a new session starts (before a call, or by the person):
+/// never a turn to answer. Eve's channel clears on the first too (`idfon.ts`).
+fn starts_session(text: &str) -> bool {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some("IDFON-SESSION/1") => lines.any(|line| matches!(line, "action=rotate" | "action=clear")),
+        Some("IDFON-SESSION-START/1") => true,
+        _ => false,
     }
 }
 
@@ -432,13 +459,19 @@ impl Chat {
                 ..
             } = frame
             {
+                let conversation = conversation.as_deref().unwrap_or("");
+                if starts_session(&text) {
+                    let status = self.start_afresh(&message_id, &peer_id, conversation);
+                    self.ack(message_id, status);
+                    continue;
+                }
                 // A replayed or resent turn says it is late (the journal
                 // drops it once it is too old to answer at all).
                 let text = match crate::late_turn_note(received_at_ms, crate::now_ms()) {
                     Some(note) => format!("{note}\n\n{text}"),
                     None => text,
                 };
-                let status = self.admit(&message_id, &peer_id, conversation.as_deref().unwrap_or(""), text);
+                let status = self.admit(&message_id, &peer_id, conversation, text);
                 self.ack(message_id, status);
             }
         }
@@ -448,6 +481,28 @@ impl Chat {
     /// `accepted` once the turn is on disk (or already was); `failed` leaves
     /// it to the holder's journal to send again.
     fn admit(self: &Arc<Self>, id: &str, peer_id: &str, conversation: &str, text: String) -> &'static str {
+        self.record(id, peer_id, conversation, |history| {
+            history.turns.push(Turn::Open {
+                id: id.to_owned(),
+                text,
+            });
+        })
+    }
+
+    /// Starts the conversation afresh ([`starts_session`]); nothing is answered.
+    fn start_afresh(self: &Arc<Self>, id: &str, peer_id: &str, conversation: &str) -> &'static str {
+        self.record(id, peer_id, conversation, |history| history.start_afresh(id))
+    }
+
+    /// Changes a history for message `id`, once, and wakes its worker. The
+    /// change holds only if it reached the disk.
+    fn record(
+        self: &Arc<Self>,
+        id: &str,
+        peer_id: &str,
+        conversation: &str,
+        change: impl FnOnce(&mut History),
+    ) -> &'static str {
         loop {
             let entry = self.conversation(peer_id, conversation);
             let mut state = locked(&entry.state);
@@ -458,10 +513,8 @@ impl Chat {
                 tracing::info!(target: "idfon.chat", message_id = %id, "turn already in history");
                 return "accepted";
             }
-            state.history.turns.push(Turn::Open {
-                id: id.to_owned(),
-                text,
-            });
+            let before = state.history.turns.clone();
+            change(&mut state.history);
             return match write_history(&entry.path, &state.history) {
                 Ok(()) => {
                     drop(state);
@@ -469,7 +522,7 @@ impl Chat {
                     "accepted"
                 }
                 Err(error) => {
-                    state.history.turns.pop();
+                    state.history.turns = before;
                     tracing::error!(target: "idfon.chat", message_id = %id, error = %format!("{error:#}"), "chat history write failed");
                     "failed"
                 }
@@ -963,6 +1016,33 @@ mod tests {
         assert_eq!(saved.peer_id, "p1");
         assert_eq!(saved.conversation, "c");
         assert_eq!(saved.turns.len(), 2);
+    }
+
+    /// The apps send this to an agent before each call. The model once answered
+    /// it ("I can't rotate the session from this chat").
+    #[tokio::test]
+    async fn a_new_session_is_not_answered_and_forgets_the_old_one() {
+        let home = temp_home("session");
+        let mut model = fake_model(true).await;
+        let mut holder = start(&model, &home);
+        for (n, control) in ["IDFON-SESSION/1\naction=rotate", "IDFON-SESSION-START/1"]
+            .iter()
+            .enumerate()
+        {
+            holder.send(turn("p", None, &format!("before{n}"), "hello")).await;
+            holder.ack_and_reply(&format!("p:before{n}")).await;
+            model.next_request().await;
+            holder.send(turn("p", None, &format!("new{n}"), control)).await;
+            assert_eq!(holder.ack(&format!("p:new{n}")).await, "accepted");
+            holder.quiet().await;
+            holder.send(turn("p", None, &format!("after{n}"), "again")).await;
+            holder.ack_and_reply(&format!("p:after{n}")).await;
+            assert!(FakeModel::context(&model.next_request().await).is_empty(), "{control}");
+        }
+        // Old ids stay, so a resend is still not answered twice.
+        holder.send(turn("p", None, "before0", "hello")).await;
+        assert_eq!(holder.ack("p:before0").await, "accepted");
+        holder.quiet().await;
     }
 
     #[tokio::test]

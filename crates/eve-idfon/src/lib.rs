@@ -2679,9 +2679,11 @@ fn encode_a2a_envelope(depth: u8, text: &str, trace: Option<&str>, telemetry: Op
 /// hollers, introduction notices, card-sharing preferences (idfon-home
 /// docs/introductions.md: agents drop them, so two agents cannot loop on
 /// them) and a contact's moved devices (a daemon sends those only to contacts
-/// that keep device sets, which a holder doesn't). Returns the envelope name.
+/// that keep device sets, which a holder doesn't), and asking for or giving
+/// permission to ring (a holder has nothing that rings). Returns the envelope
+/// name.
 fn ambient_envelope(text: &str) -> Option<&'static str> {
-    const AMBIENT: [&str; 15] = [
+    const AMBIENT: [&str; 16] = [
         "IDFON-PRESENCE/1",
         "IDFON-TYPING/1",
         "IDFON-READ/1",
@@ -2697,6 +2699,7 @@ fn ambient_envelope(text: &str) -> Option<&'static str> {
         "IDFON-INTRO/1",
         "IDFON-SHARE/1",
         "IDFON-DEVICES/1",
+        "IDFON-RING/1",
     ];
     let first = text.lines().next()?.trim_end();
     AMBIENT.into_iter().find(|name| *name == first)
@@ -4593,6 +4596,8 @@ mod tests {
         assert_eq!(ambient_envelope("IDFON-SHARE/1\nshare=ask"), Some("IDFON-SHARE/1"));
         assert_eq!(ambient_envelope("IDFON-UNSEND/1\nref=k1"), Some("IDFON-UNSEND/1"));
         assert_eq!(ambient_envelope("IDFON-DEVICES/1\n"), Some("IDFON-DEVICES/1"));
+        // Sent to an agent with the first call to it.
+        assert_eq!(ambient_envelope("IDFON-RING/1\naction=request"), Some("IDFON-RING/1"));
         assert_eq!(
             ambient_envelope("IDFON-PROFILE-CHECK/1\nhave="),
             Some("IDFON-PROFILE-CHECK/1")
