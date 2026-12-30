@@ -5,8 +5,10 @@ the `idfon` CLI (and its npm packages), the MCP server, the Eve integration and
 agents, the voice-agent runner, and the end-to-end tests that drive the daemon
 through the CLI.
 
-> **Status:** experimental and pre-release. The CLI is available as an npm
-> package.
+> **Status:** version 1.0.0. The `idfon` CLI is
+> [on npm](https://www.npmjs.com/package/idfon); the iPhone and Android apps are
+> coming soon ([idfon.com](https://idfon.com)). The Eve packages and the agents
+> aren't on npm yet: build them from this repo.
 
 ## The idfon repositories
 
@@ -15,10 +17,10 @@ requests can't be merged here: open an issue instead.
 
 | Repo | What it holds |
 | --- | --- |
-| [idfon-core](https://github.com/donpark/idfon-core) | protocol, identity, transport, media, the daemon (`idfond`), the C ABI the apps link, and the Swift packages both apps use |
+| [idfon-core](https://github.com/donpark/idfon-core) | protocol, identity, transport, media, the daemon (`idfond`), the C ABI the apps link, and the Swift packages the Apple apps use |
 | [idfon-sdk](https://github.com/donpark/idfon-sdk) | the `idfon` CLI, the MCP server, the Eve integration and agents, the voice-agent runner, and the end-to-end tests |
 
-The iPhone and macOS apps and the `idfon.net` edge server are private.
+The iPhone, Android and macOS apps and the `idfon.net` edge server are private.
 
 To build, clone the two side by side (for example in `~/dev`). idfon-sdk
 builds idfon-core from `../idfon-core`; set `IDFON_CORE` to use another
@@ -132,7 +134,7 @@ Useful operational commands:
 idfon events --follow
 idfon wait --type message.received --timeout 60s
 idfon operation wait <operation-id>   # fails if the message wasn't delivered
-idfon access check --subject <peer-id> --capability message.receive
+idfon access check bob message.receive
 idfon mcp listen --to <peer>
 idfon shutdown
 ```
@@ -217,12 +219,17 @@ pnpm agent list
 
 The agents under `agents/` are:
 
-| Agent | Served | What it is |
-| --- | --- | --- |
-| `gpt-live-1` | yes | GPT-Live full-duplex voice agent (audio/video calls, artifacts) |
-| `llm` | yes | text-only agent reached by voice. The model is per-instance, so one agent can back several contacts |
-| `agency` | yes | go-between. It introduces registered agents (A2A card relay) and signs nothing |
-| `chat-echo` | no | deterministic echo mock used by the e2e scripts and `eve-spike` |
+| Agent | What it is |
+| --- | --- |
+| `gpt-live-1` | GPT-Live full-duplex voice agent (audio/video calls, artifacts) |
+| `llm` | text-only agent reached by voice. The model is per-instance, so one agent can back several contacts |
+| `voice` | voice agent whose speech runs on the server; the voice backend carries the caller's turns to it |
+| `agency` | go-between. It introduces registered agents (A2A card relay) and signs nothing |
+| `radio-world`, `radio` | talk-radio station contacts; the apps play them as channels ([live radio](docs/live-radio.md)) |
+| `feedback` | collects feedback from inside the app; deterministic, needs no model |
+| `monitor` | files the apps' diagnostic reports |
+| `bench` | measures relay paths and voice-turn latency |
+| `chat-echo` | deterministic echo mock used by the e2e scripts and `eve-spike` |
 
 See [live-voice agent](docs/live-voice.md),
 [voice side channel](docs/voice-side-channel.md) (the `llm` agent and

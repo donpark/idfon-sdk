@@ -1,8 +1,8 @@
 # Benchmarks: relay paths and voice-turn latency
 
 Regular, repeatable measurement for the two latency suspects behind "the voice
-agent got slower": **the relay path** (public N0 relays vs the private
-`relay.idfon.net`) and **the voice turn itself** (turn detection, agent round
+agent got slower": **the relay path** (idfon's `relay.idfon.net`, or your own)
+and **the voice turn itself** (turn detection, agent round
 trip, TTS).
 
 The whole vertical is **pure TypeScript** (`agents/bench/` + `lib/`) driving
@@ -195,9 +195,12 @@ model latency. Voice calls get a one-sentence verdict; the table goes to chat.
 
 ## Relay access matters
 
-`relay.idfon.net` runs in **webhook mode** (`IDFON_RELAY_AUTH=1`, idfon-edge
-`docs/relay-auth.md`): the relay asks relay-auth on every connect and admits
-only endpoint ids with a live entry. The bench mints fresh endpoint keys per
+`relay.idfon.net` is **open** for now, with a rate cap per connection: any
+endpoint may use it, and `Mbps` on the `idfon-relay-only` row measures that cap.
+
+The rest of this section is for a relay in **webhook mode**
+(`IDFON_RELAY_AUTH=1`, idfon-edge `docs/relay-auth.md`): it asks relay-auth on
+every connect and admits only endpoint ids with a live entry. The bench mints fresh endpoint keys per
 pair, so it admits each pair itself when given an owner identity key (one of
 the relay's `IDFON_RELAY_ISSUERS`):
 
@@ -211,7 +214,7 @@ admits B on a 72-minute lease, restarts both so they dial the relay admitted,
 and revokes both afterwards (`agents/bench/lib/relay-auth.ts`; relay-auth
 origin defaults to `https://<relay host>:9443`, override with
 `IDFON_RELAY_AUTH_URL`). Existing entries are never touched. Without the key,
-the `idfon*` rows are denied.
+the `idfon*` rows are denied there.
 
 Only the daemons' identity endpoints are admitted. Before idfon-core#4, blob
 puts bound a random-key endpoint that webhook mode denied, and `Mbps` on the
@@ -226,7 +229,7 @@ iOS at launch: `-relayurls <url> [-relaytoken <token>] [-relayonly]`.
 
 A client the relay does not admit gets `The relay denied our authentication
 (not authorized)` (client-side; the relay logs denials only at debug) and **no
-relay at all** — and since `IDFON_RELAY_URLS` replaces the N0 relays, such a
+relay at all** — and since there is no other relay to fall back on, such a
 peer is direct-only with stalling connects. Symptom check: grep daemon logs
 for `denied our authentication`. The old allowlist mode is documented but
 brittle here: the bench spawns fresh endpoint keys per run and third-party

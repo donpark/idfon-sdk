@@ -10,12 +10,7 @@ h3, director), which live in the sibling idfon-core repo.
 
 | Crate | What it is |
 | --- | --- |
-| `idfon-cli` | The `idfon` CLI: noun-verb subcommands mapped one-to-one onto daemon methods. `idfon mcp server` serves every command as an MCP tool (stdio); consent decisions stay in the daemon. |
-
-## MCP
-
-| Crate | What it is |
-| --- | --- |
+| `idfon-cli` | The `idfon` CLI: noun-verb subcommands mapped one-to-one onto daemon methods. `idfon mcp server` serves a fixed list of them as MCP tools (stdio); what changes who can reach you stays in the terminal. |
 
 ## Media
 
@@ -38,6 +33,6 @@ cargo test -p <crate>            # the crate
 cargo check --workspace --all-targets
 ```
 
-`docs/build.md` maps a change to the subprojects that must be rebuilt — the Apple
+idfon-core's `docs/build.md` maps a change to the subprojects that must be rebuilt — the
 apps and the c-FFI artifact have an ordering that a bare `cargo build` does not
 express.

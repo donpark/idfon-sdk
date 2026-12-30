@@ -11,10 +11,9 @@ peer, and the turn lands in an Eve session with the peer as the principal.
 ## Requirements
 
 - Node.js >= 24 (Eve's requirement)
-- A holder binary for your platform. It ships as an optional platform package
-  (`eve-idfon-{darwin,linux}-{arm64,x64}`) and is resolved
-automatically; there is no Windows package (a Windows build of the
-  holder is untested).
+- A holder binary for your platform. It will ship as an optional platform
+  package (`eve-idfon-{darwin,linux}-{arm64,x64}`), resolved automatically;
+  there is no Windows package (a Windows build of the holder is untested).
   For an unsupported platform or a self-built holder, pass `--holder-command`
   (or set `EVE_IDFON_HOLDER`) pointing at
   `cargo build --release -p eve-idfon` output from the
@@ -22,11 +21,9 @@ automatically; there is no Windows package (a Windows build of the
 
 ## Install
 
-```sh
-npm install eve-idfon
-```
-
-With pnpm inside the idfon workspace:
+The packages aren't on npm yet. Until they are, use this one from a checkout of
+[idfon-sdk](https://github.com/donpark/idfon-sdk) (idfon-core beside it), and
+build the holder as above. With pnpm inside that workspace:
 
 ```sh
 pnpm add eve-idfon --filter <your-eve-app>

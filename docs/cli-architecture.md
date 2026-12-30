@@ -1,15 +1,17 @@
 # CLI & npm Distribution Architecture
 
 `cli/` is the npm distribution of the `idfon` CLI: a thin JS launcher plus
-per-platform packages containing prebuilt Rust binaries. The Rust sources live in
-`crates/`.
+per-platform packages containing prebuilt Rust binaries. The CLI's source is in
+`crates/idfon-cli`; the daemon and the libraries under it are in idfon-core.
 
 ```text
-crates/                        # Rust workspace
-├── idfon-cli/                 # `idfon` binary: clap noun-verb subcommands
-│                              #   (peer add, live stop, ...) → daemon methods
-│                              #   auto-spawns idfond next to itself;
-│                              #   daemon idles out when no clients (--keep-alive)
+crates/                        # this repo
+└── idfon-cli/                 # `idfon` binary: clap noun-verb subcommands
+                               #   (peer add, live stop, ...) → daemon methods
+                               #   auto-spawns idfond next to itself;
+                               #   daemon idles out when no clients (--keep-alive)
+
+../idfon-core/crates/          # idfon-core
 ├── idfond/                    # the daemon: Unix-socket JSON IPC, iroh sessions
 ├── idfon-client/              # socket framing client (read_frame/write_frame)
 ├── idfon-protocol/            # shared request/response types
@@ -34,7 +36,7 @@ flowchart TD
     P --> C[idfon CLI Rust binary<br/>clap subcommands]
     C -->|spawn if not running| D[idfond daemon<br/>sibling, idles out]
     C -->|Unix socket JSON IPC| D
-    D --> IROH[iroh-net / moq]
+    D --> IROH[iroh / moq]
 ```
 
 Key facts:
@@ -72,9 +74,10 @@ Key facts:
   link carries one. Public Link (one permanent link to your card) is parked
   (idfon-home docs/one-way-cards.md).
 - **Publish flow**: `scripts/build-cli.sh` populates `cli/idfon-*/bin/`,
-  `scripts/publish-cli.sh` publishes; CI workflow `cli.yml` must be run with
-  `gh workflow run cli --ref cli-v<ver>` (tag pushes fire nothing — no tags
-  trigger). Package names on the registry stay `idfon` / `idfon-*`; see
+  `scripts/publish-cli.sh` publishes from this machine. The usual way is CI: an
+  `npm-v<version>` tag makes the CI workflow `cli.yml` build all four
+  platforms and publish (a manual run only builds). The packages are `idfon` and
+  `idfon-*`; see
   [npm-distribution.md](npm-distribution.md).
 
 ## For agents

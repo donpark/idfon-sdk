@@ -38,7 +38,7 @@ question.
 
 An idfon app that has a camera exposes it as a device capability. A remote agent
 requests camera use; the app captures frames with the same `CameraPusher` path
-as a video call ([`video-media.md`](video-media.md)) and returns them as a
+as a video call and returns them as a
 follow-up turn. The request is scoped **per contact**. The app grants or denies
 it, so camera use is a capability/authorization decision, not a prompt rule. A
 turn can then carry speech, a press, and a live camera frame together; the

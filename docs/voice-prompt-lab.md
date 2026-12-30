@@ -46,6 +46,9 @@ scoring mode when rubrics are not enough.
 
 ## GEPA
 
+> `scripts/voice-gepa.sh` and `voice-gepa-mutate.py` are not in this repo: they
+> are in the project's private archive. This section says how they worked.
+
 `scripts/voice-gepa.sh` optimizes a prompt with this lab as its objective. Each
 generation rewrites the current best prompt from the turns it failed
 (`scripts/voice-gepa-mutate.py`, an LLM call through the AI gateway), scores

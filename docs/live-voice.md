@@ -8,7 +8,7 @@ model over its AI Gateway Live WebSocket, with deep work delegated to
 exactly as with a human.
 
 Companion to `docs/idfon-eve.md` (the channel design) and
-`docs/audio-media.md` (recording formats).
+the apps' `docs/audio-media.md` (recording formats).
 
 ## Architecture
 

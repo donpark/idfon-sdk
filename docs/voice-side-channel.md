@@ -13,7 +13,7 @@
 > Follow-on to the decision in
 > [`live-voice.md`](live-voice.md) ("Decision: fix the coupling before
 > swapping transport or front-end"). Companion to
-> [`audio-media.md`](audio-media.md) (capture/playback rules),
+> the apps' `docs/audio-media.md` (capture/playback rules),
 > [`idfon-eve.md`](idfon-eve.md) (channel model).
 >
 > **Client-cascade call UX (2026-10-04).** iOS on-device TTS/ASR seams

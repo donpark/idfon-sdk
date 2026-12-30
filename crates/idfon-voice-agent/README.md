@@ -10,7 +10,7 @@ Adding a voice agent is a config plus an Eve agent dir; adding an engine is one
 backend.
 
 - **Kind:** library + binary (`eve-idfon-voice`)
-- **Read more:** `docs/voice-agent.md`, `docs/voice-tyger.md`
+- **Read more:** `docs/voice-agent.md`
 
 ```sh
 cargo test -p idfon-voice-agent

@@ -199,7 +199,7 @@ satisfies the receive gate and materializes grants on first delivery.
 
 `live publish` broadcasts a WAV file over iroh-live; `live watch` records a
 live ticket, and `get` consumes any ticket, blob or live (dispatched on the
-ticket's self-describing prefix: `blob…` vs `iroh-live:`). Sources and sinks
+ticket's self-describing prefix: `blob…` vs `ilv1:`). Sources and sinks
 are files — no microphone or GUI required.
 
 ```sh
@@ -232,8 +232,7 @@ idfon get "$(cat ticket.txt)" -o copy.wav --seconds 30
   described below.
 
 Video broadcasts ride the same commands with `--video` (Annex B `.h264`
-recording, `--quality` rendition selection); see
-[video-media.md](video-media.md).
+recording, `--quality` rendition selection).
 
 ### 1:1 calls
 
@@ -299,7 +298,7 @@ subscribers mid-stream.
 - `scripts/fanout-e2e.sh` baselines direct fan-out: N concurrent listeners
   on one publisher (sizes 1/4/16, `SIZES` env to change) over loopback,
   every listener gated on the playback-UX metrics.
-- `scripts/geo-fanout.sh TICKET [N]` measures true internet fan-out: N
+- idfon-core's `scripts/geo-fanout.sh TICKET [N]` measures true internet fan-out: N
   ephemeral Vercel Sandbox VMs (forked from a prebuilt snapshot of the
   Linux listener) each capture the stream over the real network and report
   the playback-UX metrics. The publisher runs locally with relays on, so
