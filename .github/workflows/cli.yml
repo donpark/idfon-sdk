@@ -1,8 +1,8 @@
 # Build the CLI distribution (cli/idfon shim + cli/idfon-* platform
 # packages) on native runners, smoke-test it, and publish on npm-v* tags.
 #
-# Publishing is gated until the repo goes public: it only fires on tags, and
-# needs NPM_TOKEN plus the platform packages are unscoped; only the name `idfon` must be free on npmjs.com beforehand.
+# Publishing runs only on a tag and needs the NPM_TOKEN secret. A manual run on
+# main is a trial build: it publishes nothing.
 name: cli
 
 # Builds only on npm-v* tags (and manual runs) to keep Actions storage down;
@@ -125,9 +125,17 @@ jobs:
           fi
           # "./" prefix: bare "<dir>/<pkg>.tgz" parses as a GitHub shorthand
           # spec (same footgun as npm pack cli/<pkg>) and npm tries git.
-          for tgz in "${tarballs[@]}"; do
-            npm publish "./$tgz" --access public
+          # A version that is already up is skipped, so a run that failed
+          # halfway can be rerun. The main package goes last: it pins the
+          # other four.
+          for tgz in "${tarballs[@]}" ./idfon-*.tgz; do
+            spec=$(tar -xOzf "$tgz" package/package.json | node -p '
+              const p = JSON.parse(require("fs").readFileSync(0)); `${p.name}@${p.version}`')
+            if npm view "$spec" version >/dev/null 2>&1; then
+              echo "$spec is already published, skipping"
+              continue
+            fi
+            npm publish "./${tgz#./}" --access public
           done
-          npm publish ./idfon-*.tgz --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

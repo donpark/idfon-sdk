@@ -5,8 +5,8 @@ Peer-to-peer content transfer and live audio over [iroh](https://www.iroh.comput
 platform binaries (no Node code, no compile step).
 
 ```sh
-# once, before anything else: idfon's relays, your own, or none (direct connections only)
-npx idfon config set relay.urls https://relay.idfon.net:8443,https://icn.relay.idfon.net,https://ewr.relay.idfon.net
+# once, before anything else: idfon's relays, your own relay's URL, or none (direct connections only)
+npx idfon config set relay.urls idfon
 
 # daemon status / identity
 npx idfon status
@@ -15,10 +15,15 @@ npx idfon status
 npx idfon put demo.mp4               # prints a BlobTicket
 npx idfon get <ticket> -o demo.mp4
 
+# add someone, once: swap cards, then allow messages between you
+npx idfon contact export > me.vcf    # give them this; they do the same
+npx idfon peer add bob.vcf --name bob
+npx idfon access grant bob
+
 # peer-directed: chat, signaled blobs, 1:1 live audio
-npx idfon send PEER "hello"
-npx idfon send PEER --file demo.mp4
-npx idfon call PEER --file audio.wav # the peer runs `idfon answer`
+npx idfon send bob "hello"
+npx idfon send bob --file demo.mp4
+npx idfon call bob --file audio.wav  # bob runs `idfon answer`
 
 # broadcast: prints a live ticket, the daemon keeps playing
 npx idfon live publish audio.wav --loop

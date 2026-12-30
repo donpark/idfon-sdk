@@ -68,21 +68,20 @@ pin exact versions, so a partial publish breaks installs on platforms whose
 package is missing (optional deps that fail to resolve are silently skipped,
 and the launcher then errors at first command).
 
-- **CI** (default): `.github/workflows/cli.yml` has two jobs. `build` runs on
-  `main` pushes (and PRs) whose paths touch the CLI, builds all four targets on
-  native runners, smoke-tests, and uploads the platform tarballs as artifacts
-  — it does **not** publish. `publish` is gated on
-  `if: startsWith(github.ref, 'refs/tags/npm-v')`, so it only runs when the
-  workflow executes with an `npm-v*` tag ref. The CLI ships idfon-core's
-  `idfond` and dylib, so **tag both repos**: push the same `npm-vX.Y.Z` tag
-  to idfon-core first (the release build checks core out at that tag), then
-  to idfon-sdk. Because `on.push` lists only `branches: [main]` (no tags),
-  pushing the tag triggers nothing: dispatch it explicitly —
-  `gh workflow run cli.yml --ref npm-v1.0.0`. That rebuilds all four targets,
-  then downloads the artifacts and publishes all five packages. Requires the
-  `NPM_TOKEN` repo secret. Re-runs are idempotent via npm's duplicate-version
-  rejection. So a normal `main` push only builds; publishing always needs an
-  `npm-v*` tag ref.
+- **CI** (default): `.github/workflows/cli.yml`. `build` builds all four
+  targets on native runners, smoke-tests them and uploads the platform
+  tarballs as artifacts. `publish` needs an `npm-v*` tag and the `NPM_TOKEN`
+  repo secret; it publishes the four platform packages, then `idfon`. A
+  version that is already up is skipped, so a run that failed halfway can be
+  rerun.
+  1. Trial build, publishes nothing:
+     `gh workflow run cli.yml -R donpark/idfon-sdk --ref main`.
+  2. Push the tag `npm-vX.Y.Z` on `main` of the private repo. The export
+     carries it to idfon-core, then to idfon-sdk, where the push starts the
+     release. The CLI ships idfon-core's `idfond` and dylib, so the release
+     build checks core out at the same tag.
+  3. Check with `npm view idfon version` and
+     `npx idfon@X.Y.Z --version`.
 - **Local**: `npm login` once, then
   `npm publish` in `cli/idfon` and each `cli/idfon-*` dir.
 
@@ -91,9 +90,8 @@ Release checklist: bump the version in both cargo workspaces
 package's `optionalDependencies` pin the exact version); `idfon --version`
 must match `cli/idfon/package.json` (the CI smoke test checks it).
 
-Launch gate: the repo goes public first; `npm view idfon` confirmed the name
-free (2026-09-06). Platform packages use the same version as the Cargo
-workspace — bump in lockstep (currently 1.0.0).
+Platform packages use the same version as the Cargo workspace: bump in
+lockstep.
 
 ## The Eve channel package
 

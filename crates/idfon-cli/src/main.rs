@@ -3924,9 +3924,8 @@ fn daemon_log_reason(log: &std::path::Path) -> String {
     let mut reason = format!("\nidfond: {last}");
     if text.contains("no relay configured") {
         reason.push_str(
-            "\nhint: idfon config set relay.urls \
-             https://relay.idfon.net:8443,https://icn.relay.idfon.net,https://ewr.relay.idfon.net \
-             (idfon's relays), or none for direct paths only",
+            "\nhint: `idfon config set relay.urls idfon` for idfon's relays, \
+             your own relay's URL, or none for direct paths only",
         );
     }
     reason

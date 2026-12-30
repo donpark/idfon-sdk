@@ -43,18 +43,23 @@ The npm package includes prebuilt binaries for macOS (arm64, x64) and Linux
 (x64, arm64). The launcher requires Node.js 18 or later.
 
 ```sh
-npx idfon status
 npm install --global idfon
+idfon config set relay.urls idfon   # once: idfon's relays, your own relay's URL, or none
+idfon status
 ```
 
-Windows is not supported yet. To build from source, install Rust and run:
+There is no default relay: until one is set, the daemon doesn't start. See
+[relay-config.md](https://github.com/donpark/idfon-core/blob/main/docs/relay-config.md).
+
+Windows is not supported yet. To build from source, install Rust, check out
+idfon-core beside this repo and run:
 
 ```sh
-cargo build --release -p idfon-cli -p idfond
+scripts/build-cli.sh
 ```
 
-The resulting binaries are `target/release/idfon` and
-`target/release/idfond`.
+The binaries land in `cli/idfon-<os>-<arch>/bin`; `node cli/idfon/bin/idfon.js`
+runs them.
 
 ## Daemon
 
@@ -114,8 +119,7 @@ the daemon keeps broadcasting until `idfon live stop ID` (`live list` shows
 them). `live watch TICKET` records a broadcast. `call PEER` opens a
 session-scoped 1:1 stream instead, and `answer` takes it. The CLI supports
 file sources. The native clients provide microphone capture, not this
-command. `live publish --video` broadcasts video. See
-[video media](docs/video-media.md).
+command. `live publish --video` broadcasts video.
 
 With `--json`, every command prints one JSON envelope on stdout, errors
 included: `{"ok": true, "result": …}` or `{"ok": false, "error": {"code",
@@ -160,7 +164,7 @@ idfon-mcp connect --peer '<peer-ticket>'
 `idfon-mcp --help` shows the exact bridge options. The daemon also has
 `idfon mcp listen` and `idfon mcp configure` commands for daemon-backed
 connections. This area is experimental. See
-[MCP transport](docs/mcp-transport.md).
+[MCP transport](https://github.com/donpark/idfon-core/blob/main/docs/mcp-transport.md).
 
 To give an agent idfon itself as tools, run `idfon mcp server` (stdio). It
 offers the CLI commands on a fixed list (`card send` is `card_send`): those
