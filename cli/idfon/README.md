@@ -34,6 +34,10 @@ the daemon doesn't start. Two devices reach each other only through a relay
 both list, or directly. See
 [relay-config.md](https://github.com/donpark/idfon-core/blob/main/docs/relay-config.md).
 
-Supported platforms: macOS (arm64, x64), Linux (x64, arm64). The first command
+Supported platforms: macOS 15 or later (arm64, x64) and Linux with glibc 2.34
+or later (x64, arm64). On Linux the daemon needs the ALSA library, which
+servers often lack: `apt install libasound2` (`libasound2t64` on Ubuntu 24.04).
+
+The first command
 starts a background daemon (`idfond`, shipped in the same package); see the
 [repo](https://github.com/donpark/idfon-sdk) for the full CLI reference.
